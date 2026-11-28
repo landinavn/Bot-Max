@@ -75,6 +75,7 @@ class PrivacyService:
     def issue_challenge(
         self, actor: Actor, permission: Permission, scope: Scope, document: DocumentRef,
         action: Action, *, ttl_seconds: int = 300, enforce_budget: bool = False,
+        presentation_revision: int | None = None,
     ) -> ConsentChallenge:
         """Bind a server-generated action before presenting the exact document."""
         _validate_context(actor, None, permission, scope)
@@ -85,9 +86,12 @@ class PrivacyService:
         token = str(uuid4())
         with self._repository._transaction(write=True) as db:
             self._validate_document(db, actor, permission, scope, document, action)
+            if (presentation_revision is not None
+                    and presentation_revision != _scope_revision(db, actor, permission, scope)):
+                raise ChallengeUnavailable('Consent changed during document presentation.')
             issued_at = _now()
             if enforce_budget:
-                _check_challenge_budget(db, actor, issued_at)
+                _check_challenge_budget(db, actor, issued_at, action)
             expires_at = issued_at + timedelta(seconds=ttl_seconds)
             high_water = db.execute('SELECT COALESCE(MAX(id), 0) FROM consent_events').fetchone()[0]
             db.execute(
@@ -145,10 +149,15 @@ class PrivacyService:
                     raise ChallengeUnavailable('Consent state changed after the challenge was issued.')
         return self._append(db, actor, permission, scope, document, request_id, action)
 
+    def presentation_revision(self, actor: Actor, permission: Permission, scope: Scope) -> int:
+        _validate_context(actor, None, permission, scope)
+        with self._repository._transaction() as db:
+            return _scope_revision(db, actor, permission, scope)
+
     def check_challenge_budget(self, actor: Actor) -> None:
         _authorize(actor, None)
         with self._repository._transaction() as db:
-            _check_challenge_budget(db, actor, _now())
+            _check_challenge_budget(db, actor, _now(), Action.GRANT)
 
     def prune_challenges(self, *, retention_days: int, limit: int = 500) -> int:
         """Explicit maintenance only. Preserve durable consent events and recent replays."""
@@ -162,11 +171,12 @@ class PrivacyService:
                 (cutoff, limit),
             ).rowcount
 
-    def withdrawal_document(self, actor: Actor, permission: Permission) -> Document | None:
+    def withdrawal_document(self, actor: Actor, permission: Permission, scope: Scope = Scope()) -> Document | None:
         """Resolve the document for withdrawal of the user's global category."""
-        scope = Scope()
         _validate_context(actor, None, permission, scope)
         _validate_action(permission, Action.REVOKE)
+        if scope.kind is not ScopeKind.GLOBAL:
+            raise InvalidPrivacyInput('Expected a global withdrawal scope.')
         with self._repository._transaction() as db:
             latest = _last_event(db, actor, permission, scope, actions=(_positive_action(permission),))
             if latest is None:
@@ -371,7 +381,9 @@ def _lookup_challenge(db, actor, token):
     return challenge
 
 
-def _check_challenge_budget(db, actor, now):
+def _check_challenge_budget(db, actor, now, action):
+    withdrawal = action is Action.REVOKE
+    issued_limit, active_limit = (6, 3) if withdrawal else (20, 12)
     minute = utc_timestamp(now - timedelta(minutes=1))
     current = utc_timestamp(now)
     count, active = db.execute(
@@ -381,10 +393,11 @@ def _check_challenge_budget(db, actor, now):
            LEFT JOIN consent_events AS e ON e.namespace = c.namespace
                 AND e.subject_id = c.subject_id AND e.request_id = c.request_id
            WHERE c.namespace = ? AND c.subject_id = ?
+                AND (c.action = 'revoke') = ?
                 AND (c.issued_at > ? OR c.expires_at > ?)""",
-        (minute, current, actor.subject.namespace, actor.subject.identifier, minute, current),
+        (minute, current, actor.subject.namespace, actor.subject.identifier, withdrawal, minute, current),
     ).fetchone()
-    if count >= 20 or active >= 12:
+    if count >= issued_limit or active >= active_limit:
         raise ChallengeLimit('Consent challenge limit reached.')
 
 
@@ -420,6 +433,11 @@ def _parents(scope):
         yield Scope(ScopeKind.PRODUCT, scope.product)
     if scope.kind is not ScopeKind.GLOBAL:
         yield Scope(purpose=scope.purpose)
+
+
+def _scope_revision(db, actor, permission, scope):
+    latest = (_last_event(db, actor, permission, level) for level in (scope, *_parents(scope)))
+    return max((event.event_id for event in latest if event is not None), default=0)
 
 
 def _ancestor_barrier(db, actor, permission, scope):

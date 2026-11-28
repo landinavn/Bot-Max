@@ -385,10 +385,8 @@ async def test_prototype_uses_contextual_documents_and_never_accepts_file(pilot,
     assert not PrivacyService(repo).has_permission(ACTOR, Permission.PHOTO, Scope())
     assert 'Тест завершён' in texts(bot)[-1]
     event = max_event(bot, text='', attachment=True)
-    assert adapter.intercepts_attachment(event)
-    await adapter.discard_attachment(event)
+    assert not adapter.intercepts_attachment(event)
     bot.upload_media.assert_not_awaited()
-    assert 'не скачивался' in texts(bot)[-1]
 
 
 async def test_photo_decline_and_changed_scope_cancel_pending_buttons(pilot):
@@ -500,3 +498,141 @@ async def test_history_is_paginated_and_never_exposes_other_subject(pilot):
     await click(pilot, payloads(bot)['Более ранние события'])
     assert texts(bot)[-1].count('версия 1') == 2
     assert 'test-other-version' not in texts(bot)[-1]
+
+
+async def test_expired_photo_draft_and_paid_product_state_pass_attachment_to_legacy(pilot, monkeypatch):
+    repo, settings, bot, adapter = pilot
+    clock = 100.0
+    monkeypatch.setattr('privacy.max_adapter.monotonic', lambda: clock)
+    await click(pilot, 'pv:photo')
+    assert adapter.intercepts_attachment(max_event(bot, attachment=True, text=''))
+    clock += 901
+    assert not adapter.intercepts_attachment(max_event(bot, attachment=True, text=''))
+
+    dispatcher = Dispatcher(storage=MemoryContext, event_isolation=SimpleEventIsolation())
+    received = []
+    legacy = Router()
+
+    @legacy.message_callback()
+    async def enter_paid(event, context):
+        await context.update_data(paid_order='TEST-paid-order')
+        received.append('paid')
+
+    @legacy.message_created()
+    async def actual_product(event, context):
+        assert (await context.get_data())['paid_order'] == 'TEST-paid-order'
+        received.append('attachment')
+
+    assert register_max_privacy(dispatcher, settings=settings)
+    dispatcher.include_routers(legacy)
+    await dispatcher.handle(max_event(bot, 'pv:photo'))
+    await dispatcher.handle(max_event(bot, 'pay:TEST-order'))
+    await dispatcher.handle(max_event(bot, 'pv:photo'))
+    assert 'отмените текущий сценарий' in texts(bot)[-1]
+    await dispatcher.handle(max_event(bot, text='', attachment=True))
+    assert received == ['paid', 'attachment']
+    assert not PrivacyService(repo).history(ACTOR)
+    await dispatcher.shutdown()
+
+
+async def test_concurrent_document_presentations_are_serial(pilot):
+    repo, _, bot, _ = pilot
+    first = 'TEST-A' * 1300
+    second = 'TEST-B' * 1300
+    register_document(repo, body=first)
+    register_document(repo, Permission.TERMS, body=second)
+    sending, release = asyncio.Event(), asyncio.Event()
+
+    async def send(**kwargs):
+        if kwargs['text'].startswith('TEST-A') and not sending.is_set():
+            sending.set()
+            await release.wait()
+        return SimpleNamespace(message=SimpleNamespace(body=SimpleNamespace(text=kwargs['text'])))
+
+    bot.send_message.side_effect = send
+    first_task = asyncio.create_task(click(pilot, MARKETING))
+    await asyncio.wait_for(sending.wait(), timeout=5)
+    second_task = asyncio.create_task(click(pilot, f'pv:doc:{DOCUMENTS.index(Permission.TERMS)}'))
+    await asyncio.sleep(0)
+    assert len(texts(bot)) == 2
+    release.set()
+    await asyncio.gather(first_task, second_task)
+    chunks = texts(bot)
+    assert ''.join(chunks[1:-1]).index(first) < ''.join(chunks[1:-1]).index(second)
+    assert not PrivacyService(repo).history(ACTOR)
+
+
+@pytest.mark.parametrize('operation', ['replace', 'revoke'])
+async def test_change_during_document_delivery_blocks_action_buttons(pilot, operation):
+    repo, _, bot, _ = pilot
+    original = register_document(repo)
+    service = PrivacyService(repo)
+    service.confirm(ACTOR, original.kind, Scope(), original.reference, str(uuid4()))
+    changed = False
+
+    async def send(**kwargs):
+        nonlocal changed
+        if kwargs['text'].startswith('TEST') and not changed:
+            changed = True
+            if operation == 'replace':
+                register_document(repo, version='2')
+            else:
+                service.revoke(ACTOR, original.kind, Scope(), original.reference, str(uuid4()))
+        return SimpleNamespace(message=SimpleNamespace(body=SimpleNamespace(text=kwargs['text'])))
+
+    bot.send_message.side_effect = send
+    await click(pilot, MARKETING)
+    assert changed
+    assert not any('pv:c:' in str(call.kwargs['attachments']) for call in bot.send_message.await_args_list)
+    assert not service.allows_marketing_messages(ACTOR)
+
+
+async def test_withdrawal_has_a_reserved_budget(pilot):
+    repo, _, bot, _ = pilot
+    doc = register_document(repo)
+    service = PrivacyService(repo)
+    service.confirm(ACTOR, doc.kind, Scope(), doc.reference, str(uuid4()))
+    for _ in range(12):
+        service.issue_challenge(ACTOR, doc.kind, Scope(), doc.reference, Action.GRANT, enforce_budget=True)
+    with pytest.raises(ChallengeLimit):
+        service.issue_challenge(ACTOR, doc.kind, Scope(), doc.reference, Action.DECLINE, enforce_budget=True)
+    await click(pilot, WITHDRAW_ADS)
+    await click(pilot, payloads(bot)['Отозвать'])
+    assert not service.allows_marketing_messages(ACTOR)
+
+
+@pytest.mark.parametrize('alter', ['DELETE FROM consent_events WHERE id = 2',
+                                  "UPDATE consent_events SET occurred_at = '2026-01-01T00:00:00.000000+00:00' WHERE id = 2"])
+def test_checkpoint_detects_lost_or_replaced_middle_event(pilot, alter):
+    repo, _, _, _ = pilot
+    doc = register_document(repo)
+    service = PrivacyService(repo)
+    for mutate in (service.confirm, service.revoke, service.confirm):
+        mutate(ACTOR, doc.kind, Scope(), doc.reference, str(uuid4()))
+    with closing(sqlite3.connect(repo.path)) as db, db:
+        trigger = 'consent_events_no_delete' if alter.startswith('DELETE') else 'consent_events_no_update'
+        ddl, = db.execute('SELECT sql FROM sqlite_schema WHERE name=?', (trigger,)).fetchone()
+        db.execute(f'DROP TRIGGER {trigger}')
+        db.execute(alter)
+        db.execute(ddl)
+        assert db.execute('SELECT MAX(id) FROM consent_events').fetchone() == (3,)
+    with pytest.raises(RegistryUnavailable, match='reconciliation'):
+        service.history(ACTOR)
+
+
+async def test_analytics_ui_is_separate_and_withdrawable(pilot):
+    from privacy.models import Purpose
+
+    repo, _, bot, _ = pilot
+    register_document(repo, Permission.ANALYTICS)
+    await click(pilot, 'pv:analytics')
+    assert 'Браузерная аналитика — отдельный' in texts(bot)[-1]
+    await click(pilot, payloads(bot)['Аналитика'])
+    await click(pilot, payloads(bot)['Предоставить согласие'])
+    service = PrivacyService(repo)
+    assert service.allows_offline_conversions(ACTOR)
+    assert not service.allows_marketing_messages(ACTOR)
+    assert service.history(ACTOR)[0].scope.purpose is Purpose.OFFLINE_CONVERSIONS
+    await click(pilot, 'pv:analytics:off')
+    await click(pilot, payloads(bot)['Отозвать'])
+    assert not service.allows_offline_conversions(ACTOR)

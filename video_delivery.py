@@ -16,10 +16,14 @@ VIDEO_SHARE_TEXT = (
 
 
 async def send_video_share(bot, user_id: int, *, bot_link: str = DEFAULT_BOT_LINK) -> bool:
+    from privacy.marketing_gate import MessageKind, allows_max_message
+
     # Ошибка приглашения не должна превращать успешно выданный ролик в неудачный заказ.
     try:
         keyboard = InlineKeyboardBuilder().row(LinkButton(
             text='🔗 Поделиться ботом', url=validate_bot_link(bot_link))).as_markup()
+        if not await allows_max_message(user_id, MessageKind.MARKETING):
+            return False
         sent = await bot.send_message(user_id=user_id, text=VIDEO_SHARE_TEXT, attachments=[keyboard])
         if sent is None:
             raise RuntimeError('MAX не подтвердил отправку приглашения.')

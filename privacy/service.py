@@ -1,13 +1,13 @@
 """Self-service consent decisions scoped to an authenticated actor."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from uuid import uuid4
 
 from .documents import Document, DocumentRegistry, DocumentStatus, _validate_lookup
 from .errors import (
-    ChallengeUnavailable, DocumentUnavailable, IdempotencyConflict, InvalidPrivacyInput, PrivacyAccessDenied, RegistryUnavailable,
+    ChallengeLimit, ChallengeUnavailable, DocumentUnavailable, IdempotencyConflict, InvalidPrivacyInput, PrivacyAccessDenied, RegistryUnavailable,
 )
 from .models import (
     Action, Actor, Channel, ConsentChallenge, ConsentEvent, DocumentRef, Evidence, MutationResult,
@@ -74,7 +74,7 @@ class PrivacyService:
 
     def issue_challenge(
         self, actor: Actor, permission: Permission, scope: Scope, document: DocumentRef,
-        action: Action, *, ttl_seconds: int = 300,
+        action: Action, *, ttl_seconds: int = 300, enforce_budget: bool = False,
     ) -> ConsentChallenge:
         """Bind a server-generated action before presenting the exact document."""
         _validate_context(actor, None, permission, scope)
@@ -86,6 +86,8 @@ class PrivacyService:
         with self._repository._transaction(write=True) as db:
             self._validate_document(db, actor, permission, scope, document, action)
             issued_at = _now()
+            if enforce_budget:
+                _check_challenge_budget(db, actor, issued_at)
             expires_at = issued_at + timedelta(seconds=ttl_seconds)
             high_water = db.execute('SELECT COALESCE(MAX(id), 0) FROM consent_events').fetchone()[0]
             db.execute(
@@ -105,29 +107,77 @@ class PrivacyService:
         _validate_context(actor, None, permission, scope)
         _validate_action(permission, action)
         _validate_reference(document)
-        validate_uuid(token)
         with self._repository._transaction(write=True) as db:
-            challenge = db.execute(
-                """SELECT namespace, subject_id, channel, permission, action, scope, product, order_id,
-                          material_id, purpose, document_id, document_version, document_sha256,
-                          issued_at, expires_at, issued_after_event_id, request_id
-                   FROM consent_challenges WHERE token_hash = ?""",
-                (_token_hash(token),),
-            ).fetchone()
-            if challenge is None or challenge[:-4] != _binding(actor, permission, scope, document, action):
+            challenge = _lookup_challenge(db, actor, token)
+            if challenge[:-4] != _binding(actor, permission, scope, document, action):
                 raise ChallengeUnavailable('Consent challenge is unavailable.')
-            issued_at, expires_at, high_water, request_id = challenge[-4:]
-            previous = self._replay(db, actor, permission, scope, document, request_id, action)
-            if previous:
-                return MutationResult(previous, replayed=True)
-            if not issued_at <= utc_timestamp(_now()) < expires_at:
+            return self._consume(db, actor, permission, scope, document, action, challenge[-4:])
+
+    def consume_challenge_token(
+        self, actor: Actor, token: str, *, permits: Callable[[Permission, Scope, Action], bool],
+    ) -> MutationResult:
+        """Resolve and reauthorize a server binding in its write transaction."""
+        _authorize(actor, None)
+        with self._repository._transaction(write=True) as db:
+            challenge = _lookup_challenge(db, actor, token)
+            _, _, _, kind, decision, level, product, order, material, purpose, doc_id, version, digest = challenge[:-4]
+            permission, action = Permission(kind), Action(decision)
+            scope = Scope(ScopeKind(level), Product(product) if product else None,
+                          order or None, material or None, Purpose(purpose))
+            document = DocumentRef(doc_id, version, digest)
+            _validate_context(actor, None, permission, scope)
+            _validate_action(permission, action)
+            if not permits(permission, scope, action):
                 raise ChallengeUnavailable('Consent challenge is unavailable.')
-            if action is _positive_action(permission):
-                for level in (scope, *_parents(scope)):
-                    latest = _last_event(db, actor, permission, level)
-                    if latest is not None and latest.event_id > high_water:
-                        raise ChallengeUnavailable('Consent state changed after the challenge was issued.')
-            return self._append(db, actor, permission, scope, document, request_id, action)
+            return self._consume(db, actor, permission, scope, document, action, challenge[-4:])
+
+    def _consume(self, db, actor, permission, scope, document, action, metadata):
+        issued_at, expires_at, high_water, request_id = metadata
+        previous = self._replay(db, actor, permission, scope, document, request_id, action)
+        if previous:
+            return MutationResult(previous, replayed=True)
+        if not issued_at <= utc_timestamp(_now()) < expires_at:
+            raise ChallengeUnavailable('Consent challenge is unavailable.')
+        if action is _positive_action(permission):
+            for level in (scope, *_parents(scope)):
+                latest = _last_event(db, actor, permission, level)
+                if latest is not None and latest.event_id > high_water:
+                    raise ChallengeUnavailable('Consent state changed after the challenge was issued.')
+        return self._append(db, actor, permission, scope, document, request_id, action)
+
+    def check_challenge_budget(self, actor: Actor) -> None:
+        _authorize(actor, None)
+        with self._repository._transaction() as db:
+            _check_challenge_budget(db, actor, _now())
+
+    def prune_challenges(self, *, retention_days: int, limit: int = 500) -> int:
+        """Explicit maintenance only. Preserve durable consent events and recent replays."""
+        if type(retention_days) is not int or not 7 <= retention_days <= 3650 or type(limit) is not int or not 1 <= limit <= 1000:
+            raise InvalidPrivacyInput('Invalid challenge retention settings.')
+        cutoff = utc_timestamp(_now() - timedelta(days=retention_days))
+        with self._repository._transaction(write=True) as db:
+            return db.execute(
+                """DELETE FROM consent_challenges WHERE token_hash IN
+                   (SELECT token_hash FROM consent_challenges WHERE expires_at < ? ORDER BY expires_at LIMIT ?)""",
+                (cutoff, limit),
+            ).rowcount
+
+    def withdrawal_document(self, actor: Actor, permission: Permission) -> Document | None:
+        """Resolve the document for withdrawal of the user's global category."""
+        scope = Scope()
+        _validate_context(actor, None, permission, scope)
+        _validate_action(permission, Action.REVOKE)
+        with self._repository._transaction() as db:
+            latest = _last_event(db, actor, permission, scope, actions=(_positive_action(permission),))
+            if latest is None:
+                row = db.execute(
+                    _SELECT_EVENT + """ WHERE namespace = ? AND subject_id = ? AND permission = ?
+                        AND purpose = ? AND action = ? ORDER BY id DESC LIMIT 1""",
+                    (actor.subject.namespace, actor.subject.identifier, permission, scope.purpose,
+                     _positive_action(permission)),
+                ).fetchone()
+                latest = _event(row) if row else None
+            return self._documents._require(db, latest.document.document_id) if latest else None
 
     def _record(self, actor, permission, scope, document, request_id, action):
         validate_uuid(request_id)
@@ -198,27 +248,43 @@ class PrivacyService:
         return (permission not in self._allow_previous and confirmed is not None
                 and current is not None and confirmed != current)
 
+    def consent_status(
+        self, actor: Actor, permission: Permission, scope: Scope, *, language: str = 'ru',
+    ) -> tuple[ConsentEvent | None, bool, bool]:
+        """Return the latest event, active-document presence and permission from one read snapshot."""
+        _validate_context(actor, None, permission, scope)
+        _validate_lookup(permission, language)
+        with self._repository._transaction() as db:
+            event = _last_event(db, actor, permission, scope)
+            current = self._documents._current(db, permission, language)
+            confirmed = self._confirmed(db, actor, permission, scope, language, event)
+            allows = confirmed is not None and current is not None and (
+                permission in self._allow_previous or confirmed == current.reference
+            )
+            return event, current is not None, allows
+
     def _confirmation_state(self, actor, permission, scope, language, subject):
         _validate_context(actor, subject, permission, scope)
         _validate_lookup(permission, language)
-        if permission is Permission.PORTFOLIO and scope.kind is ScopeKind.GLOBAL:
-            return None, None
         with self._repository._transaction() as db:
             event = _last_event(db, actor, permission, scope)
-            if event is None or event.action is not _positive_action(permission):
-                return None, None
-            barrier = _ancestor_barrier(db, actor, permission, scope)
-            if barrier is None or event.event_id <= barrier:
-                return None, None
-            original = self._documents._require(db, event.document.document_id)
-            if (original.reference != event.document or original.kind is not permission
-                    or original.status not in (DocumentStatus.ACTIVE, DocumentStatus.RETIRED)):
-                raise RegistryUnavailable('Consent document integrity check failed.')
+            confirmed = self._confirmed(db, actor, permission, scope, language, event)
             current = self._documents._current(db, permission, language)
-            return (
-                event.document if original.language == language else None,
-                current.reference if current else None,
-            )
+            return confirmed, current.reference if current else None
+
+    def _confirmed(self, db, actor, permission, scope, language, event):
+        if permission is Permission.PORTFOLIO and scope.kind is ScopeKind.GLOBAL:
+            return None
+        if event is None or event.action is not _positive_action(permission):
+            return None
+        barrier = _ancestor_barrier(db, actor, permission, scope)
+        if barrier is None or event.event_id <= barrier:
+            return None
+        original = self._documents._require(db, event.document.document_id)
+        if (original.reference != event.document or original.kind is not permission
+                or original.status not in (DocumentStatus.ACTIVE, DocumentStatus.RETIRED)):
+            raise RegistryUnavailable('Consent document integrity check failed.')
+        return event.document if original.language == language else None
 
     def history(
         self, actor: Actor, *, subject: Subject | None = None, limit: int = 100,
@@ -289,6 +355,37 @@ def _state_key(actor, permission, scope):
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _lookup_challenge(db, actor, token):
+    validate_uuid(token)
+    challenge = db.execute(
+        """SELECT namespace, subject_id, channel, permission, action, scope, product, order_id,
+                  material_id, purpose, document_id, document_version, document_sha256,
+                  issued_at, expires_at, issued_after_event_id, request_id
+           FROM consent_challenges WHERE token_hash = ?""",
+        (_token_hash(token),),
+    ).fetchone()
+    if challenge is None or challenge[:3] != (actor.subject.namespace, actor.subject.identifier, actor.channel):
+        raise ChallengeUnavailable('Consent challenge is unavailable.')
+    return challenge
+
+
+def _check_challenge_budget(db, actor, now):
+    minute = utc_timestamp(now - timedelta(minutes=1))
+    current = utc_timestamp(now)
+    count, active = db.execute(
+        """SELECT COUNT(*) FILTER (WHERE c.issued_at > ?),
+                  COUNT(*) FILTER (WHERE c.expires_at > ? AND e.id IS NULL)
+           FROM consent_challenges AS c
+           LEFT JOIN consent_events AS e ON e.namespace = c.namespace
+                AND e.subject_id = c.subject_id AND e.request_id = c.request_id
+           WHERE c.namespace = ? AND c.subject_id = ?
+                AND (c.issued_at > ? OR c.expires_at > ?)""",
+        (minute, current, actor.subject.namespace, actor.subject.identifier, minute, current),
+    ).fetchone()
+    if count >= 20 or active >= 12:
+        raise ChallengeLimit('Consent challenge limit reached.')
 
 
 def _token_hash(token):

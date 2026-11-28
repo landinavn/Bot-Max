@@ -32,3 +32,7 @@ class IdempotencyConflict(PrivacyError):
 
 class ChallengeUnavailable(PrivacyError):
     pass
+
+
+class ChallengeLimit(PrivacyError):
+    pass

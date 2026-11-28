@@ -21,12 +21,15 @@ class APISettings:
     database_timeout: float = 1
     max_linking_enabled: bool = False
     linking_secret: bytes | None = field(default=None,repr=False)
+    web_privacy_enabled: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
         AuthSettings(secret=self.secret, environment=self.environment)
         if type(self.max_linking_enabled) is not bool:
             raise ValueError('Linking flag must be boolean')
+        if type(self.web_privacy_enabled) is not bool:
+            raise ValueError('Web Privacy flag must be boolean')
         if self.max_linking_enabled:
             from account_linking.settings import LinkingSettings
             LinkingSettings(secret=self.linking_secret)
@@ -72,4 +75,5 @@ class APISettings:
             trusted_proxies=tuple(filter(None,os.getenv('WEB_API_TRUSTED_PROXIES','').split(','))),
             secure_cookies=os.getenv('WEB_API_SECURE_COOKIES','true')=='true',
             max_linking_enabled=os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true',
-            linking_secret=os.environ['ACCOUNT_LINKING_SECRET'].encode() if os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true' else None)
+            linking_secret=os.environ['ACCOUNT_LINKING_SECRET'].encode() if os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true' else None,
+            web_privacy_enabled=os.getenv('WEB_PRIVACY_ENABLED', 'false') == 'true')

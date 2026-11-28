@@ -60,10 +60,16 @@ def working_access(path):
         return
     # Offline tools can keep using SQLite's integrity and locking protocol.
     # An online owner excludes them, even in a separate process.
+    with shared_anchor(path):
+        yield None
+
+
+@contextmanager
+def shared_anchor(path):
     fd = _open_anchor(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        yield None
+        yield
     finally:
         os.close(fd)
 

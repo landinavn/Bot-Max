@@ -165,3 +165,7 @@ WantedBy=multi-user.target
 ## Зависимый этап 1.2Б
 
 Безопасная привязка MAX, миграция v4 и исправление межбраузерной инвалидации email challenges описаны в [web-max-linking.md](web-max-linking.md). Оба флага привязки выключены по умолчанию. Этот этап не подключает общие балансы, оплаченные права или frontend.
+
+## Privacy 1.0C
+
+Маршруты под `/api/v1/account/privacy` используют текущие cookies, `current_account`, точный Origin и привязанный к сессии CSRF. Синтетический backend внедряется явно только в режиме test. `WEB_PRIVACY_ENABLED=false` не регистрирует эти маршруты. Данные аккаунта в запросе согласия не принимаются. Отозванная либо истёкшая сессия прекращает доступ. Web Auth не переносит согласия при входе или при MAX Linking. [Контракт Web Privacy](privacy-web-api.md) · [OpenAPI Web Privacy](privacy-web-openapi.json)

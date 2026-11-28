@@ -34,5 +34,9 @@ class ChallengeUnavailable(PrivacyError):
     pass
 
 
+class ChallengeExpired(ChallengeUnavailable):
+    pass
+
+
 class ChallengeLimit(PrivacyError):
     pass

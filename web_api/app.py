@@ -13,7 +13,7 @@ from accounts.errors import AccountError, AccountStorageError, AccountStoreBusy,
 from auth.errors import InvalidCode, InvalidSession, RateLimited
 from auth.service import AuthService
 from auth.settings import AuthSettings
-from safe_logging import get_logger
+from safe_logging import get_logger, install_safe_logging
 from .config import APISettings
 from .schemas import ErrorResponse
 from .security import APIError
@@ -96,7 +96,8 @@ class Boundary:
                 await safe_send({'type':'http.response.body','body':b'','more_body':False})
 
 
-def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=None, clock=time.time):
+def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=None, clock=time.time,
+               privacy_backend=None):
     settings=settings or APISettings.from_env()
     if sender is None:
         from auth.smtp import SMTPEmailSender, SMTPSettings
@@ -150,6 +151,16 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
     from .routes import auth, account, health, linking
     for router in (health.router,auth.router,account.router,linking.router):app.include_router(router)
+    if settings.web_privacy_enabled:
+        from .privacy_backend import SyntheticWebPrivacy
+        from .routes import privacy
+
+        if privacy_backend is not None and (settings.environment != 'test'
+                                            or type(privacy_backend) is not SyntheticWebPrivacy):
+            raise ValueError('Only a test Web Privacy backend may be injected.')
+        install_safe_logging()
+        app.state.privacy = privacy_backend
+        app.include_router(privacy.router)
     def contract():
         if app.openapi_schema is not None:
             return app.openapi_schema

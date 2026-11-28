@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from .documents import Document, DocumentRegistry, DocumentStatus, _validate_lookup
 from .errors import (
-    ChallengeLimit, ChallengeUnavailable, DocumentUnavailable, IdempotencyConflict, InvalidPrivacyInput, PrivacyAccessDenied, RegistryUnavailable,
+    ChallengeExpired, ChallengeLimit, ChallengeUnavailable, DocumentUnavailable, IdempotencyConflict,
+    InvalidPrivacyInput, PrivacyAccessDenied, RegistryUnavailable,
 )
 from .models import (
     Action, Actor, Channel, ConsentChallenge, ConsentEvent, DocumentRef, Evidence, MutationResult,
@@ -141,7 +142,7 @@ class PrivacyService:
         if previous:
             return MutationResult(previous, replayed=True)
         if not issued_at <= utc_timestamp(_now()) < expires_at:
-            raise ChallengeUnavailable('Consent challenge is unavailable.')
+            raise ChallengeExpired('Consent challenge expired.')
         if action is _positive_action(permission):
             for level in (scope, *_parents(scope)):
                 latest = _last_event(db, actor, permission, level)
@@ -310,7 +311,7 @@ class PrivacyService:
 
     def history(
         self, actor: Actor, *, subject: Subject | None = None, limit: int = 100,
-        before_event_id: int | None = None,
+        before_event_id: int | None = None, before_receipt: str | None = None,
     ) -> tuple[ConsentEvent, ...]:
         _authorize(actor, subject)
         if type(limit) is not int or not 1 <= limit <= 500:
@@ -320,12 +321,39 @@ class PrivacyService:
         ):
             raise InvalidPrivacyInput('Invalid consent history cursor.')
         with self._repository._transaction() as db:
+            if before_receipt is not None:
+                validate_uuid(before_receipt)
+                if before_event_id is not None:
+                    raise InvalidPrivacyInput('Use only one consent history cursor.')
+                row = db.execute(
+                    'SELECT id FROM consent_events WHERE namespace=? AND subject_id=? AND request_id=?',
+                    (actor.subject.namespace, actor.subject.identifier, before_receipt),
+                ).fetchone()
+                if row is None:
+                    raise PrivacyAccessDenied('Consent history cursor is unavailable.')
+                before_event_id = row[0]
             rows = db.execute(
                 _SELECT_EVENT + ''' WHERE namespace = ? AND subject_id = ?
                     AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?''',
                 (actor.subject.namespace, actor.subject.identifier, before_event_id, before_event_id, limit),
             )
             return tuple(map(_event, rows))
+
+    def visible_document(self, actor: Actor, document_id: str, *, language: str = 'ru') -> Document:
+        """Expose current text or a retired version from this actor's own decisions."""
+        _authorize(actor, None)
+        validate_uuid(document_id)
+        with self._repository._transaction() as db:
+            document = self._documents._require(db, document_id)
+            if document.language == language:
+                if document.status is DocumentStatus.ACTIVE:
+                    return document
+                if document.status is DocumentStatus.RETIRED and db.execute(
+                    'SELECT 1 FROM consent_events WHERE namespace=? AND subject_id=? AND document_id=? LIMIT 1',
+                    (actor.subject.namespace, actor.subject.identifier, document_id),
+                ).fetchone() is not None:
+                    return document
+            raise DocumentUnavailable('Document is unavailable.')
 
     def allows_marketing_messages(self, actor: Actor, scope: Scope = Scope(), *, language: str = 'ru') -> bool:
         return self.has_permission(actor, Permission.MARKETING, scope, language=language)

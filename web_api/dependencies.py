@@ -17,10 +17,11 @@ async def optional_account(request: Request):
         return None
 
 
-async def current_account(request: Request):
+async def current_account(request: Request, *, query_keys=frozenset()):
     settings=request.app.state.settings
     origin_check(request,settings)
-    if request.query_params:
+    keys = [key for key, _ in request.query_params.multi_items()]
+    if len(keys) != len(set(keys)) or set(keys) - query_keys:
         raise APIError(422,'invalid_request')
     token=request.cookies.get(settings.session_cookie)
     return await service(request).get_current_account(token)

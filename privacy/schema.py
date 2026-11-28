@@ -1,14 +1,14 @@
 """Schema installed only by explicit registry initialization."""
 
 APPLICATION_ID = 0x50525631
-SCHEMA_VERSION = 1
-SCHEMA_OBJECTS = frozenset({
-    'documents', 'consent_events', 'consent_state', 'active_documents',
-    'document_content_immutable', 'documents_no_delete', 'consent_events_no_update',
-    'consent_events_no_delete',
-})
+SCHEMA_VERSION = 2
 
 SCHEMA = """
+CREATE TABLE registry_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    registry_id TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE documents (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -68,6 +68,7 @@ CREATE TABLE consent_events (
     FOREIGN KEY (document_id, permission, document_version, document_sha256)
         REFERENCES documents (id, kind, version, sha256)
 ) STRICT;
+CREATE INDEX consent_history ON consent_events (namespace, subject_id, id DESC);
 CREATE INDEX consent_state ON consent_events
     (namespace, subject_id, permission, scope, product, order_id, material_id, purpose, id DESC);
 CREATE TRIGGER consent_events_no_update BEFORE UPDATE ON consent_events
@@ -78,4 +79,26 @@ CREATE TRIGGER consent_events_no_delete BEFORE DELETE ON consent_events
 BEGIN
     SELECT RAISE(ABORT, 'append-only consent journal');
 END;
+CREATE TABLE consent_challenges (
+    token_hash TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    action TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    product TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    material_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    document_version TEXT NOT NULL,
+    document_sha256 TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL CHECK (expires_at > issued_at),
+    issued_after_event_id INTEGER NOT NULL CHECK (issued_after_event_id >= 0),
+    request_id TEXT NOT NULL UNIQUE,
+    FOREIGN KEY (document_id, permission, document_version, document_sha256)
+        REFERENCES documents (id, kind, version, sha256)
+) STRICT;
 """

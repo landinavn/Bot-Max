@@ -66,7 +66,7 @@ def test_exact_document_and_distinct_actions(repository, service):
         assert document.created_at <= document.approved_at <= document.effective_at
         assert service.current_document(kind) == document
         assert not service.has_permission(actor, kind, scope)
-        event = service.confirm(actor, kind, scope, document.reference, key())
+        event = service.confirm(actor, kind, scope, document.reference, key()).event
         assert event.document == document.reference and event.action is action
         assert event.occurred_at.utcoffset() == timedelta(0)
         assert event.evidence is Evidence.MAX_EXPLICIT_ACTION
@@ -83,14 +83,14 @@ def test_decline_and_revoke_marketing_are_independent(repository, service):
     terms = active(repository, Permission.TERMS)
     service.confirm(actor, terms.kind, scope, terms.reference, key())
     assert not service.allows_marketing_messages(actor)
-    assert service.decline(actor, marketing.kind, scope, marketing.reference, key()).action is Action.DECLINE
+    assert service.decline(actor, marketing.kind, scope, marketing.reference, key()).event.action is Action.DECLINE
     assert not service.allows_promotional_offers(actor)
     service.confirm(actor, marketing.kind, scope, marketing.reference, key())
     assert service.allows_marketing_messages(actor)
     assert service.allows_promotional_offers(actor)
     with pytest.raises(InvalidPrivacyInput):
         service.confirm(actor, marketing.kind, Scope(ScopeKind.PRODUCT, Product.SONG), marketing.reference, key())
-    assert service.revoke(actor, marketing.kind, scope, marketing.reference, key()).action is Action.REVOKE
+    assert service.revoke(actor, marketing.kind, scope, marketing.reference, key()).event.action is Action.REVOKE
     assert not service.allows_marketing_messages(actor)
     assert service.has_permission(actor, terms.kind, scope)
     with pytest.raises(InvalidPrivacyInput):
@@ -100,14 +100,16 @@ def test_decline_and_revoke_marketing_are_independent(repository, service):
 def test_reconfirmation_policy_and_retired_document_withdrawal(repository, service):
     actor = Actor.from_max(100)
     kind, scope = Permission.PERSONAL_DATA, Scope()
-    strict = PrivacyService(repository, require_current=(kind,))
+    strict = service
+    carry_forward = PrivacyService(repository, allow_previous=(kind,))
     first = active(repository, kind)
     first_request = key()
     original = strict.confirm(actor, kind, scope, first.reference, first_request)
     second = active(repository, kind, '2')
-    assert strict.confirm(actor, kind, scope, first.reference, first_request) == original
+    replay = strict.confirm(actor, kind, scope, first.reference, first_request)
+    assert replay.replayed and replay.event == original.event
     assert DocumentRegistry(repository).get(first.reference.document_id).status is DocumentStatus.RETIRED
-    assert service.has_permission(actor, kind, scope)
+    assert carry_forward.has_permission(actor, kind, scope)
     assert not strict.has_permission(actor, kind, scope)
     assert strict.needs_reconfirmation(actor, kind, scope)
     strict.revoke(actor, kind, scope, first.reference, key())
@@ -149,7 +151,7 @@ def test_document_versions_and_event_history_are_immutable(repository, service):
     doc = active(repository, Permission.PHOTO)
     documents = DocumentRegistry(repository)
     actor = Actor.from_max(100)
-    event = service.confirm(actor, doc.kind, Scope(), doc.reference, key())
+    event = service.confirm(actor, doc.kind, Scope(), doc.reference, key()).event
     with pytest.raises(DocumentConflict):
         documents.register_draft(doc.kind, doc.reference.version, doc.language, 'TEST revision')
     with closing(sqlite3.connect(repository.path)) as db:
@@ -251,12 +253,13 @@ def test_concurrent_idempotency_and_payload_conflict(repository, service):
 
     with ThreadPoolExecutor(max_workers=8) as workers:
         results = list(workers.map(lambda _: confirm(), range(8)))
-    assert all(event == results[0] for event in results)
-    assert service.history(actor) == (results[0],)
+    assert sum(not result.replayed for result in results) == 1
+    assert all(result.event == results[0].event for result in results)
+    assert service.history(actor) == (results[0].event,)
     with pytest.raises(IdempotencyConflict):
         service.decline(actor, doc.kind, Scope(), doc.reference, request)
     other = Actor.from_max(101)
-    assert service.confirm(other, doc.kind, Scope(), doc.reference, request).event_id != results[0].event_id
+    assert service.confirm(other, doc.kind, Scope(), doc.reference, request).event.event_id != results[0].event.event_id
 
 
 def test_concurrent_conflicting_actions_are_serialized(repository, service):
@@ -274,14 +277,14 @@ def test_concurrent_conflicting_actions_are_serialized(repository, service):
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         results = list(workers.map(compete, (service.confirm, service.decline)))
-    winner, = (event for event in results if event is not None)
+    winner, = (result.event for result in results if result is not None)
     assert service.history(actor) == (winner,)
     assert service.has_permission(actor, doc.kind, Scope()) == (winner.action is Action.GRANT)
 
 
 def test_history_survives_new_process(repository, service):
     doc = active(repository, Permission.PHOTO)
-    event = service.confirm(Actor.from_max(100), doc.kind, Scope(), doc.reference, key())
+    event = service.confirm(Actor.from_max(100), doc.kind, Scope(), doc.reference, key()).event
     code = """from pathlib import Path
 import sys
 from privacy import PrivacyRepository, PrivacyService
@@ -324,7 +327,7 @@ def test_owner_only_files_during_write_and_reject_unsafe_paths(repository):
     path = repository.path
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     with repository._transaction(write=True) as db:
-        db.execute('PRAGMA user_version = 1')
+        db.execute('PRAGMA user_version = 2')
         journal = Path(str(path) + '-journal')
         assert stat.S_IMODE(journal.stat().st_mode) == 0o600
         assert db.execute('PRAGMA temp_store').fetchone() == (2,)
@@ -426,3 +429,344 @@ def test_product_matrix_separates_inputs_proposals_and_security_policy(service):
     }
     with pytest.raises(InvalidPrivacyInput):
         service.requirements(Product.SONG, frozenset({Input.OWN_PHOTO}), Stage.BEFORE_COLLECTION)
+
+
+def test_anchor_survives_registry_loss_and_prevents_reinitialization(path, repository, service):
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PHOTO)
+    service.confirm(actor, doc.kind, Scope(), doc.reference, key())
+    anchor = path.with_name(path.name + '.required')
+    before = anchor.read_bytes()
+    path.unlink()
+    with pytest.raises(RegistryUnavailable, match='missing'):
+        service.has_permission(actor, doc.kind, Scope())
+    with pytest.raises(RegistryUnavailable, match='already exists'):
+        PrivacyRepository.initialize(path)
+    assert anchor.read_bytes() == before
+    assert not path.exists()
+
+
+def test_partial_initialization_keeps_anchor(path, monkeypatch):
+    import privacy.repository as storage
+
+    def interrupted(_):
+        raise OSError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, '_connect', interrupted)
+        with pytest.raises(RegistryUnavailable):
+            PrivacyRepository.initialize(path)
+    anchor = path.with_name(path.name + '.required')
+    assert anchor.is_file() and path.stat().st_size == 0
+    with pytest.raises(RegistryUnavailable, match='partially initialized'):
+        PrivacyRepository(path)
+    with pytest.raises(RegistryUnavailable, match='already exists'):
+        PrivacyRepository.initialize(path)
+    anchor.write_bytes(b'privacy-registry-v1 ')
+    with pytest.raises(RegistryUnavailable, match='partial'):
+        PrivacyRepository(path)
+
+
+@pytest.mark.parametrize('replacement', [
+    ('consent_events_no_update',
+     '''CREATE TRIGGER consent_events_no_update BEFORE UPDATE ON consent_events BEGIN SELECT 1; END;''',
+     'TRIGGER'),
+    ('active_documents', 'CREATE INDEX active_documents ON documents (kind, language)', 'INDEX'),
+    ('consent_state', 'CREATE INDEX consent_state ON consent_events (id)', 'INDEX'),
+])
+def test_reject_same_name_schema_substitution(repository, service, replacement):
+    name, ddl, kind = replacement
+    with closing(sqlite3.connect(repository.path)) as db:
+        db.executescript(f'DROP {kind} {name}; {ddl}')
+    with pytest.raises(RegistryUnavailable, match='schema'):
+        service.history(Actor.from_max(100))
+    with pytest.raises(RegistryUnavailable, match='schema'):
+        PrivacyRepository(repository.path)
+
+
+def test_anchor_and_db_files_are_private_and_location_isolated(path, repository, tmp_path):
+    anchor = path.with_name(path.name + '.required')
+    assert stat.S_IMODE(anchor.stat().st_mode) == 0o600
+    anchor.chmod(0o640)
+    with pytest.raises(RegistryUnavailable):
+        PrivacyRepository(path)
+    anchor.chmod(0o600)
+    for original in (anchor, path):
+        alias = path.with_name('hardlink')
+        os.link(original, alias)
+        with pytest.raises(RegistryUnavailable):
+            PrivacyRepository(path)
+        alias.unlink()
+    moved = anchor.with_name('saved-anchor')
+    anchor.rename(moved)
+    anchor.symlink_to(moved)
+    with pytest.raises(RegistryUnavailable):
+        PrivacyRepository(path)
+    anchor.unlink()
+    moved.rename(anchor)
+    public = tmp_path / 'web-root'
+    public.mkdir(mode=0o700)
+    with pytest.raises(RegistryUnavailable):
+        PrivacyRepository.initialize(public / path.name, web_roots=(public,))
+    with pytest.raises(RegistryUnavailable):
+        PrivacyRepository(path, web_roots=(tmp_path,))
+    with pytest.raises(RegistryUnavailable):
+        PrivacyRepository.initialize(path.with_name('database.sqlite3'))
+    assert list(public.iterdir()) == []
+
+
+def test_restore_matching_synthetic_backup_checks_integrity(repository, service):
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PHOTO)
+    event = service.confirm(actor, doc.kind, Scope(), doc.reference, key()).event
+    path = repository.path
+    backup = path.with_name('verified-backup.sqlite3')
+    backup.touch(mode=0o600)
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as target:
+        source.backup(target)
+    lost = path.with_name('unavailable.sqlite3')
+    path.rename(lost)
+    other = PrivacyRepository.initialize(path.with_name('other.sqlite3')).path
+    other.rename(path)
+    with pytest.raises(RegistryUnavailable, match='does not match'):
+        PrivacyRepository(path)
+    backup.replace(path)
+    assert PrivacyService(PrivacyRepository(path)).history(actor) == (event,)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('PRAGMA ignore_check_constraints = ON')
+        db.execute("UPDATE documents SET status = 'invalid'")
+    with pytest.raises(RegistryUnavailable, match='integrity'):
+        PrivacyRepository(path)
+
+
+def test_replayed_confirmation_after_revocation_is_only_a_receipt(repository, service):
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PHOTO)
+    original = service.confirm(actor, doc.kind, Scope(), doc.reference, key())
+    service.revoke(actor, doc.kind, Scope(), doc.reference, key())
+    result = service.confirm(actor, doc.kind, Scope(), doc.reference, original.event.request_id)
+    assert not original.replayed and result.replayed and result.event == original.event
+    with pytest.raises(TypeError):
+        bool(result)
+    assert not service.has_permission(actor, doc.kind, Scope())
+    assert len(service.history(actor)) == 2
+
+
+def test_challenge_is_bound_and_one_use(repository, service):
+    from privacy.errors import ChallengeUnavailable
+
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PHOTO)
+    other = active(repository, Permission.PHOTO, language='en')
+    scope = Scope(ScopeKind.PRODUCT, Product.POSTCARDS)
+    challenge = service.issue_challenge(actor, doc.kind, scope, doc.reference, Action.GRANT)
+    for bound_actor, bound_scope, bound_document, bound_action in (
+        (Actor.from_max(101), scope, doc.reference, Action.GRANT),
+        (Actor.from_web(key()), scope, doc.reference, Action.GRANT),
+        (actor, Scope(), doc.reference, Action.GRANT),
+        (actor, scope, other.reference, Action.GRANT),
+        (actor, scope, replace(doc.reference, sha256='0' * 64), Action.GRANT),
+        (actor, scope, doc.reference, Action.DECLINE),
+    ):
+        with pytest.raises(ChallengeUnavailable):
+            service.consume_challenge(bound_actor, challenge.token, doc.kind,
+                                      bound_scope, bound_document, bound_action)
+    result = service.consume_challenge(actor, challenge.token, doc.kind, scope, doc.reference, Action.GRANT)
+    assert not result.replayed
+    service.revoke(actor, doc.kind, scope, doc.reference, key())
+    retry = service.consume_challenge(actor, challenge.token, doc.kind, scope, doc.reference, Action.GRANT)
+    assert retry.replayed and retry.event == result.event
+    assert challenge.token.encode() not in repository.path.read_bytes()
+    assert challenge.token != result.event.request_id
+    assert not service.has_permission(actor, doc.kind, scope)
+
+
+def test_expired_and_superseded_challenges(repository, service, monkeypatch):
+    from datetime import datetime, timezone
+
+    from privacy.errors import ChallengeUnavailable
+
+    actor = Actor.from_max(100)
+    first = active(repository, Permission.PHOTO)
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr('privacy.service._now', lambda: now)
+    for ttl in (0, 601, True):
+        with pytest.raises(InvalidPrivacyInput):
+            service.issue_challenge(actor, first.kind, Scope(), first.reference, Action.GRANT, ttl_seconds=ttl)
+    expiring = service.issue_challenge(actor, first.kind, Scope(), first.reference, Action.GRANT, ttl_seconds=1)
+    superseded = service.issue_challenge(actor, first.kind, Scope(), first.reference, Action.GRANT)
+    now = expiring.expires_at
+    with pytest.raises(ChallengeUnavailable):
+        service.consume_challenge(actor, expiring.token, first.kind, Scope(), first.reference, Action.GRANT)
+    active(repository, Permission.PHOTO, '2')
+    with pytest.raises(DocumentUnavailable):
+        service.consume_challenge(actor, superseded.token, first.kind, Scope(), first.reference, Action.GRANT)
+    assert service.history(actor) == ()
+
+
+def test_parallel_challenge_consumption_is_atomic(repository, service):
+    actor = Actor.from_web(key())
+    doc = active(repository, Permission.PHOTO)
+    scope = Scope()
+    challenge = service.issue_challenge(actor, doc.kind, scope, doc.reference, Action.GRANT)
+    ready = Barrier(4)
+
+    def consume(_):
+        ready.wait(timeout=5)
+        return service.consume_challenge(actor, challenge.token, doc.kind, scope, doc.reference, Action.GRANT)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(consume, range(4)))
+    assert sum(not result.replayed for result in results) == 1
+    assert all(result.event == results[0].event for result in results)
+    assert service.history(actor) == (results[0].event,)
+
+
+def test_concurrent_confirmation_and_revocation_always_ends_with_denial(repository, service):
+    from privacy.errors import ChallengeUnavailable
+
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PHOTO)
+    scope = Scope(ScopeKind.ORDER, Product.POSTCARDS, key())
+    challenge = service.issue_challenge(actor, doc.kind, scope, doc.reference, Action.GRANT)
+    withdrawal = service.issue_challenge(actor, doc.kind, Scope(), doc.reference, Action.REVOKE)
+    ready = Barrier(2)
+
+    def consume(token, target, action):
+        ready.wait(timeout=5)
+        return service.consume_challenge(actor, token, doc.kind, target, doc.reference, action)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        grant = workers.submit(consume, challenge.token, scope, Action.GRANT)
+        revoke = workers.submit(consume, withdrawal.token, Scope(), Action.REVOKE)
+        assert revoke.result().event.action is Action.REVOKE
+        if grant.exception() is not None:
+            assert isinstance(grant.exception(), ChallengeUnavailable)
+    assert not service.has_permission(actor, doc.kind, scope)
+    assert service.history(actor)[0].action is Action.REVOKE
+
+
+def test_global_revoke_blocks_local_grants_and_parent_regrant_never_revives_history(repository, service):
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PHOTO)
+    global_scope = Scope()
+    product = Scope(ScopeKind.PRODUCT, Product.POSTCARDS)
+    order = Scope(ScopeKind.ORDER, Product.POSTCARDS, key())
+    material = Scope(ScopeKind.MATERIAL, Product.POSTCARDS, order.order_id, key())
+    other_product = Scope(ScopeKind.PRODUCT, Product.PHOTOSESSION)
+    for scope in (product, order, material, other_product):
+        service.confirm(actor, doc.kind, scope, doc.reference, key())
+        assert service.has_permission(actor, doc.kind, scope)
+    current = active(repository, doc.kind, '2')
+    carry_forward = PrivacyService(repository, allow_previous=(doc.kind,))
+    assert carry_forward.has_permission(actor, doc.kind, material)
+    service.revoke(actor, doc.kind, global_scope, doc.reference, key())
+    for scope in (product, order, material, other_product):
+        assert not carry_forward.has_permission(actor, doc.kind, scope)
+        with pytest.raises(PrivacyAccessDenied):
+            service.confirm(actor, doc.kind, scope, current.reference, key())
+    service.confirm(actor, doc.kind, global_scope, current.reference, key())
+    assert service.has_permission(actor, doc.kind, global_scope)
+    assert not carry_forward.has_permission(actor, doc.kind, material)
+    service.confirm(actor, doc.kind, material, current.reference, key())
+    assert service.has_permission(actor, doc.kind, material)
+    assert not service.has_permission(actor, doc.kind, order)
+
+
+def test_local_decline_and_revoke_are_scoped_to_their_subtrees(repository, service):
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PHOTO)
+    product = Scope(ScopeKind.PRODUCT, Product.POSTCARDS)
+    order = Scope(ScopeKind.ORDER, Product.POSTCARDS, key())
+    left = Scope(ScopeKind.MATERIAL, Product.POSTCARDS, order.order_id, key())
+    right = replace(left, material_id=key())
+    sibling = Scope(ScopeKind.ORDER, Product.POSTCARDS, key())
+    for scope in (Scope(), product, order, left, right, sibling):
+        service.confirm(actor, doc.kind, scope, doc.reference, key())
+    service.revoke(actor, doc.kind, left, doc.reference, key())
+    assert not service.has_permission(actor, doc.kind, left)
+    assert service.has_permission(actor, doc.kind, right)
+    assert service.has_permission(actor, doc.kind, Scope())
+    service.decline(actor, doc.kind, order, doc.reference, key())
+    assert not service.has_permission(actor, doc.kind, right)
+    assert service.has_permission(actor, doc.kind, sibling)
+    assert service.has_permission(actor, doc.kind, product)
+    service.confirm(actor, doc.kind, order, doc.reference, key())
+    assert not service.has_permission(actor, doc.kind, right)
+    service.confirm(actor, doc.kind, right, doc.reference, key())
+    assert service.has_permission(actor, doc.kind, right)
+
+
+def test_terms_never_inherit_old_versions_or_treat_decline_as_revocation(repository, service):
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.TERMS)
+    service.confirm(actor, doc.kind, Scope(), doc.reference, key())
+    new = active(repository, doc.kind, '2')
+    assert service.needs_reconfirmation(actor, doc.kind, Scope())
+    with pytest.raises(InvalidPrivacyInput):
+        PrivacyService(repository, allow_previous=(Permission.TERMS,))
+    with pytest.raises(InvalidPrivacyInput):
+        service.issue_challenge(actor, doc.kind, Scope(), new.reference, Action.REVOKE)
+    decline = service.decline(actor, doc.kind, Scope(), new.reference, key())
+    assert decline.event.action is Action.DECLINE
+    assert not service.has_permission(actor, doc.kind, Scope())
+    assert service.history(actor)[-1].action is Action.ACCEPT
+
+
+def test_scope_mapping_accepts_known_rows_and_separates_authorities():
+    from uuid import UUID
+
+    from privacy.scope_mapping import MaterialSource, OrderSource, ScopeMapper
+
+    mapper = ScopeMapper(b'TEST' * 8)
+    actor = Actor.from_max(100).subject
+    web = Actor.from_web(key()).subject
+    hex_id = 'a' * 32
+    ids = (
+        (Product.POSTCARDS, OrderSource.PAYMENT, 'max-100-' + hex_id),
+        (Product.PHOTOSESSION, OrderSource.PHOTO, 'photo_100_1720000000000000000'),
+        (Product.PHOTOSESSION, OrderSource.PHOTO, 'promo_photo_100_1720000000_AaBb_-12'),
+        (Product.SONG, OrderSource.AUDIO, 'audio-100-' + hex_id),
+        (Product.MUSICAL_CARD, OrderSource.MUSICAL, 'music_100_' + hex_id),
+        (Product.MUSICAL_CARD, OrderSource.MUSICAL, 'promo_music_card_100_1720000000_AaBb_-12'),
+        (Product.CARTOON, OrderSource.CARTOON, 'cartoon_100_mother_bday_' + hex_id),
+        (Product.CARTOON, OrderSource.CARTOON, 'cartoon_100_mother_bday_1720000000000000000'),
+        (Product.CARTOON, OrderSource.CARTOON, 'promo_cartoon_100_1720000000_AaBb_-12'),
+        (Product.ANIMATION, OrderSource.ANIMATION, 'animate_100_AbCdEf12345_-678'),
+        (Product.ANIMATION, OrderSource.ANIMATION, 'animate_bonus_100_' + hex_id),
+        (Product.DED_MOROZ, OrderSource.DED_MOROZ, hex_id),
+        (Product.DED_MOROZ, OrderSource.DED_MOROZ_PAYMENT, 'dm_' + hex_id),
+        (Product.MULTSTUDIO, OrderSource.STUDIO_JOB, hex_id),
+    )
+    scopes = [mapper.order(actor, *parameters) for parameters in ids]
+    assert len(set(scopes)) == len(ids)
+    for parameters, scope in zip(ids, scopes, strict=True):
+        assert UUID(scope.order_id).version == 8
+        assert mapper.order(actor, *parameters) == scope
+        assert mapper.order(web, *parameters) != scope
+    studio = scopes[-1]
+    first = mapper.material(actor, studio, MaterialSource.PRIVATE_MEDIA, hex_id)
+    assert first.order_id == studio.order_id
+    assert mapper.material(actor, studio, MaterialSource.STUDIO_ASSET, hex_id) != first
+    assert mapper.material(actor, scopes[1], MaterialSource.PRIVATE_MEDIA, hex_id) != first
+    for bad in ('https://example.invalid/file', 'photo.png', 'scope:callback', 'some personal text'):
+        with pytest.raises(InvalidPrivacyInput):
+            mapper.order(actor, Product.PHOTOSESSION, OrderSource.PHOTO, bad)
+        with pytest.raises(InvalidPrivacyInput):
+            mapper.material(actor, studio, MaterialSource.PRIVATE_MEDIA, bad)
+    with pytest.raises(InvalidPrivacyInput):
+        mapper.order(actor, Product.CARTOON, OrderSource.PHOTO, ids[1][2])
+
+
+def test_global_portfolio_preference_blocks_but_cannot_authorize_publication(repository, service):
+    actor = Actor.from_max(100)
+    doc = active(repository, Permission.PORTFOLIO)
+    material = Scope(ScopeKind.MATERIAL, Product.CARTOON, key(), key())
+    service.confirm(actor, doc.kind, material, doc.reference, key())
+    service.revoke(actor, doc.kind, Scope(), doc.reference, key())
+    assert not service.allows_portfolio_publication(actor, material)
+    service.confirm(actor, doc.kind, Scope(), doc.reference, key())
+    assert not service.allows_portfolio_publication(actor, Scope())
+    assert not service.allows_portfolio_publication(actor, material)
+    service.confirm(actor, doc.kind, material, doc.reference, key())
+    assert service.allows_portfolio_publication(actor, material)

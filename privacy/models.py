@@ -188,3 +188,20 @@ class ConsentEvent:
     occurred_at: datetime
     evidence: Evidence
     request_id: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class MutationResult:
+    """Receipt for a write or replay. Check current permission independently."""
+
+    event: ConsentEvent
+    replayed: bool
+
+    def __bool__(self):
+        raise TypeError('A consent receipt is not an authorization decision.')
+
+
+@dataclass(frozen=True)
+class ConsentChallenge:
+    token: str = field(repr=False)
+    expires_at: datetime

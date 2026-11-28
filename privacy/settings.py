@@ -36,12 +36,12 @@ class PrivacySettings:
     def enforces(self, actor: Actor) -> bool:
         return self.enforcement and self.observes(actor)
 
-    def open_registry(self) -> PrivacyRepository | None:
+    def open_registry(self, *, web_roots: tuple[Path, ...] = ()) -> PrivacyRepository | None:
         if not self.enabled:
             return None
         if self.registry is None or not self.registry.is_absolute():
             raise RegistryUnavailable('An absolute privacy registry path is required.')
-        return PrivacyRepository(self.registry)
+        return PrivacyRepository(self.registry, web_roots=web_roots)
 
 
 def _read_flag(env: Mapping[str, str], name: str) -> bool:

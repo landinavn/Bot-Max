@@ -28,3 +28,7 @@ class DocumentUnavailable(PrivacyError):
 
 class IdempotencyConflict(PrivacyError):
     pass
+
+
+class ChallengeUnavailable(PrivacyError):
+    pass

@@ -26,6 +26,34 @@ class PilotInput(BaseFilter):
         return bool(self.adapter.peer(event) and self.predicate(event))
 
 
+async def _idle_context(context, idle_state):
+    return ((await context.get_state()) in (None, idle_state)
+            and not await context.get_data())
+
+
+class PhotoLifecycle:
+    """Observe normal navigation ahead of the product router without changing its FSM."""
+
+    def __init__(self, adapter, idle_state):
+        self.adapter = adapter
+        self.idle_state = idle_state
+
+    async def __call__(self, handler, event, data):
+        if self.adapter.peer(event):
+            self.adapter.reconcile_photo(event, idle=await _idle_context(data['context'], self.idle_state))
+        return await handler(event, data)
+
+
+class PilotAttachment(BaseFilter):
+    def __init__(self, adapter, idle_state):
+        self.adapter = adapter
+        self.idle_state = idle_state
+
+    async def __call__(self, event, context):
+        return (self.adapter.intercepts_attachment(event)
+                and await _idle_context(context, self.idle_state))
+
+
 def create_max_router(adapter: MaxPrivacyAdapter, *, idle_state=None) -> Router:
     router = Router()
 
@@ -35,7 +63,7 @@ def create_max_router(adapter: MaxPrivacyAdapter, *, idle_state=None) -> Router:
     async def open_privacy(event):
         await adapter.open(event)
 
-    @router.message_created(PilotInput(adapter, adapter.intercepts_attachment))
+    @router.message_created(PilotAttachment(adapter, idle_state))
     async def ignore_prototype_attachment(event):
         await adapter.discard_attachment(event)
 
@@ -44,7 +72,8 @@ def create_max_router(adapter: MaxPrivacyAdapter, *, idle_state=None) -> Router:
         and isinstance(event.callback.payload, str) and event.callback.payload.startswith('pv:'),
     ))
     async def privacy_callback(event, context: MemoryContext):
-        allowed = (await context.get_state()) in (None, idle_state)
+        allowed = await _idle_context(context, idle_state)
+        adapter.reconcile_photo(event, idle=allowed)
         await adapter.callback(event, photo_start_allowed=allowed)
 
     return router
@@ -67,5 +96,6 @@ def register_max_privacy(dispatcher, *, settings=None, web_roots: tuple[Path, ..
     from handlers import PosterStates
 
     adapter = MaxPrivacyAdapter(settings, web_roots=web_roots)
+    dispatcher.register_outer_middleware(PhotoLifecycle(adapter, PosterStates.waiting_for_mode))
     dispatcher.include_routers(create_max_router(adapter, idle_state=PosterStates.waiting_for_mode))
     return True

@@ -1667,21 +1667,26 @@ def create_router(
                     sent_count=index + 1, last_image_url=urls[index],
                     last_image_batch_id=data["batch_id"],
                 )
+            from privacy.marketing_gate import MessageKind, allows_max_message
+
             data = await context.get_data()
-            if is_postcard and not data.get('video_upsell_sent'):
+            if (is_postcard and not data.get('video_upsell_sent')
+                    and await allows_max_message(credit_user_id, MessageKind.MARKETING)):
                 keyboard = InlineKeyboardBuilder().row(
                     CallbackButton(text='🎵 Наложить песню на открытку — 149 ₽', payload='upsell_music')
                 ).as_markup()
                 await _reply(event, VIDEO_UPSELL_TEXT, attachments=[keyboard])
                 await context.update_data(video_upsell_sent=True)
-            if mode == "mode_vision" and not data.get("channel_invite_sent"):
+            if (mode == "mode_vision" and not data.get("channel_invite_sent")
+                    and await allows_max_message(credit_user_id, MessageKind.MARKETING)):
                 keyboard = InlineKeyboardBuilder().row(
                     LinkButton(text="Перейти в канал", url="https://max.ru/se14596751_biz")
                 ).as_markup()
                 await _reply(event, CHANNEL_TEXT, attachments=[keyboard])
                 await context.update_data(channel_invite_sent=True)
             from private_media import is_private
-            if not data.get("share_prompt_sent") and not is_private(urls[0]):
+            if (not data.get("share_prompt_sent") and not is_private(urls[0])
+                    and await allows_max_message(credit_user_id, MessageKind.UNKNOWN)):
                 token = await register_shared_image(urls[0])
                 share_url = bot_link + "?" + urlencode({"start": "share_" + token})
                 keyboard = InlineKeyboardBuilder().row(LinkButton(text="🔗 Поделиться", url=share_url)).as_markup()
@@ -1695,11 +1700,11 @@ def create_router(
                 else:
                     await _reply(event, f"Осталось кредитов: {user['balance'] if user else 0}.")
                 if data.get("package_offer_pending"):
-                    await _reply(event,
-                        PROMO_TEXT if await is_promo_active(credit_user_id) else NO_CREDITS_TEXT,
-                        attachments=[await purchase_keyboard(credit_user_id)],
-                    )
-                    await context.update_data(package_offer_pending=False)
+                    offer = PROMO_TEXT if await is_promo_active(credit_user_id) else NO_CREDITS_TEXT
+                    purchase = await purchase_keyboard(credit_user_id)
+                    if await allows_max_message(credit_user_id, MessageKind.MARKETING):
+                        await _reply(event, offer, attachments=[purchase])
+                        await context.update_data(package_offer_pending=False)
         except ImageModerationError:
             # Generation was rejected before deduct_credit: preserve balance and counters.
             logger.warning("OpenAI отклонил фото или описание пользователя %s; кредит не списан.", credit_user_id)
@@ -2067,6 +2072,8 @@ def create_router(
 
     @router.message_created(Command("broadcast"))
     async def broadcast(event: MessageCreated) -> None:
+        from privacy.marketing_gate import MessageKind, allows_max_message
+
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
         parts = (event.message.body.text or "").split(maxsplit=1)
@@ -2086,6 +2093,8 @@ def create_router(
                 if user is None or not user["is_active"]:
                     continue
                 try:
+                    if not await allows_max_message(user_id, MessageKind.UNKNOWN):
+                        continue
                     await event.bot.send_message(user_id=user_id, text=parts[1])
                     sent += 1
                 except Exception as exc:
@@ -2160,6 +2169,8 @@ def create_router(
 
     @router.message_created(Command('broadcast_1111'))
     async def broadcast_1111(event: MessageCreated):
+        from privacy.marketing_gate import MessageKind, allows_max_message
+
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1]!=admin_user_id: return
         if not promo1111.open_now():
             await _reply(event,promo1111.EXPIRED); return
@@ -2181,11 +2192,14 @@ def create_router(
                     for index,(text,attachments) in enumerate(messages):
                         if row and index<row['next_message']: continue
                         if not promo1111.open_now(): raise PromoUnavailableError(promo1111.EXPIRED)
+                        if not await allows_max_message(user_id, MessageKind.MARKETING):
+                            break
                         sent=await event.bot.send_message(user_id=user_id,text=text,attachments=attachments)
                         if sent is None: raise RuntimeError('MAX не подтвердил рассылку.')
                         await promo1111.progress(user_id,index+1,activate=index==len(messages)-1)
                         await asyncio.sleep(0.5)
-                    success+=1
+                    else:
+                        success+=1
                 except Exception as exc:
                     failed+=1
                     logger.error('Рассылка 11.11: ошибка получателя %s (%s)',user_id,type(exc).__name__)
@@ -2236,6 +2250,8 @@ def create_router(
 
     @router.message_created(Command('broadcast_update'))
     async def broadcast_update(event: MessageCreated) -> None:
+        from privacy.marketing_gate import MessageKind, allows_max_message
+
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
         if broadcast_lock.locked():
@@ -2262,11 +2278,14 @@ def create_router(
                     if user is None or not user['is_active']:
                         continue
                     for text, attachments in messages:
+                        if not await allows_max_message(user_id, MessageKind.MARKETING):
+                            break
                         sent = await event.bot.send_message(user_id=user_id, text=text, attachments=attachments)
                         if sent is None:
                             raise RuntimeError('MAX не подтвердил отправку части анонса.')
                         await asyncio.sleep(0.5)
-                    success_count += 1
+                    else:
+                        success_count += 1
                 except Exception as exc:
                     failed_count += 1
                     logger.exception('Ошибка отправки обновления пользователю %s:', user_id)
@@ -2284,6 +2303,8 @@ def create_router(
             await _reply(event, f'{title}! Успешно: {success_count}, Ошибок: {failed_count}')
 
     async def segmented_broadcast(event: MessageCreated, *, has_generated: bool) -> None:
+        from privacy.marketing_gate import MessageKind, allows_max_message
+
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
         if broadcast_lock.locked():
@@ -2336,6 +2357,8 @@ def create_router(
                     if has_generated:
                         await start_broadcast_promo(user_id, campaign_id)
                     # Четыре фото и кнопка отправляются одним сообщением.
+                    if not await allows_max_message(user_id, MessageKind.MARKETING):
+                        continue
                     await event.bot.send_message(
                         user_id=user_id, text=text, attachments=attachments, parse_mode=ParseMode.MARKDOWN,
                     )
@@ -2362,6 +2385,8 @@ def create_router(
 
     @router.message_created(Command("broadcast_reminder"))
     async def broadcast_reminder(event: MessageCreated) -> None:
+        from privacy.marketing_gate import MessageKind, allows_max_message
+
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
         if broadcast_lock.locked():
@@ -2384,6 +2409,8 @@ def create_router(
                     user = await get_user(user_id)
                     # Пока шла рассылка, скидку могли использовать или пользователь мог заблокировать бота.
                     if user is None or not user["is_active"] or not await is_promo_active(user_id):
+                        continue
+                    if not await allows_max_message(user_id, MessageKind.MARKETING):
                         continue
                     await event.bot.send_message(user_id=user_id, text=text, attachments=[keyboard])
                     success += 1

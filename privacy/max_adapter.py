@@ -16,7 +16,7 @@ from .errors import (
     ChallengeLimit, ChallengeUnavailable, DocumentUnavailable, InvalidPrivacyInput,
     PrivacyAccessDenied, RegistryUnavailable,
 )
-from .models import Action, Actor, Permission, Product, Scope, ScopeKind
+from .models import Action, Actor, Permission, Product, Purpose, Scope, ScopeKind
 from .pilot_repository import PilotRepository
 from .requirements import Input, Stage
 from .service import PrivacyService
@@ -25,6 +25,7 @@ from .settings import PrivacySettings
 
 logger = logging.getLogger(__name__)
 _GLOBAL = Scope()
+_OFFLINE = Scope(purpose=Purpose.OFFLINE_CONVERSIONS)
 _TOKEN_ROUTE = re.compile(r'pv:c:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})')
 _POSITIVE = {
     Permission.TERMS: Action.ACCEPT,
@@ -102,6 +103,7 @@ class MaxPrivacyAdapter:
         self.settings = settings
         self._web_roots = web_roots
         self._photo: PhotoDraft | None = None
+        self._presentation_lock = asyncio.Lock()
         self._history_pages: dict[str, tuple[Peer, int]] = {}
 
     def peer(self, event) -> Peer | None:
@@ -113,8 +115,21 @@ class MaxPrivacyAdapter:
 
     def intercepts_attachment(self, event) -> bool:
         peer = self.peer(event)
-        return bool(peer and self._photo and self._photo.peer == peer and event.message.body
-                    and event.message.body.attachments)
+        body = event.message.body if peer and isinstance(event, MessageCreated) else None
+        return bool(peer and self._draft(peer) and body and body.attachments
+                    and not (body.text or '').lstrip().startswith('/'))
+
+    def reconcile_photo(self, event, *, idle: bool):
+        peer = self.peer(event)
+        if peer is None or self._draft(peer) is None:
+            return
+        if isinstance(event, MessageCallback):
+            outside = not (event.callback.payload or '').startswith('pv:')
+        else:
+            body = event.message.body
+            outside = bool(body and ((body.text or '').lstrip().startswith('/') or not body.attachments))
+        if not idle or outside:
+            self._photo = None
 
     async def discard_attachment(self, event):
         peer = self.peer(event)
@@ -127,10 +142,15 @@ class MaxPrivacyAdapter:
     async def open(self, event):
         peer = self.peer(event)
         if peer:
-            self._photo = None
-            await self._safe_send(event, peer, ui.TITLE, ui.HOME)
+            async with self._presentation_lock:
+                self._photo = None
+                await self._safe_send(event, peer, ui.TITLE, ui.HOME)
 
     async def callback(self, event, *, photo_start_allowed: bool):
+        async with self._presentation_lock:
+            await self._callback(event, photo_start_allowed=photo_start_allowed)
+
+    async def _callback(self, event, *, photo_start_allowed: bool):
         peer = self.peer(event)
         if not peer:
             return
@@ -144,6 +164,8 @@ class MaxPrivacyAdapter:
                 await self._consume(event, peer, match[1])
                 return
             await self._ack(event)
+            if payload != 'pv:photo' and not payload.startswith('pv:photo:'):
+                self._photo = None
             await self._route(event, peer, payload, photo_start_allowed)
         except RegistryUnavailable:
             await self._safe_send(event, peer, ui.UNAVAILABLE, (ui.BACK,))
@@ -172,9 +194,14 @@ class MaxPrivacyAdapter:
         return PrivacyService(PilotRepository(path, web_roots=self._web_roots))
 
     async def _route(self, event, peer, payload, photo_start_allowed):
-        if payload == 'pv:menu' or payload == 'pv:stop':
+        if payload in ('pv:menu', 'pv:stop'):
             self._photo = None
             await self._send(event, peer, ui.TITLE, ui.HOME)
+        elif payload == 'pv:other':
+            self._photo = None
+            await self._send(event, peer, 'Другие настройки', (
+                ('Запрос на удаление данных', 'pv:delete'), ('Тест запроса для фото', 'pv:photo'), ui.BACK,
+            ))
         elif payload == 'pv:delete':
             await self._send(
                 event, peer,
@@ -202,7 +229,7 @@ class MaxPrivacyAdapter:
             await self._send(event, peer, 'Кто есть на общей фотографии?', ui.GROUP_CHOICES)
         elif payload in {f'pv:photo:{option}' for option in _INPUTS}:
             await self._select_photo(event, peer, payload.rsplit(':', 1)[1])
-        elif (payload in ('pv:history', 'pv:ads') or payload.startswith('pv:h:')
+        elif (payload in ('pv:history', 'pv:ads', 'pv:analytics', 'pv:analytics:off') or payload.startswith('pv:h:')
               or re.fullmatch(r'pv:(?:doc|withdraw):[0-7]', payload)):
             await self._registry_screen(event, peer, payload)
 
@@ -232,14 +259,26 @@ class MaxPrivacyAdapter:
                 + '\n\nЭто пилот. Выбор сохраняется в реестре. Фильтр рассылок подключается отдельно.'
                 ' Сообщения о заказах и платежах остаются доступны.',
                 (('Выбрать, получать ли рекламу', f'pv:doc:{ui.DOCUMENTS.index(Permission.MARKETING)}'),
-                 ('Отозвать согласие', f'pv:withdraw:{ui.DOCUMENTS.index(Permission.MARKETING)}'), ui.BACK),
+                 ('Отписаться от рекламы', f'pv:withdraw:{ui.DOCUMENTS.index(Permission.MARKETING)}'), ui.BACK),
             )
+        elif payload == 'pv:analytics':
+            status = await asyncio.to_thread(_status, service, peer.actor, Permission.ANALYTICS, _OFFLINE)
+            await self._send(
+                event, peer,
+                'Аналитика\nОфлайн-конверсии в MAX — ' + status
+                + '\nБраузерная аналитика — отдельный выбор в веб-кабинете.\nЭто настройки тестового реестра.',
+                ((ui.LABELS[Permission.ANALYTICS], f'pv:doc:{ui.DOCUMENTS.index(Permission.ANALYTICS)}'),
+                 ('Отозвать разрешение на офлайн-конверсии', 'pv:analytics:off'), ui.BACK),
+            )
+        elif payload == 'pv:analytics:off':
+            await self._withdraw(event, peer, service, Permission.ANALYTICS, _OFFLINE)
         else:
             permission = ui.DOCUMENTS[int(payload[-1])]
             if payload.startswith('pv:withdraw:') and permission in ui.WITHDRAWALS:
                 await self._withdraw(event, peer, service, permission)
             elif payload.startswith('pv:doc:'):
-                await self._document(event, peer, service, permission, _GLOBAL,
+                scope = _OFFLINE if permission is Permission.ANALYTICS else _GLOBAL
+                await self._document(event, peer, service, permission, scope,
                                      interactive=permission in ui.GLOBAL_CHOICES)
 
     @staticmethod
@@ -248,7 +287,8 @@ class MaxPrivacyAdapter:
         lines = ['Мои согласия', '']
         if before is None:
             for permission in sorted(ui.GLOBAL_CHOICES, key=ui.DOCUMENTS.index):
-                lines.append(f'{ui.LABELS[permission]} — {_status(service, peer.actor, permission, _GLOBAL)}')
+                scope = _OFFLINE if permission is Permission.ANALYTICS else _GLOBAL
+                lines.append(f'{ui.LABELS[permission]} — {_status(service, peer.actor, permission, scope)}')
             lines.extend(('', 'Последние события'))
         if not events:
             lines.append('Согласие не предоставлялось.')
@@ -257,12 +297,14 @@ class MaxPrivacyAdapter:
 
     async def _document(self, event, peer, service, permission, scope, *, interactive=True):
         document = await asyncio.to_thread(service.current_document, permission)
-        back = ui.BACK if scope == _GLOBAL else ui.CANCEL_PHOTO
+        back = ui.BACK if scope.kind is ScopeKind.GLOBAL else ui.CANCEL_PHOTO
         if document is None:
             await self._send(event, peer, ui.NO_DOCUMENT, (back,))
             return
+        revision = None
         if interactive:
             await asyncio.to_thread(service.check_challenge_budget, peer.actor)
+            revision = await asyncio.to_thread(service.presentation_revision, peer.actor, permission, scope)
         await self._send(event, peer, ui.version_caption(document))
         for part in ui.document_parts(document.text):
             await self._send(event, peer, part, exact=True)
@@ -274,28 +316,29 @@ class MaxPrivacyAdapter:
             service, peer, document, scope,
             (({Action.ACCEPT: 'Принять оферту', Action.ATTEST: 'Подтверждаю'}.get(action, 'Предоставить согласие'),
               action), ('Отказаться', Action.DECLINE)),
+            revision=revision,
         )
         prompt = ui.ATTESTATIONS.get(permission, 'Выберите действие для показанной версии.')
         await self._send(event, peer, prompt, (*buttons, back))
 
-    async def _withdraw(self, event, peer, service, permission):
-        document = await asyncio.to_thread(service.withdrawal_document, peer.actor, permission)
+    async def _withdraw(self, event, peer, service, permission, scope=_GLOBAL):
+        document = await asyncio.to_thread(service.withdrawal_document, peer.actor, permission, scope)
         if document is None:
             await self._send(event, peer, 'Согласие не предоставлялось.', (ui.BACK,))
             return
-        buttons = await self._challenges(service, peer, document, _GLOBAL, (('Отозвать', Action.REVOKE),))
+        buttons = await self._challenges(service, peer, document, scope, (('Отозвать', Action.REVOKE),))
         await self._send(
             event, peer, f'{ui.LABELS[permission]}\nПодтвердите отзыв. Принимать новый документ для отзыва не нужно.',
             (*buttons, ui.BACK),
         )
 
     @staticmethod
-    async def _challenges(service, peer, document, scope, choices):
+    async def _challenges(service, peer, document, scope, choices, *, revision=None):
         buttons = []
         for label, action in choices:
             challenge = await asyncio.to_thread(
                 service.issue_challenge, peer.actor, document.kind, scope, document.reference, action,
-                ttl_seconds=180, enforce_budget=True,
+                ttl_seconds=180, enforce_budget=True, presentation_revision=revision,
             )
             buttons.append((label, 'pv:c:' + challenge.token))
         return tuple(buttons)
@@ -305,6 +348,8 @@ class MaxPrivacyAdapter:
         draft = self._draft(peer)
 
         def permits(permission, scope, action):
+            if scope == _OFFLINE:
+                return permission is Permission.ANALYTICS
             if scope == _GLOBAL:
                 choices = ui.WITHDRAWALS if action is Action.REVOKE else ui.GLOBAL_CHOICES
                 return permission in choices
@@ -342,7 +387,8 @@ class MaxPrivacyAdapter:
             if not await asyncio.to_thread(service.has_permission, peer.actor, permission, draft.scope):
                 await self._document(event, peer, service, permission, draft.scope)
                 return
-        await self._send(event, peer, 'Тест завершён. Этот экран не принимает и не хранит фотографии.', (ui.CANCEL_PHOTO,))
+        self._photo = None
+        await self._send(event, peer, 'Тест завершён. Фото для теста не требуется.', (ui.BACK,))
 
     @staticmethod
     async def _send(event, peer, text, buttons=(), *, exact=False):

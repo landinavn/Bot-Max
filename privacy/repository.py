@@ -22,6 +22,8 @@ _ANCHOR_PREFIX = b'privacy-registry-v1 '
 
 
 class PrivacyRepository:
+    application_id = APPLICATION_ID
+
     def __init__(self, path: Path, *, web_roots: tuple[Path, ...] = ()):
         self.path = _registry_path(path, web_roots)
         with self._transaction() as db:
@@ -48,7 +50,7 @@ class PrivacyRepository:
             with closing(_connect(path)) as db:
                 db.executescript(
                     'BEGIN IMMEDIATE;\n'
-                    f'PRAGMA application_id = {APPLICATION_ID};\n'
+                    f'PRAGMA application_id = {cls.application_id};\n'
                     f'PRAGMA user_version = {SCHEMA_VERSION};\n' + SCHEMA
                 )
                 db.execute('INSERT INTO registry_identity VALUES (1, ?)', (identity,))
@@ -70,7 +72,7 @@ class PrivacyRepository:
                 db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
                 if db.execute('PRAGMA journal_mode').fetchone()[0] != 'delete':
                     raise RegistryUnavailable('Unexpected privacy registry journal mode.')
-                if db.execute('PRAGMA application_id').fetchone()[0] != APPLICATION_ID:
+                if db.execute('PRAGMA application_id').fetchone()[0] != self.application_id:
                     raise RegistryUnavailable('Unrecognized or partially initialized privacy registry.')
                 if db.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
                     raise RegistryVersionError('Unsupported privacy registry schema version.')
@@ -82,6 +84,12 @@ class PrivacyRepository:
                 db.commit()
         except (OSError, sqlite3.Error, UnicodeError):
             raise RegistryUnavailable('Privacy registry is unavailable.') from None
+
+
+class WorkingPrivacyRepository(PrivacyRepository):
+    """Explicitly provisioned authority for working permissions. Pilot and untyped v2 files cannot open."""
+
+    application_id = 0x50525731
 
 
 def _schema_catalog(db):

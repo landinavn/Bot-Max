@@ -27,7 +27,7 @@ LABELS = {
 }
 DOCUMENTS = tuple(LABELS)
 GLOBAL_CHOICES = frozenset({
-    Permission.PERSONAL_DATA, Permission.TERMS, Permission.PHOTO, Permission.MARKETING,
+    Permission.PERSONAL_DATA, Permission.TERMS, Permission.PHOTO, Permission.MARKETING, Permission.ANALYTICS,
 })
 WITHDRAWALS = (
     Permission.PERSONAL_DATA, Permission.PHOTO, Permission.THIRD_PARTY_PHOTO,
@@ -44,8 +44,8 @@ ATTESTATIONS = {
 
 HOME = (
     ('Мои согласия', 'pv:history'), ('Документы сервиса', 'pv:docs:0'),
-    ('Рекламные уведомления', 'pv:ads'), ('Отзыв согласия', 'pv:withdraw'),
-    ('Запрос на удаление данных', 'pv:delete'), ('Тест запроса для фото', 'pv:photo'),
+    ('Рекламные уведомления', 'pv:ads'), ('Аналитика', 'pv:analytics'),
+    ('Отзыв согласия', 'pv:withdraw'), ('Другие настройки', 'pv:other'),
 )
 PHOTO_CHOICES = (
     ('Моя', 'pv:photo:own'), ('Другого взрослого', 'pv:photo:adult'),

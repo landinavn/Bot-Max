@@ -369,3 +369,37 @@ def test_reservation_is_exclusive_across_connections(tmp_path, entitlement):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(reserve, (first, second))) == [False, True]
+
+
+async def test_cancelled_coroutine_after_local_marker_never_reposts(route, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    await choose(route)
+    await message(route, attachment=True)
+    marked, release = Event(), Event()
+    begin = route.pilot.workflow.journal.begin
+
+    def delayed_marker(claim, permits):
+        result = begin(claim, permits)
+        marked.set()
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(route.pilot.workflow.journal, 'begin', delayed_marker)
+    task = asyncio.create_task(message(route, 'TEST cancel before transport'))
+    try:
+        assert await asyncio.to_thread(marked.wait, 2)
+        # The marker's worker is still blocked and the asyncio loop remains responsive.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    draft = current(route)
+    restart(route)
+    await click(route, 'pc:continue:' + draft.scope.order_id)
+    assert route.finance.status(draft) is SettlementState.RESERVED
+    assert 'требует сверки' in texts(route.bot)[-1]
+    route.correct.assert_not_called()
+    route.provider.assert_not_called()

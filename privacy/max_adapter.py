@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from maxapi.types import MessageCallback, MessageCreated, User
 
+from .registry_executor import run_synthetic
 from . import max_ui as ui
 from .errors import (
     ChallengeLimit, ChallengeUnavailable, DocumentUnavailable, InvalidPrivacyInput,
@@ -234,7 +235,7 @@ class MaxPrivacyAdapter:
             await self._registry_screen(event, peer, payload)
 
     async def _registry_screen(self, event, peer, payload):
-        service = await asyncio.to_thread(self._service)
+        service = await run_synthetic(self._service)
         if payload == 'pv:history' or payload.startswith('pv:h:'):
             before = None
             if payload != 'pv:history':
@@ -242,7 +243,7 @@ class MaxPrivacyAdapter:
                 if stored is None or stored[0] != peer:
                     raise ChallengeUnavailable('History page is unavailable.')
                 before = stored[1]
-            text, next_cursor = await asyncio.to_thread(self._history, service, peer, before)
+            text, next_cursor = await run_synthetic(self._history, service, peer, before)
             buttons = (ui.BACK,)
             if next_cursor is not None:
                 token = token_urlsafe(12)
@@ -252,7 +253,7 @@ class MaxPrivacyAdapter:
                 buttons = (('Более ранние события', 'pv:h:' + token), ui.BACK)
             await self._send(event, peer, text, buttons)
         elif payload == 'pv:ads':
-            text = await asyncio.to_thread(_status, service, peer.actor, Permission.MARKETING, _GLOBAL)
+            text = await run_synthetic(_status, service, peer.actor, Permission.MARKETING, _GLOBAL)
             await self._send(
                 event, peer,
                 'Рекламные уведомления\n' + text
@@ -262,7 +263,7 @@ class MaxPrivacyAdapter:
                  ('Отписаться от рекламы', f'pv:withdraw:{ui.DOCUMENTS.index(Permission.MARKETING)}'), ui.BACK),
             )
         elif payload == 'pv:analytics':
-            status = await asyncio.to_thread(_status, service, peer.actor, Permission.ANALYTICS, _OFFLINE)
+            status = await run_synthetic(_status, service, peer.actor, Permission.ANALYTICS, _OFFLINE)
             await self._send(
                 event, peer,
                 'Аналитика\nОфлайн-конверсии в MAX — ' + status
@@ -296,15 +297,15 @@ class MaxPrivacyAdapter:
         return '\n'.join(lines), events[7].event_id if len(events) > 8 else None
 
     async def _document(self, event, peer, service, permission, scope, *, interactive=True):
-        document = await asyncio.to_thread(service.current_document, permission)
+        document = await run_synthetic(service.current_document, permission)
         back = ui.BACK if scope.kind is ScopeKind.GLOBAL else ui.CANCEL_PHOTO
         if document is None:
             await self._send(event, peer, ui.NO_DOCUMENT, (back,))
             return
         revision = None
         if interactive:
-            await asyncio.to_thread(service.check_challenge_budget, peer.actor)
-            revision = await asyncio.to_thread(service.presentation_revision, peer.actor, permission, scope)
+            await run_synthetic(service.check_challenge_budget, peer.actor)
+            revision = await run_synthetic(service.presentation_revision, peer.actor, permission, scope)
         await self._send(event, peer, ui.version_caption(document))
         for part in ui.document_parts(document.text):
             await self._send(event, peer, part, exact=True)
@@ -322,7 +323,7 @@ class MaxPrivacyAdapter:
         await self._send(event, peer, prompt, (*buttons, back))
 
     async def _withdraw(self, event, peer, service, permission, scope=_GLOBAL):
-        document = await asyncio.to_thread(service.withdrawal_document, peer.actor, permission, scope)
+        document = await run_synthetic(service.withdrawal_document, peer.actor, permission, scope)
         if document is None:
             await self._send(event, peer, 'Согласие не предоставлялось.', (ui.BACK,))
             return
@@ -336,7 +337,7 @@ class MaxPrivacyAdapter:
     async def _challenges(service, peer, document, scope, choices, *, revision=None):
         buttons = []
         for label, action in choices:
-            challenge = await asyncio.to_thread(
+            challenge = await run_synthetic(
                 service.issue_challenge, peer.actor, document.kind, scope, document.reference, action,
                 ttl_seconds=180, enforce_budget=True, presentation_revision=revision,
             )
@@ -344,7 +345,7 @@ class MaxPrivacyAdapter:
         return tuple(buttons)
 
     async def _consume(self, event, peer, token):
-        service = await asyncio.to_thread(self._service)
+        service = await run_synthetic(self._service)
         draft = self._draft(peer)
 
         def permits(permission, scope, action):
@@ -355,9 +356,10 @@ class MaxPrivacyAdapter:
                 return permission in choices
             return bool(draft and draft.permits(peer, permission, scope) and action is not Action.REVOKE)
 
-        result = await asyncio.to_thread(service.consume_challenge_token, peer.actor, token, permits=permits)
+        result = await run_synthetic(service.consume_challenge_token, peer.actor, token,
+                                     permits=permits, priority=True)
         decision = result.event
-        status = await asyncio.to_thread(_status, service, peer.actor, decision.permission, decision.scope)
+        status = await run_synthetic(_status, service, peer.actor, decision.permission, decision.scope)
         heading = 'Текущее состояние' if result.replayed else 'Решение записано'
         await self._update(event, peer, f'{heading}\n{ui.LABELS[decision.permission]}\n{status}')
         if draft and decision.scope == draft.scope:
@@ -380,11 +382,11 @@ class MaxPrivacyAdapter:
                                                    Stage.BEFORE_COLLECTION)
         draft.permissions = tuple(item for item in _PHOTO_ORDER if item in requirements.proposed)
         self._photo = draft
-        await self._next_photo_document(event, peer, await asyncio.to_thread(self._service), draft)
+        await self._next_photo_document(event, peer, await run_synthetic(self._service), draft)
 
     async def _next_photo_document(self, event, peer, service, draft):
         for permission in draft.permissions:
-            if not await asyncio.to_thread(service.has_permission, peer.actor, permission, draft.scope):
+            if not await run_synthetic(service.has_permission, peer.actor, permission, draft.scope):
                 await self._document(event, peer, service, permission, draft.scope)
                 return
         self._photo = None

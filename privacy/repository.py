@@ -29,10 +29,13 @@ class PrivacyRepository:
     def __init__(self, path: Path, *, web_roots: tuple[Path, ...] = ()):
         self.path = _registry_path(path, web_roots)
         with self._transaction() as db:
-            if (db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]
-                    or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
-                raise RegistryUnavailable('Privacy registry integrity check failed.')
-            self._check_contents(db)
+            self._check_integrity(db)
+
+    def _check_integrity(self, db):
+        if (db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]
+                or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
+            raise RegistryUnavailable('Privacy registry integrity check failed.')
+        self._check_contents(db)
 
     def _check_contents(self, db):
         for body, digest in db.execute('SELECT body, sha256 FROM documents'):
@@ -124,6 +127,20 @@ class WorkingPrivacyRepository(DispatchRepository):
     """Working consents are isolated from every synthetic registry."""
 
     application_id = 0x50525731
+
+    @contextmanager
+    def _transaction(self, *, write=False):
+        from .working_owner import working_access
+
+        try:
+            with working_access(self.path) as owner, super()._transaction(write=write) as db:
+                if owner is not None and owner.identity is not None:
+                    if db.execute('SELECT registry_id FROM registry_identity').fetchone() != (owner.identity,):
+                        raise RegistryUnavailable('Working registry identity changed.')
+                    self._check_integrity(db)
+                yield db
+        except OSError:
+            raise RegistryUnavailable('Working registry is unavailable to this process.') from None
 
 
 class PostcardPilotRepository(DispatchRepository):

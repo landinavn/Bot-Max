@@ -3,7 +3,6 @@
 from hmac import digest as hmac_digest
 from time import time
 
-import asyncio
 from maxapi.types import MessageCreated, PhotoAttachmentPayload
 
 from . import max_ui as ui
@@ -14,6 +13,7 @@ from .postcard_drafts import PostcardDraftRepository, Step
 from .postcard_settlement import SyntheticSettlement
 from .postcard_workflow import PostcardWorkflow, Progress
 from .product_gate import ApprovedPolicy, ProductContext, ProductGate
+from .registry_executor import run_synthetic
 from .repository import PostcardPilotRepository
 from .requirements import Input, Stage
 from .service import PrivacyService
@@ -54,7 +54,6 @@ class PostcardPilot:
         self.deliver = deliver
         self.service = PrivacyService(repository)
         self.workflow = PostcardWorkflow(repository, drafts, finance, correct_text, provider)
-        self._lock = asyncio.Lock()
 
     def _peer(self, event):
         peer = verified_peer(event)
@@ -75,7 +74,7 @@ class PostcardPilot:
     async def _owned(self, event, context):
         peer = self._peer(event)
         draft_id = (await context.get_data()).get('privacy_postcard_draft')
-        return self.drafts.find(peer, draft_id) if peer and draft_id else None
+        return await run_synthetic(self.drafts.find, peer, draft_id) if peer and draft_id else None
 
     @staticmethod
     async def _select(context, draft, waiting_state, text_state):
@@ -87,36 +86,34 @@ class PostcardPilot:
         peer = self._peer(event)
         if peer is None:
             return
-        async with self._lock:
-            try:
-                draft = self.drafts.find(peer)
-                if draft is None:
-                    draft = self.drafts.create(peer) or self.drafts.find(peer)
-                await self._select(context, draft, waiting_state, text_state)
-                await self._present(event, draft)
-            except (PrivacyError, PresentationFailed, ValueError):
-                await self._send(event, peer, _HOLD, (_BACK,))
+        try:
+            draft = await run_synthetic(self.drafts.find, peer)
+            if draft is None:
+                draft = await run_synthetic(self.drafts.create, peer) or await run_synthetic(self.drafts.find, peer)
+            await self._select(context, draft, waiting_state, text_state)
+            await self._present(event, draft)
+        except (PrivacyError, PresentationFailed, ValueError):
+            await self._send(event, peer, _HOLD, (_BACK,))
 
     async def callback(self, event, context, *, waiting_state, text_state):
-        async with self._lock:
-            peer = self._peer(event)
-            if peer is None:
-                return
-            await MaxPrivacyAdapter._ack(event)
-            try:
-                await self._action(event, context, peer, waiting_state, text_state)
-            except (PrivacyError, PresentationFailed, ValueError):
-                await self._send(event, peer, 'Действие недоступно. Откройте сценарий заново.', (_BACK,))
+        peer = self._peer(event)
+        if peer is None:
+            return
+        await MaxPrivacyAdapter._ack(event)
+        try:
+            await self._action(event, context, peer, waiting_state, text_state)
+        except (PrivacyError, PresentationFailed, ValueError):
+            await self._send(event, peer, 'Действие недоступно. Откройте сценарий заново.', (_BACK,))
 
     async def _action(self, event, context, peer, waiting_state, text_state):
         payload = event.callback.payload
         command, separator, reference = payload[3:].partition(':')
         if separator and command in ('resume', 'new', 'continue', 'result'):
-            draft = self.drafts.find(peer, reference)
+            draft = await run_synthetic(self.drafts.find, peer, reference)
             if draft is None:
                 return
             if command == 'new':
-                draft = self.drafts.create(peer, previous=reference) or self.drafts.find(peer)
+                draft = await run_synthetic(self.drafts.create, peer, previous=reference) or await run_synthetic(self.drafts.find, peer)
             await self._select(context, draft, waiting_state, text_state)
             if draft.step is Step.PROCESSING and command in ('continue', 'result'):
                 await self._process(event, draft, allow_new=command == 'continue', deliver=True)
@@ -129,22 +126,22 @@ class PostcardPilot:
             return
         if payload == 'pc:stop':
             if draft.step is not Step.PROCESSING:
-                self.drafts.advance(draft, Step.CLOSED)
+                await run_synthetic(self.drafts.advance, draft, Step.CLOSED)
             await context.clear()
             await self._send(event, peer, 'Тест закрыт. Откройте меню командой /start.')
         elif payload.startswith('pc:kind:') and draft.step is Step.CHOICE and time() < draft.expires:
             choice, _, order_id = payload[8:].partition(':')
             if choice in _SOURCES and order_id == draft.scope.order_id:
-                draft = self.drafts.advance(draft, Step.DOCUMENTS, choice=choice)
+                draft = await run_synthetic(self.drafts.advance, draft, Step.DOCUMENTS, choice=choice)
                 await self._next_document(event, draft)
         elif payload.startswith('pc:c:') and len(payload) == 41 and draft.step is Step.DOCUMENTS:
             def permits(permission, scope, action):
                 return (permission is draft.expected and scope == draft.scope
                         and time() < draft.expires and action is not Action.REVOKE)
-            receipt = await asyncio.to_thread(self.service.consume_challenge_token, peer.actor, payload[5:],
+            receipt = await run_synthetic(self.service.consume_challenge_token, peer.actor, payload[5:],
                                               permits=permits)
             if receipt.event.action is Action.DECLINE:
-                self.drafts.advance(draft, Step.CLOSED)
+                await run_synthetic(self.drafts.advance, draft, Step.CLOSED)
                 await context.clear()
                 await self._send(event, peer, 'Согласие отклонено. Выберите другой сценарий в /start.')
             else:
@@ -182,14 +179,14 @@ class PostcardPilot:
         for permission in permissions:
             if permission not in approved:
                 continue
-            if await asyncio.to_thread(self.service.has_permission, actor, permission, draft.scope):
+            if await run_synthetic(self.service.has_permission, actor, permission, draft.scope):
                 continue
-            draft = self.drafts.advance(draft, Step.DOCUMENTS, expected=permission)
-            document = await asyncio.to_thread(self.service.current_document, permission)
+            draft = await run_synthetic(self.drafts.advance, draft, Step.DOCUMENTS, expected=permission)
+            document = await run_synthetic(self.service.current_document, permission)
             if document is None:
                 await self._send(event, draft.peer, _HOLD, (_BACK,))
                 return
-            revision = await asyncio.to_thread(self.service.presentation_revision, actor, permission, draft.scope)
+            revision = await run_synthetic(self.service.presentation_revision, actor, permission, draft.scope)
             await self._send(event, draft.peer, ui.version_caption(document))
             for part in ui.document_parts(document.text):
                 await MaxPrivacyAdapter._send(event, draft.peer, part, exact=True)
@@ -197,7 +194,7 @@ class PostcardPilot:
                       Permission.CHILD_REPRESENTATIVE: Action.ATTEST}.get(permission, Action.GRANT)
             buttons = []
             for label, decision in (('Подтверждаю', action), ('Отказаться', Action.DECLINE)):
-                challenge = await asyncio.to_thread(
+                challenge = await run_synthetic(
                     self.service.issue_challenge, actor, permission, draft.scope, document.reference, decision,
                     ttl_seconds=180, enforce_budget=True, presentation_revision=revision,
                 )
@@ -206,67 +203,65 @@ class PostcardPilot:
                              (*buttons, _BACK))
             return
         if await self._allows(gate, draft, Stage.BEFORE_COLLECTION):
-            draft = self.drafts.advance(draft, Step.PHOTO)
+            draft = await run_synthetic(self.drafts.advance, draft, Step.PHOTO)
             await self._send(event, draft.peer, 'Отправьте одну фотографию для тестовой открытки.', (_BACK,))
         else:
             await self._send(event, draft.peer, _HOLD, (_BACK,))
 
     async def accept_photo(self, event, context, *, text_state):
-        async with self._lock:
-            peer = self._peer(event)
-            if peer is None:
-                return
-            draft = await self._owned(event, context)
-            if (draft is None or draft.step is not Step.PHOTO or time() >= draft.expires
-                    or not await self._allows(self._gate(draft), draft, Stage.BEFORE_INGEST)):
-                await self._send(event, peer, 'Вложение в этом сценарии не скачивалось. Сначала завершите выбор.', (_BACK,))
-                return
-            body = event.message.body
-            photos = [item.payload for item in body.attachments or () if item.type == 'image'
-                      and isinstance(item.payload, PhotoAttachmentPayload)] if body else []
-            if len(photos) != 1 or type(photos[0].photo_id) is not int or photos[0].photo_id <= 0:
-                await self._send(event, peer, 'Нужно одно фото.', (_BACK,))
-                return
-            tag = hmac_digest(self.key, f'{draft.scope.order_id}:{photos[0].photo_id}'.encode('ascii'), 'sha256').hex()
-            if draft.material is not None and draft.material != tag:
-                await self._send(event, peer, 'Для другого фото начните новый сценарий открытки.', self._actions(draft))
-                return
-            # Bind the first SDK attachment before providing it to the injected fixture adapter.
-            try:
-                if draft.material is None:
-                    draft = self.drafts.bind_material(draft, tag)
-                self.drafts.save_photo(draft, await self.ingest(photos[0]))
-            except Exception:
-                await self._send(event, peer, 'Не удалось принять фото. Начните новый сценарий.', (_BACK,))
-                return
-            await context.set_state(text_state)
-            await self._send(event, peer, 'Напишите тестовое поздравление для открытки.', (_BACK,))
+        peer = self._peer(event)
+        if peer is None:
+            return
+        draft = await self._owned(event, context)
+        if (draft is None or draft.step is not Step.PHOTO or time() >= draft.expires
+                or not await self._allows(self._gate(draft), draft, Stage.BEFORE_INGEST)):
+            await self._send(event, peer, 'Вложение в этом сценарии не скачивалось. Сначала завершите выбор.', (_BACK,))
+            return
+        body = event.message.body
+        photos = [item.payload for item in body.attachments or () if item.type == 'image'
+                  and isinstance(item.payload, PhotoAttachmentPayload)] if body else []
+        if len(photos) != 1 or type(photos[0].photo_id) is not int or photos[0].photo_id <= 0:
+            await self._send(event, peer, 'Нужно одно фото.', (_BACK,))
+            return
+        tag = hmac_digest(self.key, f'{draft.scope.order_id}:{photos[0].photo_id}'.encode('ascii'), 'sha256').hex()
+        if draft.material is not None and draft.material != tag:
+            await self._send(event, peer, 'Для другого фото начните новый сценарий открытки.', self._actions(draft))
+            return
+        # Bind the first SDK attachment before providing it to the injected fixture adapter.
+        try:
+            if draft.material is None:
+                draft = await run_synthetic(self.drafts.bind_material, draft, tag)
+            await run_synthetic(self.drafts.save_photo, draft, await self.ingest(photos[0]))
+        except Exception:
+            await self._send(event, peer, 'Не удалось принять фото. Начните новый сценарий.', (_BACK,))
+            return
+        await context.set_state(text_state)
+        await self._send(event, peer, 'Напишите тестовое поздравление для открытки.', (_BACK,))
 
     async def generate(self, event, context):
-        async with self._lock:
-            peer = self._peer(event)
-            if peer is None:
+        peer = self._peer(event)
+        if peer is None:
+            return
+        try:
+            draft = await self._owned(event, context)
+            if draft and draft.step is Step.PROCESSING:
+                await self._process(event, draft, allow_new=False, deliver=True)
                 return
-            try:
-                draft = await self._owned(event, context)
-                if draft and draft.step is Step.PROCESSING:
-                    await self._process(event, draft, allow_new=False, deliver=True)
-                    return
-                if not draft or draft.step is not Step.TEXT or time() >= draft.expires:
-                    await self._send(event, peer, _HOLD, (_BACK,))
-                    return
-                if not await self._allows(self._gate(draft), draft, Stage.BEFORE_INGEST):
-                    await self._send(event, peer, _HOLD, self._actions(draft))
-                    return
-                body = event.message.body
-                text = (body.text or '').strip() if body else ''
-                if not isinstance(event, MessageCreated) or not 1 <= len(text) <= 300 or body.attachments:
-                    await self._send(event, peer, 'Введите тестовое поздравление до 300 символов.', (_BACK,))
-                    return
-                draft = self.drafts.freeze_text(draft, text)
-                await self._process(event, draft, allow_new=True, deliver=True)
-            except (PrivacyError, ValueError, RuntimeError):
+            if not draft or draft.step is not Step.TEXT or time() >= draft.expires:
                 await self._send(event, peer, _HOLD, (_BACK,))
+                return
+            if not await self._allows(self._gate(draft), draft, Stage.BEFORE_INGEST):
+                await self._send(event, peer, _HOLD, self._actions(draft))
+                return
+            body = event.message.body
+            text = (body.text or '').strip() if body else ''
+            if not isinstance(event, MessageCreated) or not 1 <= len(text) <= 300 or body.attachments:
+                await self._send(event, peer, 'Введите тестовое поздравление до 300 символов.', (_BACK,))
+                return
+            draft = await run_synthetic(self.drafts.freeze_text, draft, text)
+            await self._process(event, draft, allow_new=True, deliver=True)
+        except (PrivacyError, ValueError, RuntimeError):
+            await self._send(event, peer, _HOLD, (_BACK,))
 
     async def _process(self, event, draft, *, allow_new, deliver):
         progress = await self.workflow.run(draft, self._gate(draft), self._context, allow_new=allow_new)
@@ -275,7 +270,7 @@ class PostcardPilot:
         if progress is Progress.DELIVERABLE:
             if deliver:
                 try:
-                    await self.deliver(draft.peer.actor, self.drafts.artifact(draft, 'result')[0])
+                    await self.deliver(draft.peer.actor, (await run_synthetic(self.drafts.artifact, draft, 'result'))[0])
                 except Exception:
                     await self._send(event, draft.peer, 'Открытка сохранена. Повторите выдачу.',
                                      self._actions(draft, ('Выдать открытку', 'pc:result:' + order)))
@@ -293,7 +288,7 @@ class PostcardPilot:
 
     @staticmethod
     async def _allows(gate, draft, stage):
-        return await asyncio.to_thread(gate.allows, PostcardPilot._context(draft, stage))
+        return await run_synthetic(gate.allows, PostcardPilot._context(draft, stage))
 
     @staticmethod
     async def _send(event, peer, text, buttons=()):

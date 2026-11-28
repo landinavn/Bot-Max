@@ -7,6 +7,7 @@ from .dispatch import DispatchJournal, Operation, State
 from .models import Product
 from .postcard_settlement import SettlementState
 from .requirements import Stage
+from .registry_executor import run_synthetic
 
 
 class Progress(StrEnum):
@@ -39,29 +40,33 @@ class PostcardWorkflow:
         # Durable state and provider contracts decide every transition. An explicit
         # continuation can start a never-sent step. Passive recovery never does.
         text_operation, image_operation = self.operations(draft, gate)
-        result = self.drafts.artifact(draft, 'result')
+        result = await run_synthetic(self.drafts.artifact, draft, 'result')
         if result is not None:
-            return self._settle(draft, gate, context, image_operation, result[1])
+            return await run_synthetic(self._settle, draft, gate, context, image_operation, result[1])
 
-        image_state = self.journal.state(image_operation)
-        corrected = self.drafts.artifact(draft, 'corrected')
-        text_state = self.journal.state(text_operation)
+        image_state = await run_synthetic(self.journal.state, image_operation)
+        corrected = await run_synthetic(self.drafts.artifact, draft, 'corrected')
+        text_state = await run_synthetic(self.journal.state, text_operation)
         unknown = (State.STARTED, State.SUBMITTED, State.UNCERTAIN, State.COMPLETED)
         if image_state in unknown or (corrected is None and text_state in unknown):
             return Progress.HOLD
-        if corrected is not None and not self.journal.record_saved(text_operation, corrected[1], completed=True):
+        if corrected is not None and not await run_synthetic(self.journal.record_saved, text_operation, corrected[1], completed=True):
             return Progress.HOLD
         if time() >= draft.expires:
-            return self._block_unsent(draft, text_operation, image_operation)
+            return await run_synthetic(self._block_unsent, draft, text_operation, image_operation)
         if not allow_new:
             return Progress.READY
 
         paid = context(draft, Stage.BEFORE_PAID_OPERATION)
         image = context(draft, Stage.BEFORE_PROVIDER)
         text = context(draft, Stage.BEFORE_TEXT_PROVIDER)
-        if not (gate.allows(paid) and gate.allows(image) and (corrected is not None or gate.allows(text))):
-            return self._block_unsent(draft, text_operation, image_operation)
-        if not self.finance.reserve(draft):
+
+        def preflight():
+            return gate.allows(paid) and gate.allows(image) and (corrected is not None or gate.allows(text))
+
+        if not await run_synthetic(preflight):
+            return await run_synthetic(self._block_unsent, draft, text_operation, image_operation)
+        if not await run_synthetic(self.finance.reserve, draft):
             return Progress.NO_ENTITLEMENT
 
         def can_send(request):
@@ -71,43 +76,43 @@ class PostcardWorkflow:
             return permits
 
         if corrected is None:
-            wish = self.drafts.artifact(draft, 'wish')
+            wish = await run_synthetic(self.drafts.artifact, draft, 'wish')
             if wish is None:
-                return self._block_unsent(draft, text_operation, image_operation)
+                return await run_synthetic(self._block_unsent, draft, text_operation, image_operation)
             progress = await self._send(draft, text_operation, can_send(text), 'corrected',
                                         self.correct_text, wish[0])
             if progress is Progress.BLOCKED:
-                return self._block_unsent(draft, text_operation, image_operation)
+                return await run_synthetic(self._block_unsent, draft, text_operation, image_operation)
             if progress is not Progress.READY:
                 return progress
-            corrected = self.drafts.artifact(draft, 'corrected')
-            if not self.journal.record_saved(text_operation, corrected[1], completed=True):
+            corrected = await run_synthetic(self.drafts.artifact, draft, 'corrected')
+            if not await run_synthetic(self.journal.record_saved, text_operation, corrected[1], completed=True):
                 return Progress.HOLD
 
-        photo = self.drafts.artifact(draft, 'photo')
+        photo = await run_synthetic(self.drafts.artifact, draft, 'photo')
         if photo is None:
-            return self._block_unsent(draft, text_operation, image_operation)
+            return await run_synthetic(self._block_unsent, draft, text_operation, image_operation)
         progress = await self._send(draft, image_operation, can_send(image), 'result',
                                     self.provider, photo[0], corrected[0])
         if progress is Progress.BLOCKED:
-            return self._block_unsent(draft, text_operation, image_operation)
+            return await run_synthetic(self._block_unsent, draft, text_operation, image_operation)
         if progress is not Progress.READY:
             return progress
-        result = self.drafts.artifact(draft, 'result')
-        return self._settle(draft, gate, context, image_operation, result[1])
+        result = await run_synthetic(self.drafts.artifact, draft, 'result')
+        return await run_synthetic(self._settle, draft, gate, context, image_operation, result[1])
 
     async def _send(self, draft, operation, permits, slot, provider, *args):
-        claim = self.journal.claim(operation, permits)
-        if not claim or not self.journal.begin(claim, permits):
-            return Progress.BLOCKED if self.journal.state(operation) is State.BLOCKED else Progress.HOLD
+        claim = await run_synthetic(self.journal.claim, operation, permits)
+        if not claim or not await run_synthetic(self.journal.begin, claim, permits):
+            return Progress.BLOCKED if await run_synthetic(self.journal.state, operation) is State.BLOCKED else Progress.HOLD
         try:
             payload = await provider(*args)
             if slot == 'corrected' and (type(payload) is not str or not 1 <= len(payload) <= 300):
                 raise ValueError('Invalid fixture correction.')
-            self.drafts.save_outcome(draft, slot, payload)
+            await run_synthetic(self.drafts.save_outcome, draft, slot, payload)
         except Exception:
-            self.journal.finish(claim, State.UNCERTAIN)
-            self.finance.hold(draft)
+            await run_synthetic(self.journal.finish, claim, State.UNCERTAIN)
+            await run_synthetic(self.finance.hold, draft)
             return Progress.HOLD
         return Progress.READY
 

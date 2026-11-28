@@ -11,6 +11,7 @@ from .models import Actor
 from .repository import WorkingPrivacyRepository
 from .service import PrivacyService
 from .settings import PrivacySettings
+from .working_owner import lost_online_fence, owner_for
 
 
 class GateMode(StrEnum):
@@ -29,6 +30,8 @@ class GatePolicy:
     @classmethod
     def from_env(cls, channel: str) -> 'GatePolicy':
         fence, identity = read_fence(channel.lower())
+        if fence is FenceStatus.NEVER and lost_online_fence(channel.lower()):
+            return cls(GateMode.HOLD)
         env = os.environ
         gate_mode = env.get('PRIVACY_GATE_MODE', 'off').strip().lower()
         requested = env.get(f'PRIVACY_{channel}_ENFORCEMENT', 'false').strip().lower()
@@ -57,9 +60,9 @@ class GatePolicy:
 
     def repository_for(self, actor: Actor) -> WorkingPrivacyRepository | None:
         if self.mode is GateMode.PILOT and self.working_registry is not None and actor == self.pilot:
-            repository = WorkingPrivacyRepository(self.working_registry)
-            if repository.identity() == self.registry_identity:
-                return repository
+            owner = owner_for(self.working_registry)
+            if owner is not None and owner.identity == self.registry_identity and owner.available():
+                return owner.repository
         return None
 
     def service_for(self, actor: Actor) -> PrivacyService | None:

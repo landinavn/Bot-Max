@@ -1,6 +1,5 @@
 """Server-owned classification and a live permission read before each MAX send."""
 
-import asyncio
 from dataclasses import dataclass
 from hashlib import file_digest
 from hmac import digest as hmac_digest
@@ -17,6 +16,7 @@ from .gate_settings import GateMode, GatePolicy
 from .models import Actor, Permission, Scope
 from .repository import WorkingPrivacyRepository
 from .service import PrivacyService
+from .working_owner import owner_for
 
 
 class MessageKind(StrEnum):
@@ -47,14 +47,19 @@ async def allows_max_message(user_id: int, kind: MessageKind) -> bool:
         return False
 
     def check():
-        try:
-            actor = Actor.from_max(user_id)
-            service = policy.service_for(actor)
-            return service is not None and service.allows_marketing_messages(actor)
-        except PrivacyError:
-            return False
+        stamp = owner.dispatch_stamp()
+        actor = Actor.from_max(user_id)
+        service = policy.service_for(actor)
+        return stamp, service is not None and service.allows_marketing_messages(actor)
 
-    return await asyncio.to_thread(check)
+    owner = owner_for(policy.working_registry)
+    if owner is None:
+        return False
+    try:
+        stamp, allowed = await owner.run(check)
+        return allowed and owner.can_dispatch(stamp)
+    except PrivacyError:
+        return False
 
 
 class MarketingStatus(StrEnum):
@@ -167,8 +172,7 @@ async def send_marketing(bot, *, user_id: int, campaign: str, part: int = 0, ver
     if policy.mode is GateMode.HOLD:
         return MarketingResult(MarketingStatus.HOLD)
 
-    def disposition(journal, operation, template):
-        state = journal.state(operation, campaign_template=template)
+    def disposition(state):
         if state is State.SENT:
             return MarketingStatus.ALREADY_SENT
         if state in (State.STARTED, State.UNCERTAIN):
@@ -179,6 +183,7 @@ async def send_marketing(bot, *, user_id: int, campaign: str, part: int = 0, ver
 
     def prepare():
         try:
+            stamp = owner.dispatch_stamp()
             actor = Actor.from_max(user_id)
             if actor != policy.pilot:
                 return MarketingStatus.BLOCKED
@@ -195,36 +200,43 @@ async def send_marketing(bot, *, user_id: int, campaign: str, part: int = 0, ver
             journal = DispatchJournal(repository)
             service = PrivacyService(repository)
             if not allow_send:
-                return disposition(journal, operation, template)
+                return disposition(journal.state(operation, campaign_template=template))
 
             def permits(db):
                 return (GatePolicy.from_env('MARKETING') == policy
                         and service.allows_in_transaction(db, actor, Permission.MARKETING, Scope()))
 
-            claim = journal.claim(operation, permits, campaign_template=template)
-            if claim and journal.begin(claim, permits):
-                return journal, claim, wire
+            claim, state = journal.prepare_marketing(operation, template, permits)
+            if claim:
+                return journal, claim, wire, stamp
             if GatePolicy.from_env('MARKETING') != policy:
                 return MarketingStatus.HOLD
-            return disposition(journal, operation, template)
+            return disposition(state)
         except (PrivacyAccessDenied, AttributeError, IndexError, TypeError, ValueError):
             return MarketingStatus.BINDING_MISMATCH
-        except PrivacyError:
-            return MarketingStatus.HOLD
 
-    ready = await asyncio.to_thread(prepare)
+    owner = owner_for(policy.working_registry)
+    if owner is None:
+        return MarketingResult(MarketingStatus.HOLD)
+    try:
+        ready = await owner.run(prepare)
+    except PrivacyError:
+        return MarketingResult(MarketingStatus.HOLD)
     if isinstance(ready, MarketingStatus):
         return MarketingResult(ready)
-    journal, claim, wire = ready
+    journal, claim, wire, stamp = ready
+    if not owner.can_dispatch(stamp):
+        # Preserve the committed marker. The next attempt must reconcile it.
+        return MarketingResult(MarketingStatus.UNKNOWN)
     try:
         result = await _send_once(bot, user_id, wire, message)
     except Exception:
         result = None
     try:
-        if result is not None and await asyncio.to_thread(journal.finish, claim, State.SENT):
+        if result is not None and await owner.run(journal.finish, claim, State.SENT):
             return MarketingResult(MarketingStatus.SENT)
         if result is None:
-            await asyncio.to_thread(journal.finish, claim, State.UNCERTAIN)
+            await owner.run(journal.finish, claim, State.UNCERTAIN)
     except PrivacyError:
         pass  # The durable dispatch_started marker already fences retries.
     return MarketingResult(MarketingStatus.UNKNOWN)

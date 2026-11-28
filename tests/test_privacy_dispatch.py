@@ -20,7 +20,7 @@ from privacy.marketing_gate import MarketingStatus, MessageKind, allows_max_mess
 from privacy.models import Action, Actor, Permission, Scope
 from privacy.pilot_repository import PilotRepository
 from privacy.repository import PrivacyRepository, WorkingPrivacyRepository
-from test_privacy_gates import MAX, USER, apply, publish_document, working
+from test_privacy_gates import MAX, USER, apply, on_owner, owned_working, publish_document, working
 from test_privacy_max import snapshot
 
 
@@ -28,7 +28,8 @@ def market_operation():
     return Operation.create('marketing', 'TEST:campaign:1', MAX.subject.identifier, 'TEST-campaign', 1)
 
 
-async def test_durable_fence_survives_full_config_reset_and_incomplete_marker(working, monkeypatch):
+async def test_durable_fence_survives_full_config_reset_and_incomplete_marker(owned_working, monkeypatch):
+    working = owned_working
     from privacy import activation_fence
 
     doc = publish_document(working, Permission.MARKETING)
@@ -56,7 +57,8 @@ def test_identity_mismatch_is_closed(working, tmp_path, monkeypatch):
     assert policy.repository_for(MAX) is None
 
 
-async def test_ad_revocation_between_list_and_send_and_unknown_timeout_does_not_resend(working):
+async def test_ad_revocation_between_list_and_send_and_unknown_timeout_does_not_resend(owned_working):
+    working = owned_working
     doc = publish_document(working, Permission.MARKETING)
     service = PrivacyService(working)
     bot = SimpleNamespace(send_message=AsyncMock(side_effect=TimeoutError('TEST network uncertainty')))
@@ -70,8 +72,11 @@ async def test_ad_revocation_between_list_and_send_and_unknown_timeout_does_not_
     apply(service, MAX, doc)
     result = await send_marketing(bot, user_id=USER, campaign='TEST-campaign', part=1, text='TEST')
     assert result.status is MarketingStatus.UNKNOWN
-    with working._transaction() as db:
-        assert db.execute('SELECT state FROM dispatch_events ORDER BY id DESC LIMIT 1').fetchone() == ('uncertain',)
+    def state():
+        with working._transaction() as db:
+            return db.execute('SELECT state FROM dispatch_events ORDER BY id DESC LIMIT 1').fetchone()
+
+    assert on_owner(working, state) == ('uncertain',)
     result = await send_marketing(bot, user_id=USER, campaign='TEST-campaign', part=1, text='TEST')
     assert result.status is MarketingStatus.UNKNOWN
     bot.send_message.assert_awaited_once()
@@ -227,7 +232,8 @@ def test_pilot_can_withdraw_after_10000_events(tmp_path):
     assert not service.allows_marketing_messages(MAX)
 
 
-async def test_marketing_confirmed_part_reconciles_after_revocation_but_changed_content_does_not(working, monkeypatch):
+async def test_marketing_confirmed_part_reconciles_after_revocation_but_changed_content_does_not(owned_working, monkeypatch):
+    working = owned_working
     from maxapi.types import AttachmentUpload
     from maxapi.types.attachments.upload import AttachmentPayload
 
@@ -254,7 +260,8 @@ async def test_marketing_confirmed_part_reconciles_after_revocation_but_changed_
     bot.send_message.assert_awaited_once()
 
 
-async def test_max_marketing_post_has_no_sdk_retry_on_server_error(working, monkeypatch):
+async def test_max_marketing_post_has_no_sdk_retry_on_server_error(owned_working, monkeypatch):
+    working = owned_working
     from contextlib import asynccontextmanager
 
     from maxapi import Bot
@@ -315,7 +322,8 @@ async def test_backup_inventory_keeps_channels_held_after_activation_root_loss(w
         WorkingPrivacyRepository(working.path)
 
 
-async def test_mother_campaign_repairs_legacy_progress_after_max_success(working, credit_db, tmp_path, monkeypatch):
+async def test_mother_campaign_repairs_legacy_progress_after_max_success(owned_working, credit_db, tmp_path, monkeypatch):
+    working = owned_working
     import database
     import handlers
     import mother_broadcast as campaign

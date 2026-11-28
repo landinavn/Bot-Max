@@ -68,36 +68,53 @@ class DispatchJournal:
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 300:
             raise InvalidPrivacyInput('Invalid dispatch lease.')
         with self._repository._transaction(write=True) as db:
-            now = int(self._clock())
-            row = _latest(db, operation)
-            if campaign_template is not None and _latest(db, campaign_template) is None:
-                _append(db, campaign_template, State.PENDING, now)
-            if row is None:
-                _append(db, operation, operation.initial, now)
-            elif (row[0] not in (State.PENDING, State.WAITING, State.AUTHORIZED, State.CLAIMED, State.BLOCKED)
-                  or (row[0] is State.CLAIMED and row[2] > now)):
-                return None
-            if not permits(db):
-                if not row or row[0] is not State.BLOCKED:
-                    _append(db, operation, State.BLOCKED, now)
-                return None
-            token = str(uuid4())
-            if operation.initial is State.WAITING:
-                _append(db, operation, State.AUTHORIZED, now)
-            _append(db, operation, State.CLAIMED, now, token, now + lease_seconds)
-            return Claim(operation, token)
+            return self._claim(db, operation, permits, lease_seconds, campaign_template)
+
+    def _claim(self, db, operation, permits, lease_seconds, campaign_template):
+        now = int(self._clock())
+        row = _latest(db, operation)
+        if campaign_template is not None and _latest(db, campaign_template) is None:
+            _append(db, campaign_template, State.PENDING, now)
+        if row is None:
+            _append(db, operation, operation.initial, now)
+        elif (row[0] not in (State.PENDING, State.WAITING, State.AUTHORIZED, State.CLAIMED, State.BLOCKED)
+              or (row[0] is State.CLAIMED and row[2] > now)):
+            return None
+        if not permits(db):
+            if not row or row[0] is not State.BLOCKED:
+                _append(db, operation, State.BLOCKED, now)
+            return None
+        token = str(uuid4())
+        if operation.initial is State.WAITING:
+            _append(db, operation, State.AUTHORIZED, now)
+        _append(db, operation, State.CLAIMED, now, token, now + lease_seconds)
+        return Claim(operation, token)
 
     def begin(self, claim: Claim, permits) -> bool:
         with self._repository._transaction(write=True) as db:
-            now = int(self._clock())
-            row = _latest(db, claim.operation)
-            if not row or row[0] is not State.CLAIMED or row[1] != claim.token or row[2] <= now:
-                return False
-            if not permits(db):
-                _append(db, claim.operation, State.BLOCKED, now)
-                return False
-            _append(db, claim.operation, State.STARTED, now, claim.token)
-            return True
+            return self._begin(db, claim, permits)
+
+    def _begin(self, db, claim, permits):
+        now = int(self._clock())
+        row = _latest(db, claim.operation)
+        if not row or row[0] is not State.CLAIMED or row[1] != claim.token or row[2] <= now:
+            return False
+        if not permits(db):
+            _append(db, claim.operation, State.BLOCKED, now)
+            return False
+        _append(db, claim.operation, State.STARTED, now, claim.token)
+        return True
+
+    def prepare_marketing(self, operation, campaign_template, permits):
+        """Claim and mark one part in the same verified transaction, before any network I/O."""
+        if operation.initial is not State.PENDING:
+            raise InvalidPrivacyInput('Expected a marketing operation.')
+        with self._repository._transaction(write=True) as db:
+            claim = self._claim(db, operation, permits, 30, campaign_template)
+            if claim and self._begin(db, claim, permits):
+                return claim, State.STARTED
+            row = _latest(db, operation)
+            return None, row[0] if row else None
 
     def finish(self, claim: Claim, state: State) -> bool:
         """Record a trusted outcome. UNCERTAIN never authorizes another POST."""

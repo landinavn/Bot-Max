@@ -1,6 +1,5 @@
 """Separate analytics purposes and a typed, minimal offline conversion payload."""
 
-import asyncio
 from dataclasses import dataclass
 import re
 
@@ -9,6 +8,7 @@ from .gate_settings import GateMode, GatePolicy
 from .models import Actor, Purpose
 from .repository import WorkingPrivacyRepository
 from .service import PrivacyService
+from .working_owner import owner_for
 
 
 def permitted(repository: WorkingPrivacyRepository, actor: Actor, purpose: Purpose) -> bool:
@@ -33,14 +33,19 @@ async def allows_offline(policy: GatePolicy, user_id: int) -> bool:
         return True
 
     def check():
-        try:
-            actor = Actor.from_max(user_id)
-            service = policy.service_for(actor)
-            return service is not None and _permitted(service, actor, Purpose.OFFLINE_CONVERSIONS)
-        except PrivacyError:
-            return False
+        stamp = owner.dispatch_stamp()
+        actor = Actor.from_max(user_id)
+        service = policy.service_for(actor)
+        return stamp, service is not None and _permitted(service, actor, Purpose.OFFLINE_CONVERSIONS)
 
-    return await asyncio.to_thread(check)
+    owner = owner_for(policy.working_registry)
+    if owner is None:
+        return False
+    try:
+        stamp, allowed = await owner.run(check)
+        return allowed and owner.can_dispatch(stamp)
+    except PrivacyError:
+        return False
 
 
 @dataclass(frozen=True)

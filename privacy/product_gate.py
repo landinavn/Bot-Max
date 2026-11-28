@@ -60,7 +60,8 @@ class ProductGate:
                     or context.scope.kind not in (ScopeKind.ORDER, ScopeKind.MATERIAL)
                     or (context.stage is not Stage.BEFORE_NEW_RETRY and context.operation_id != context.scope.order_id)):
                 return False
-            if context.stage in (Stage.BEFORE_PROVIDER, Stage.BEFORE_PAID_OPERATION, Stage.BEFORE_NEW_RETRY):
+            if context.stage in (Stage.BEFORE_PROVIDER, Stage.BEFORE_TEXT_PROVIDER,
+                                 Stage.BEFORE_PAID_OPERATION, Stage.BEFORE_NEW_RETRY):
                 if context.material_bound is not True or context.scope.kind is not ScopeKind.MATERIAL:
                     return False
             matrix = required_permissions(context.product, context.inputs, context.stage)

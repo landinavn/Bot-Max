@@ -16,7 +16,7 @@ from privacy.activation_fence import FenceStatus, read_fence
 from privacy.dispatch import DispatchJournal, Operation, State
 from privacy.errors import PrivacyAccessDenied, RegistryUnavailable
 from privacy.gate_settings import GateMode, GatePolicy
-from privacy.marketing_gate import MessageKind, SKIPPED, allows_max_message, send_marketing
+from privacy.marketing_gate import MarketingStatus, MessageKind, allows_max_message, send_marketing
 from privacy.models import Action, Actor, Permission, Scope
 from privacy.pilot_repository import PilotRepository
 from privacy.repository import PrivacyRepository, WorkingPrivacyRepository
@@ -63,15 +63,17 @@ async def test_ad_revocation_between_list_and_send_and_unknown_timeout_does_not_
     recipients = [USER]
     apply(service, MAX, doc)
     apply(service, MAX, doc, method='revoke')
-    assert await send_marketing(bot, user_id=recipients[0], campaign='TEST-campaign', part=1, text='TEST') is SKIPPED
+    result = await send_marketing(bot, user_id=recipients[0], campaign='TEST-campaign', part=1, text='TEST')
+    assert result.status is MarketingStatus.BLOCKED
     bot.send_message.assert_not_awaited()
 
     apply(service, MAX, doc)
-    with pytest.raises(TimeoutError):
-        await send_marketing(bot, user_id=USER, campaign='TEST-campaign', part=1, text='TEST')
+    result = await send_marketing(bot, user_id=USER, campaign='TEST-campaign', part=1, text='TEST')
+    assert result.status is MarketingStatus.UNKNOWN
     with working._transaction() as db:
         assert db.execute('SELECT state FROM dispatch_events ORDER BY id DESC LIMIT 1').fetchone() == ('uncertain',)
-    assert await send_marketing(bot, user_id=USER, campaign='TEST-campaign', part=1, text='TEST') is SKIPPED
+    result = await send_marketing(bot, user_id=USER, campaign='TEST-campaign', part=1, text='TEST')
+    assert result.status is MarketingStatus.UNKNOWN
     bot.send_message.assert_awaited_once()
 
 
@@ -223,3 +225,126 @@ def test_pilot_can_withdraw_after_10000_events(tmp_path):
                        ((*row[1:-1], str(uuid4())) for _ in range(9999)))
     apply(service, MAX, doc, method='revoke')
     assert not service.allows_marketing_messages(MAX)
+
+
+async def test_marketing_confirmed_part_reconciles_after_revocation_but_changed_content_does_not(working, monkeypatch):
+    from maxapi.types import AttachmentUpload
+    from maxapi.types.attachments.upload import AttachmentPayload
+
+    doc = publish_document(working, Permission.MARKETING)
+    service = PrivacyService(working)
+    apply(service, MAX, doc)
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=object()))
+    stable = ('a' * 64,)
+
+    async def send(token='TEST-token', *, recipient=USER, **options):
+        attachment = AttachmentUpload(type='video', payload=AttachmentPayload(token=token))
+        values = {'version': 1, 'media_sources': stable, 'text': 'TEST', 'attachments': [attachment]}
+        return await send_marketing(bot, user_id=recipient, campaign='TEST-campaign', **(values | options))
+
+    assert (await send()).status is MarketingStatus.SENT
+    apply(service, MAX, doc, method='revoke')
+    assert (await send('TEST-reuploaded', allow_send=False)).status is MarketingStatus.ALREADY_SENT
+    assert (await send(text='TEST changed')).status is MarketingStatus.BINDING_MISMATCH
+    assert (await send(version=2)).status is MarketingStatus.BINDING_MISMATCH
+    assert (await send(media_sources=('b' * 64,))).status is MarketingStatus.BINDING_MISMATCH
+    monkeypatch.setenv('PRIVACY_PILOT_USER_ID', str(USER + 1))
+    apply(service, Actor.from_max(USER + 1), doc)
+    assert (await send(recipient=USER + 1, text='TEST changed')).status is MarketingStatus.BINDING_MISMATCH
+    bot.send_message.assert_awaited_once()
+
+
+async def test_max_marketing_post_has_no_sdk_retry_on_server_error(working, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from maxapi import Bot
+
+    publish = publish_document(working, Permission.MARKETING)
+    apply(PrivacyService(working), MAX, publish)
+    bot = Bot(token='TEST-mocked')
+    calls = []
+
+    @asynccontextmanager
+    async def post(*args, **kwargs):
+        calls.append(kwargs)
+        yield SimpleNamespace(status=503)
+
+    monkeypatch.setattr(bot, 'ensure_session', AsyncMock(return_value=SimpleNamespace(post=post)))
+    for _ in range(2):
+        outcome = await send_marketing(bot, user_id=USER, campaign='TEST-once', text='TEST-content')
+        assert outcome.status is MarketingStatus.UNKNOWN
+    assert len(calls) == 1 and calls[0]['allow_redirects'] is False
+
+
+async def test_backup_inventory_keeps_channels_held_after_activation_root_loss(working, monkeypatch):
+    from shutil import copyfile, rmtree
+
+    from privacy import activation_fence
+
+    # The off-host inventory supplies the fact local evaluation cannot infer.
+    root = activation_fence.FENCE_ROOT
+    inventory = {channel: read_fence(channel)[1] for channel in ('marketing', 'analytics')}
+    assert all(inventory.values())
+    rmtree(root)
+    assert read_fence('marketing')[0] is FenceStatus.NEVER
+    monkeypatch.setenv('PRIVACY_GATE_MODE', 'hold')
+    assert GatePolicy.from_env('MARKETING').mode is GateMode.HOLD
+    assert GatePolicy.from_env('ANALYTICS').mode is GateMode.HOLD
+
+    root.mkdir(mode=0o700)
+    for channel in inventory:
+        (root / channel).mkdir(mode=0o700)
+    monkeypatch.delenv('PRIVACY_GATE_MODE')
+    assert not await allows_max_message(USER, MessageKind.MARKETING)
+    assert GatePolicy.from_env('ANALYTICS').mode is GateMode.HOLD
+
+    # An independently retained checkpoint still detects a locally consistent rollback.
+    checkpoint = working.path.with_name(working.path.name + '.journals-checkpoint')
+    doc = publish_document(working, Permission.MARKETING)
+    service = PrivacyService(working)
+    apply(service, MAX, doc)
+    old_db, old_checkpoint = working.path.read_bytes(), checkpoint.read_bytes()
+    apply(service, MAX, doc, method='revoke')
+    independent = root.parent / 'independent-checkpoint-fixture'
+    independent.write_bytes(checkpoint.read_bytes())
+    working.path.write_bytes(old_db)
+    checkpoint.write_bytes(old_checkpoint)
+    assert checkpoint.read_bytes() != independent.read_bytes()
+    copyfile(independent, checkpoint)
+    with pytest.raises(RegistryUnavailable):
+        WorkingPrivacyRepository(working.path)
+
+
+async def test_mother_campaign_repairs_legacy_progress_after_max_success(working, credit_db, tmp_path, monkeypatch):
+    import database
+    import handlers
+    import mother_broadcast as campaign
+    from maxapi.types import AttachmentUpload
+    from maxapi.types.attachments.upload import AttachmentPayload
+
+    doc = publish_document(working, Permission.MARKETING)
+    apply(PrivacyService(working), MAX, doc)
+    await database.add_credits(USER, 1)
+    example = tmp_path / 'TEST-example.mp4'
+    example.write_bytes(b'TEST campaign bytes')
+    monkeypatch.setattr(campaign, 'EXAMPLE', example)
+    uploads = iter(('TEST-token-1', 'TEST-token-2'))
+
+    async def example_attachment(bot):
+        return AttachmentUpload(type='video', payload=AttachmentPayload(token=next(uploads)))
+
+    monkeypatch.setattr(campaign, 'example_attachment', example_attachment)
+    reply = AsyncMock()
+    monkeypatch.setattr(handlers, '_reply', reply)
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=object()))
+    event = SimpleNamespace(bot=bot)
+    progress = campaign.progress
+    monkeypatch.setattr(campaign, 'progress', AsyncMock(side_effect=RuntimeError('TEST interruption')))
+    await campaign.send(event, asyncio.Lock())
+    bot.send_message.assert_awaited_once()
+    monkeypatch.setattr(campaign, 'progress', progress)
+
+    await campaign.send(event, asyncio.Lock())
+    assert bot.send_message.await_count == 2
+    assert bot.send_message.await_args.kwargs['text'] == campaign.TEXT
+    assert (await database.get_all_counters())['mother_broadcast_delivered'] == 1

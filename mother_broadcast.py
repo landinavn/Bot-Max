@@ -73,7 +73,7 @@ async def progress(user,index,total):
 
 
 async def send(event,lock):
-    from privacy.marketing_gate import SKIPPED, send_marketing
+    from privacy.marketing_gate import fingerprint_media, send_marketing
     from handlers import _reply,max_error_status
     if lock.locked():
         await _reply(event,'Рассылка уже выполняется.');return
@@ -82,7 +82,10 @@ async def send(event,lock):
         if not users:
             await _reply(event,'✅ Рассылка завершена. Успешно: 0, Ошибок: 0.');return
         # Upload/validate the single shared example before contacting any subscribers.
+        fingerprints = await asyncio.to_thread(fingerprint_media, EXAMPLE)
         content=await messages(event.bot)
+        if fingerprints != await asyncio.to_thread(fingerprint_media, EXAMPLE):
+            raise ValueError('Campaign media changed during upload.')
         async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
             await db.execute(SCHEMA);await db.commit()
         success=failed=0;stopped=False
@@ -96,10 +99,11 @@ async def send(event,lock):
                 for index,(text,attachments) in enumerate(content):
                     if row and index<row[0]:continue
                     sent = await send_marketing(event.bot, user_id=user, campaign=CAMPAIGN, part=index,
-                                                  text=text, attachments=attachments)
-                    if sent is SKIPPED:
+                                                  text=text, attachments=attachments,
+                                                  media_sources=fingerprints if index == 0 else ())
+                    if sent.deferred:
                         break
-                    if sent is None:raise RuntimeError('MAX не подтвердил отправку.')
+                    if not sent.confirmed:raise RuntimeError('MAX не подтвердил отправку.')
                     await progress(user,index+1,len(content))
                     await asyncio.sleep(.5)
                 else:

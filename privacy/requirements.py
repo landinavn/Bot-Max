@@ -22,6 +22,7 @@ class Stage(StrEnum):
     BEFORE_COLLECTION = 'before_collection'
     BEFORE_INGEST = 'before_ingest'
     BEFORE_PROVIDER = 'before_provider'
+    BEFORE_TEXT_PROVIDER = 'before_text_provider'
     BEFORE_PAID_GENERATION = 'before_paid_generation'
     BEFORE_PAID_OPERATION = 'before_paid_operation'
     BEFORE_NEW_RETRY = 'before_new_retry'

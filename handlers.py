@@ -1687,7 +1687,7 @@ def create_router(
                     last_image_batch_id=data["batch_id"],
                 )
             from privacy.gate_settings import GateMode, GatePolicy
-            from privacy.marketing_gate import MessageKind, SKIPPED, allows_max_message, send_marketing
+            from privacy.marketing_gate import MessageKind, allows_max_message, send_marketing
 
             async def offer_reply(kind, text, attachments):
                 if GatePolicy.from_env('MARKETING').mode is GateMode.OFF:
@@ -1697,7 +1697,7 @@ def create_router(
                     return False
                 result = await send_marketing(bot, user_id=credit_user_id, campaign=kind + ':' + data["batch_id"],
                                               text=text, attachments=attachments)
-                return result is not SKIPPED
+                return result.confirmed
 
             data = await context.get_data()
             if (is_postcard and not data.get('video_upsell_sent')
@@ -2199,7 +2199,7 @@ def create_router(
 
     @router.message_created(Command('broadcast_1111'))
     async def broadcast_1111(event: MessageCreated):
-        from privacy.marketing_gate import SKIPPED, send_marketing
+        from privacy.marketing_gate import fingerprint_media, send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1]!=admin_user_id: return
         if not promo1111.open_now():
@@ -2208,7 +2208,14 @@ def create_router(
             await _reply(event,'Рассылка уже выполняется. Дождитесь завершения.'); return
         async with broadcast_lock:
             try:
+                photo_paths = tuple(EXAMPLES_DIR / name for name in START_EXAMPLE_FILES[:4])
+                video_path = EXAMPLES_DIR / promo1111.ANIMATION_EXAMPLE
+                paths = (*photo_paths, video_path if video_path.is_file() else None)
+                fingerprints = await asyncio.to_thread(fingerprint_media, *paths)
                 messages=await promo1111_messages(event.bot)
+                if fingerprints != await asyncio.to_thread(fingerprint_media, *paths):
+                    raise ValueError('Campaign media changed during upload.')
+                part_sources = (fingerprints[:4], fingerprints[4:] if paths[-1] else (), ())
             except Exception:
                 logger.exception('Не удалось подготовить рассылку 11.11:')
                 await _reply(event,'Рассылка отменена: проверьте первые 4 фото главного меню в examples. Подписчикам ничего не отправлено.'); return
@@ -2223,10 +2230,11 @@ def create_router(
                         if row and index<row['next_message']: continue
                         if not promo1111.open_now(): raise PromoUnavailableError(promo1111.EXPIRED)
                         sent = await send_marketing(event.bot, user_id=user_id, campaign='promo-1111-2026',
-                                                    part=index, text=text, attachments=attachments)
-                        if sent is SKIPPED:
+                                                    part=index, text=text, attachments=attachments,
+                                                    media_sources=part_sources[index])
+                        if sent.deferred:
                             break
-                        if sent is None: raise RuntimeError('MAX не подтвердил рассылку.')
+                        if not sent.confirmed: raise RuntimeError('MAX не подтвердил рассылку.')
                         await promo1111.progress(user_id,index+1,activate=index==len(messages)-1)
                         await asyncio.sleep(0.5)
                     else:
@@ -2281,7 +2289,7 @@ def create_router(
 
     @router.message_created(Command('broadcast_update'))
     async def broadcast_update(event: MessageCreated) -> None:
-        from privacy.marketing_gate import SKIPPED, send_marketing
+        from privacy.marketing_gate import fingerprint_media, send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
@@ -2294,7 +2302,16 @@ def create_router(
                 await _reply(event, '✅ Рассылка завершена! Успешно: 0, Ошибок: 0')
                 return
             try:
+                paths = tuple(EXAMPLES_DIR / name for name in (*BROADCAST_UPDATE_PHOTOS,
+                              *(video for video, _ in BROADCAST_UPDATE_VIDEOS)))
+                fingerprints = await asyncio.to_thread(fingerprint_media, *paths)
                 messages = await broadcast_update_messages(event.bot)
+                if fingerprints != await asyncio.to_thread(fingerprint_media, *paths):
+                    raise ValueError('Campaign media changed during upload.')
+                photo_count = len(BROADCAST_UPDATE_PHOTOS)
+                part_sources = [fingerprints[:photo_count]]
+                for index in range(photo_count, len(paths)):
+                    part_sources.append(fingerprints[index:index + 1])
             except Exception:
                 logger.exception('Не удалось загрузить примеры обновления:')
                 await _reply(event, 'Рассылка отменена: не удалось загрузить все 6 примеров. '
@@ -2310,10 +2327,11 @@ def create_router(
                         continue
                     for index, (text, attachments) in enumerate(messages):
                         sent = await send_marketing(event.bot, user_id=user_id, campaign='update-announcement-v1',
-                                                    part=index, text=text, attachments=attachments)
-                        if sent is SKIPPED:
+                                                    part=index, text=text, attachments=attachments,
+                                                    media_sources=part_sources[index])
+                        if sent.deferred:
                             break
-                        if sent is None:
+                        if not sent.confirmed:
                             raise RuntimeError('MAX не подтвердил отправку части анонса.')
                         await asyncio.sleep(0.5)
                     else:
@@ -2335,7 +2353,7 @@ def create_router(
             await _reply(event, f'{title}! Успешно: {success_count}, Ошибок: {failed_count}')
 
     async def segmented_broadcast(event: MessageCreated, *, has_generated: bool) -> None:
-        from privacy.marketing_gate import SKIPPED, send_marketing
+        from privacy.marketing_gate import fingerprint_media, send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
@@ -2352,6 +2370,8 @@ def create_router(
             # Полный альбом обязателен. Загружаем один раз и переиспользуем токены.
             examples = []
             try:
+                paths = tuple(EXAMPLES_DIR / filename for filename in BROADCAST_EXAMPLE_FILES)
+                fingerprints = await asyncio.to_thread(fingerprint_media, *paths)
                 for filename in BROADCAST_EXAMPLE_FILES:
                     path = EXAMPLES_DIR / filename
                     if not path.is_file():
@@ -2360,6 +2380,8 @@ def create_router(
                     if not isinstance(image.payload.token, str) or not image.payload.token.strip():
                         raise RuntimeError("MAX вернул пустой media token.")
                     examples.append(image)
+                if fingerprints != await asyncio.to_thread(fingerprint_media, *paths):
+                    raise ValueError('Campaign media changed during upload.')
             except Exception as exc:
                 await log_max_error(exc, logger)
                 await _reply(event, "Рассылка отменена: не удалось загрузить все 4 примера. Проверьте examples и логи.")
@@ -2391,9 +2413,12 @@ def create_router(
                     # Четыре фото и кнопка отправляются одним сообщением.
                     campaign = 'segmented-generated-v1' if has_generated else 'segmented-new-v1'
                     sent = await send_marketing(event.bot, user_id=user_id, campaign=campaign, text=text,
-                                                attachments=attachments, parse_mode=ParseMode.MARKDOWN)
-                    if sent is SKIPPED:
+                                                attachments=attachments, parse_mode=ParseMode.MARKDOWN,
+                                                media_sources=fingerprints)
+                    if sent.deferred:
                         continue
+                    if not (sent.confirmed or sent.legacy):
+                        raise RuntimeError('MAX не подтвердил рассылку.')
                     success_count += 1
                 except Exception as exc:
                     failed_count += 1
@@ -2417,7 +2442,7 @@ def create_router(
 
     @router.message_created(Command("broadcast_reminder"))
     async def broadcast_reminder(event: MessageCreated) -> None:
-        from privacy.marketing_gate import SKIPPED, send_marketing
+        from privacy.marketing_gate import send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
@@ -2444,8 +2469,10 @@ def create_router(
                         continue
                     sent = await send_marketing(event.bot, user_id=user_id, campaign='promo-reminder-v1',
                                                 text=text, attachments=[keyboard])
-                    if sent is SKIPPED:
+                    if sent.deferred:
                         continue
+                    if not (sent.confirmed or sent.legacy):
+                        raise RuntimeError('MAX не подтвердил рассылку.')
                     success += 1
                 except Exception as exc:
                     failed += 1
@@ -5679,14 +5706,20 @@ def create_router(
     if postcard_privacy_pilot is not None:
         @router.message_callback(F.callback.payload.startswith('pc:'))
         async def postcard_privacy_action(event: MessageCallback, context: MemoryContext):
-            await postcard_privacy_pilot.callback(event, context)
+            await postcard_privacy_pilot.callback(
+                event, context, waiting_state=PosterStates.waiting_for_photo,
+                text_state=PosterStates.waiting_for_card_text,
+            )
 
     async def start_mode_photo(event, context, mode, *, video=False, music_order_id=None, seed=None):
         if postcard_privacy_requested(mode, video=video):
             if postcard_privacy_pilot is None:
                 await postcard_privacy_hold(event)
             else:
-                await postcard_privacy_pilot.open(event, context, waiting_state=PosterStates.waiting_for_photo)
+                await postcard_privacy_pilot.open(
+                    event, context, waiting_state=PosterStates.waiting_for_photo,
+                    text_state=PosterStates.waiting_for_card_text,
+                )
             return
         await context.clear()
         if seed:await context.update_data(**seed)

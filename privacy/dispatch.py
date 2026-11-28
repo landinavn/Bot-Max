@@ -56,17 +56,22 @@ class DispatchJournal:
         self._repository = repository
         self._clock = clock
 
-    def state(self, operation: Operation) -> State | None:
+    def state(self, operation: Operation, *, campaign_template: Operation | None = None) -> State | None:
         with self._repository._transaction() as db:
+            if campaign_template is not None:
+                _latest(db, campaign_template)
             row = _latest(db, operation)
             return row[0] if row else None
 
-    def claim(self, operation: Operation, permits, *, lease_seconds: int = 30) -> Claim | None:
+    def claim(self, operation: Operation, permits, *, lease_seconds: int = 30,
+              campaign_template: Operation | None = None) -> Claim | None:
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 300:
             raise InvalidPrivacyInput('Invalid dispatch lease.')
         with self._repository._transaction(write=True) as db:
             now = int(self._clock())
             row = _latest(db, operation)
+            if campaign_template is not None and _latest(db, campaign_template) is None:
+                _append(db, campaign_template, State.PENDING, now)
             if row is None:
                 _append(db, operation, operation.initial, now)
             elif (row[0] not in (State.PENDING, State.WAITING, State.AUTHORIZED, State.CLAIMED, State.BLOCKED)
@@ -130,9 +135,29 @@ class DispatchJournal:
                     evidence=digest('verified-receipt', verified_receipt))
             return True
 
+    def record_saved(self, operation: Operation, proof: str, *, completed=False) -> bool:
+        """Accept a digest from the caller's verified durable result store, never issue a claim."""
+        if (operation.initial is not State.WAITING or len(proof) != 64
+                or any(char not in '0123456789abcdef' for char in proof)):
+            raise InvalidPrivacyInput('Invalid saved result proof.')
+        target = State.COMPLETED if completed else State.SUBMITTED
+        with self._repository._transaction(write=True) as db:
+            row = _latest(db, operation)
+            if not row or row[0] not in (State.STARTED, State.SUBMITTED, State.UNCERTAIN, State.COMPLETED):
+                return False
+            if row[3] is not None and row[3] != proof:
+                raise PrivacyAccessDenied('Saved result does not match the dispatch receipt.')
+            if row[0] is State.COMPLETED:
+                return row[3] == proof
+            if row[0] != target or row[3] is None:
+                _append(db, operation, target, int(self._clock()), row[1], evidence=proof)
+            return True
+
     def cancel(self, operation: Operation) -> bool:
         with self._repository._transaction(write=True) as db:
             row = _latest(db, operation)
+            if row and row[0] is State.CANCELLED:
+                return True
             if row and row[0] not in (State.PENDING, State.WAITING, State.BLOCKED, State.CLAIMED, State.AUTHORIZED):
                 return False
             _append(db, operation, State.CANCELLED, int(self._clock()))
@@ -141,14 +166,14 @@ class DispatchJournal:
 
 def _latest(db, operation):
     row = db.execute(
-        'SELECT binding, state, fence, lease_until FROM dispatch_events WHERE operation=? ORDER BY id DESC LIMIT 1',
+        'SELECT binding, state, fence, lease_until, evidence FROM dispatch_events WHERE operation=? ORDER BY id DESC LIMIT 1',
         (operation.key,),
     ).fetchone()
     if row is None:
         return None
     if row[0] != operation.binding:
         raise PrivacyAccessDenied('Dispatch key belongs to another operation binding.')
-    return State(row[1]), row[2], row[3]
+    return State(row[1]), row[2], row[3], row[4]
 
 
 def _append(db, operation, state, now, token=None, lease=None, *, evidence=None):

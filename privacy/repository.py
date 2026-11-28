@@ -32,9 +32,12 @@ class PrivacyRepository:
             if (db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]
                     or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
                 raise RegistryUnavailable('Privacy registry integrity check failed.')
-            for body, digest in db.execute('SELECT body, sha256 FROM documents'):
-                if sha256(body.encode('utf-8')).hexdigest() != digest:
-                    raise RegistryUnavailable('Privacy document integrity check failed.')
+            self._check_contents(db)
+
+    def _check_contents(self, db):
+        for body, digest in db.execute('SELECT body, sha256 FROM documents'):
+            if sha256(body.encode('utf-8')).hexdigest() != digest:
+                raise RegistryUnavailable('Privacy document integrity check failed.')
 
     @classmethod
     def initialize(cls, path: Path, *, web_roots: tuple[Path, ...] = ()) -> 'PrivacyRepository':

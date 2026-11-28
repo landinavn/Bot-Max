@@ -3,6 +3,7 @@ from safe_logging import get_logger
 
 import asyncio
 import logging
+import os
 
 from maxapi import Dispatcher
 from maxapi.context import MemoryContext
@@ -57,6 +58,9 @@ async def main() -> None:
         )
         from private_media import MediaScopeMiddleware
         dispatcher.register_outer_middleware(MediaScopeMiddleware())
+        if os.environ.get('PRIVACY_ENABLED', '').strip().lower() == 'true':
+            from privacy.max_handlers import register_max_privacy
+            register_max_privacy(dispatcher)
         studio_worker = None
         try:
             studio_worker = await configure_studio(bot, dispatcher, config)

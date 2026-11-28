@@ -15,6 +15,7 @@ from privacy.marketing_gate import MessageKind
 from privacy.models import Actor, Permission, Purpose, Scope
 from privacy.pilot_repository import PilotRepository
 from privacy.repository import PrivacyRepository, WorkingPrivacyRepository
+from privacy.working_owner import WorkingRegistryOwner, owner_for
 
 
 USER = 45701
@@ -23,7 +24,18 @@ OFFLINE = Scope(purpose=Purpose.OFFLINE_CONVERSIONS)
 BROWSER = Scope(purpose=Purpose.BROWSER_ANALYTICS)
 
 
+def on_owner(repository, function, *args):
+    owner = owner_for(repository.path)
+    if owner is not None:
+        return owner.executor.submit(function, *args).result(timeout=10)
+    return function(*args)
+
+
 def publish_document(repository, permission, version='1'):
+    return on_owner(repository, _publish_document, repository, permission, version)
+
+
+def _publish_document(repository, permission, version):
     documents = DocumentRegistry(repository)
     draft = documents.register_draft(permission, version, 'ru', 'TEST — synthetic approval fixture')
     documents.approve(draft.reference.document_id)
@@ -31,7 +43,7 @@ def publish_document(repository, permission, version='1'):
 
 
 def apply(service, actor, doc, scope=Scope(), *, method='confirm'):
-    return getattr(service, method)(actor, doc.kind, scope, doc.reference, str(uuid4()))
+    return on_owner(service._repository, getattr(service, method), actor, doc.kind, scope, doc.reference, str(uuid4()))
 
 
 @pytest.fixture
@@ -51,10 +63,27 @@ def working(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv('PRIVACY_REGISTRY', raising=False)
-    return WorkingPrivacyRepository.initialize(path)
+    from privacy.activation_fence import arm
+    fence_root = tmp_path / 'activation'
+    fence_root.mkdir(mode=0o700)
+    monkeypatch.setattr('privacy.activation_fence.FENCE_ROOT', fence_root)
+    registry = WorkingPrivacyRepository.initialize(path)
+    arm('marketing', registry)
+    arm('analytics', registry)
+    return registry
 
 
-async def test_marketing_checks_current_version_refusal_revocation_and_user(working):
+@pytest.fixture
+def owned_working(working):
+    from privacy.activation_fence import FENCE_ROOT
+
+    (FENCE_ROOT / 'registry-owner').mkdir(mode=0o700)
+    with WorkingRegistryOwner(working.path):
+        yield working
+
+
+async def test_marketing_checks_current_version_refusal_revocation_and_user(owned_working):
+    working = owned_working
     service = PrivacyService(working)
     doc = publish_document(working, Permission.MARKETING)
     check = marketing_gate.allows_max_message
@@ -78,7 +107,8 @@ async def test_marketing_checks_current_version_refusal_revocation_and_user(work
     assert await check(USER, MessageKind.SERVICE)
 
 
-async def test_mode_hold_fails_closed_and_incompatible_config_cannot_allow(working, monkeypatch):
+async def test_mode_hold_fails_closed_and_incompatible_config_cannot_allow(owned_working, monkeypatch):
+    working = owned_working
     doc = publish_document(working, Permission.MARKETING)
     apply(PrivacyService(working), MAX, doc)
     for key, invalid in (
@@ -100,7 +130,8 @@ async def test_mode_hold_fails_closed_and_incompatible_config_cannot_allow(worki
     assert GatePolicy.from_env('ANALYTICS').mode is GateMode.HOLD
 
 
-async def test_copy_of_synthetic_pilot_is_not_a_working_authority(tmp_path, working, monkeypatch):
+async def test_copy_of_synthetic_pilot_is_not_a_working_authority(tmp_path, owned_working, monkeypatch):
+    working = owned_working
     from test_privacy_max import snapshot
 
     private = tmp_path / 'test-registry'
@@ -140,7 +171,8 @@ def test_namespaces_and_analytics_purposes_are_independent(working):
     assert analytics_gate.permitted(working, web, Purpose.BROWSER_ANALYTICS)
 
 
-async def test_existing_video_referral_rechecks_after_segmentation_and_retry(working):
+async def test_existing_video_referral_rechecks_after_segmentation_and_retry(owned_working):
+    working = owned_working
     from video_delivery import send_video_share
 
     bot = SimpleNamespace(send_message=AsyncMock(return_value=object()))
@@ -211,7 +243,8 @@ class MetrikaTransport:
         yield SimpleNamespace(status=200)
 
 
-async def test_offline_send_rechecks_revocation_and_csv_ignores_other_db_fields(working, monkeypatch):
+async def test_offline_send_rechecks_revocation_and_csv_ignores_other_db_fields(owned_working, monkeypatch):
+    working = owned_working
     import metrika_service
 
     auth = publish_document(working, Permission.ANALYTICS)
@@ -247,7 +280,8 @@ async def test_flags_off_keep_legacy_and_skip_repository_access(monkeypatch):
                  'PRIVACY_ANALYTICS_ENFORCEMENT'):
         monkeypatch.delenv(name, raising=False)
     repo = Mock(side_effect=AssertionError('Disabled gate opened SQLite.'))
-    monkeypatch.setattr('privacy.gate_settings.WorkingPrivacyRepository', repo)
+    monkeypatch.setattr('privacy.marketing_gate.owner_for', repo)
+    monkeypatch.setattr('privacy.analytics_gate.owner_for', repo)
     fake = MetrikaTransport()
     monkeypatch.setattr(metrika_service.aiohttp, 'ClientSession', fake.open)
     monkeypatch.setattr(metrika_service.Config, 'from_env', lambda: SimpleNamespace(
@@ -261,6 +295,12 @@ async def test_flags_off_keep_legacy_and_skip_repository_access(monkeypatch):
 
 
 async def test_analytics_only_selection_leaves_marketing_in_legacy_mode(working, monkeypatch):
+    import privacy.activation_fence as activation
+    # An installation that never armed marketing retains legacy semantics.
+    other_root = activation.FENCE_ROOT.with_name('analytics-only')
+    other_root.mkdir(mode=0o700)
+    monkeypatch.setattr(activation, 'FENCE_ROOT', other_root)
+    activation.arm('analytics', working)
     monkeypatch.setenv('PRIVACY_GATE_CHANNELS', 'analytics')
     monkeypatch.setenv('PRIVACY_MARKETING_ENFORCEMENT', 'false')
     assert GatePolicy.from_env('MARKETING').mode is GateMode.OFF

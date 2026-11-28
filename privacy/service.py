@@ -258,6 +258,18 @@ class PrivacyService:
         return (permission not in self._allow_previous and confirmed is not None
                 and current is not None and confirmed != current)
 
+    def allows_in_transaction(self, db, actor: Actor, permission: Permission, scope: Scope,
+                              *, language: str = 'ru') -> bool:
+        """Trusted callers supply a transaction from this service's repository."""
+        _validate_context(actor, None, permission, scope)
+        _validate_lookup(permission, language)
+        event = _last_event(db, actor, permission, scope)
+        confirmed = self._confirmed(db, actor, permission, scope, language, event)
+        current = self._documents._current(db, permission, language)
+        return confirmed is not None and current is not None and (
+            permission in self._allow_previous or confirmed == current.reference
+        )
+
     def consent_status(
         self, actor: Actor, permission: Permission, scope: Scope, *, language: str = 'ru',
     ) -> tuple[ConsentEvent | None, bool, bool]:

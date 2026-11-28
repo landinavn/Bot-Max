@@ -64,7 +64,7 @@ async def set_status(user,status):
 
 
 async def send(event,lock):
-    from privacy.marketing_gate import MessageKind, allows_max_message
+    from privacy.marketing_gate import send_marketing
     from handlers import _reply,max_error_status
     if not friday.active():
         await _reply(event,'Акция не действует. Рассылка не запущена.');return
@@ -83,14 +83,24 @@ async def send(event,lock):
                 await db.execute('BEGIN IMMEDIATE')
                 await db.execute("INSERT INTO black_friday_recipients(campaign,user_id) VALUES (?,?) ON CONFLICT DO NOTHING",(friday.CAMPAIGN,user))
                 cursor=await db.execute("UPDATE black_friday_recipients SET status='sending' WHERE campaign=? AND user_id=? AND status='pending'",(friday.CAMPAIGN,user))
-                claimed=cursor.rowcount;await db.commit()
-            if not claimed:continue
+                claimed=bool(cursor.rowcount)
+                previous=await (await db.execute('SELECT status FROM black_friday_recipients WHERE campaign=? AND user_id=?',
+                                                 (friday.CAMPAIGN,user))).fetchone()
+                await db.commit()
+            if not claimed:
+                if previous[0] in ('sending', 'uncertain'):
+                    recovered = await send_marketing(event.bot, user_id=user, campaign=friday.CAMPAIGN,
+                                                     text=TEXT, attachments=[keyboard()], allow_send=False)
+                    if recovered.confirmed:
+                        await set_status(user,'sent')
+                continue
             try:
-                if not await allows_max_message(user, MessageKind.MARKETING):
+                result = await send_marketing(event.bot, user_id=user, campaign=friday.CAMPAIGN,
+                                              text=TEXT, attachments=[keyboard()])
+                if result.deferred:
                     await set_status(user,'pending')
                     continue
-                result=await event.bot.send_message(user_id=user,text=TEXT,attachments=[keyboard()])
-                if result is None:
+                if not result.confirmed:
                     await set_status(user,'uncertain');failed+=1
                 else:
                     await set_status(user,'sent');success+=1

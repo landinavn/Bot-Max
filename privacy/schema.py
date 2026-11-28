@@ -102,3 +102,29 @@ CREATE TABLE consent_challenges (
         REFERENCES documents (id, kind, version, sha256)
 ) STRICT;
 """
+
+
+DISPATCH_SCHEMA = """
+CREATE TABLE dispatch_events (
+    id INTEGER PRIMARY KEY,
+    operation TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+        'pending', 'waiting', 'authorized', 'claimed', 'blocked', 'dispatch_started',
+        'sent', 'submitted', 'uncertain', 'completed', 'cancelled'
+    )),
+    fence TEXT,
+    lease_until INTEGER,
+    recorded_at INTEGER NOT NULL,
+    evidence TEXT
+) STRICT;
+CREATE INDEX dispatch_history ON dispatch_events (operation, id DESC);
+CREATE TRIGGER dispatch_events_no_update BEFORE UPDATE ON dispatch_events
+BEGIN
+    SELECT RAISE(ABORT, 'append-only dispatch journal');
+END;
+CREATE TRIGGER dispatch_events_no_delete BEFORE DELETE ON dispatch_events
+BEGIN
+    SELECT RAISE(ABORT, 'append-only dispatch journal');
+END;
+"""

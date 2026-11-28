@@ -10,7 +10,7 @@ import stat
 from uuid import UUID, uuid4
 
 from .errors import RegistryUnavailable, RegistryVersionError
-from .schema import APPLICATION_ID, SCHEMA, SCHEMA_VERSION
+from .schema import APPLICATION_ID, DISPATCH_SCHEMA, SCHEMA, SCHEMA_VERSION
 
 
 _PROTECTED_ROOTS = (
@@ -23,6 +23,8 @@ _ANCHOR_PREFIX = b'privacy-registry-v1 '
 
 class PrivacyRepository:
     application_id = APPLICATION_ID
+    schema = SCHEMA
+    schema_version = SCHEMA_VERSION
 
     def __init__(self, path: Path, *, web_roots: tuple[Path, ...] = ()):
         self.path = _registry_path(path, web_roots)
@@ -51,14 +53,23 @@ class PrivacyRepository:
                 db.executescript(
                     'BEGIN IMMEDIATE;\n'
                     f'PRAGMA application_id = {cls.application_id};\n'
-                    f'PRAGMA user_version = {SCHEMA_VERSION};\n' + SCHEMA
+                    f'PRAGMA user_version = {cls.schema_version};\n' + cls.schema
                 )
                 db.execute('INSERT INTO registry_identity VALUES (1, ?)', (identity,))
+                cls._provision(db, path)
                 db.commit()
             _sync_directory(path.parent)
         except (OSError, sqlite3.Error):
             raise RegistryUnavailable('Could not initialize a new privacy registry.') from None
         return cls(path, web_roots=web_roots)
+
+    @classmethod
+    def _provision(cls, db, path):
+        pass
+
+    def identity(self) -> str:
+        with self._transaction() as db:
+            return db.execute('SELECT registry_id FROM registry_identity').fetchone()[0]
 
     @contextmanager
     def _transaction(self, *, write: bool = False):
@@ -74,9 +85,9 @@ class PrivacyRepository:
                     raise RegistryUnavailable('Unexpected privacy registry journal mode.')
                 if db.execute('PRAGMA application_id').fetchone()[0] != self.application_id:
                     raise RegistryUnavailable('Unrecognized or partially initialized privacy registry.')
-                if db.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
+                if db.execute('PRAGMA user_version').fetchone()[0] != self.schema_version:
                     raise RegistryVersionError('Unsupported privacy registry schema version.')
-                if _schema_catalog(db) != _expected_catalog():
+                if _schema_catalog(db) != _expected_catalog(self.schema):
                     raise RegistryUnavailable('Unexpected privacy registry schema.')
                 if db.execute('SELECT singleton, registry_id FROM registry_identity').fetchall() != [(1, identity)]:
                     raise RegistryUnavailable('Privacy registry does not match its anchor.')
@@ -86,10 +97,36 @@ class PrivacyRepository:
             raise RegistryUnavailable('Privacy registry is unavailable.') from None
 
 
-class WorkingPrivacyRepository(PrivacyRepository):
-    """Explicitly provisioned authority for working permissions. Pilot and untyped v2 files cannot open."""
+class DispatchRepository(PrivacyRepository):
+    """A separately provisioned authority for consent and dispatch decisions."""
+
+    schema = SCHEMA + DISPATCH_SCHEMA
+    schema_version = 3
+
+    @classmethod
+    def _provision(cls, db, path):
+        from .journal_checkpoint import create_checkpoint
+        create_checkpoint(db, path)
+
+    @contextmanager
+    def _transaction(self, *, write=False):
+        from .journal_checkpoint import journal_guard
+        # The journal checkpoint advances before SQLite commit. A RESERVED lock
+        # serializes validation with writes across processes.
+        with super()._transaction(write=True) as db, journal_guard(db, self.path, write=write):
+            yield db
+
+
+class WorkingPrivacyRepository(DispatchRepository):
+    """Working consents are isolated from every synthetic registry."""
 
     application_id = 0x50525731
+
+
+class PostcardPilotRepository(DispatchRepository):
+    """This authority is deliberately unusable by working gates."""
+
+    application_id = 0x50525031
 
 
 def _schema_catalog(db):
@@ -100,10 +137,10 @@ def _schema_catalog(db):
 
 
 @cache
-def _expected_catalog():
+def _expected_catalog(schema):
     # Let the same SQLite runtime normalize the shipped DDL and the on-disk schema.
     with closing(sqlite3.connect(':memory:')) as db:
-        db.executescript(SCHEMA)
+        db.executescript(schema)
         return _schema_catalog(db)
 
 

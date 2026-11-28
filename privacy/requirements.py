@@ -20,8 +20,11 @@ class Input(StrEnum):
 
 class Stage(StrEnum):
     BEFORE_COLLECTION = 'before_collection'
+    BEFORE_INGEST = 'before_ingest'
     BEFORE_PROVIDER = 'before_provider'
     BEFORE_PAID_GENERATION = 'before_paid_generation'
+    BEFORE_PAID_OPERATION = 'before_paid_operation'
+    BEFORE_NEW_RETRY = 'before_new_retry'
 
 
 class TechnicalCheck(StrEnum):
@@ -88,7 +91,7 @@ def required_permissions(
         proposed.add(Permission.CHILD_REPRESENTATIVE)
     if external_ai or stage is not Stage.BEFORE_COLLECTION:
         technical.add(TechnicalCheck.PROVIDER_AND_PRIVATE_MEDIA_POLICY)
-    if stage is Stage.BEFORE_PAID_GENERATION:
+    if stage in (Stage.BEFORE_PAID_GENERATION, Stage.BEFORE_PAID_OPERATION):
         technical.add(TechnicalCheck.ORDER_ENTITLEMENT_AND_FRESH_CHECK)
         proposed.add(Permission.TERMS)
     return Requirements(frozenset(technical), frozenset(proposed), frozenset(), rule.private_media_blocked)

@@ -64,7 +64,7 @@ async def set_status(user,status):
 
 
 async def send(event,lock):
-    from privacy.marketing_gate import MessageKind, allows_max_message
+    from privacy.marketing_gate import SKIPPED, send_marketing
     from handlers import _reply,max_error_status
     if not friday.active():
         await _reply(event,'Акция не действует. Рассылка не запущена.');return
@@ -86,10 +86,11 @@ async def send(event,lock):
                 claimed=cursor.rowcount;await db.commit()
             if not claimed:continue
             try:
-                if not await allows_max_message(user, MessageKind.MARKETING):
+                result = await send_marketing(event.bot, user_id=user, campaign=friday.CAMPAIGN,
+                                              text=TEXT, attachments=[keyboard()])
+                if result is SKIPPED:
                     await set_status(user,'pending')
                     continue
-                result=await event.bot.send_message(user_id=user,text=TEXT,attachments=[keyboard()])
                 if result is None:
                     await set_status(user,'uncertain');failed+=1
                 else:

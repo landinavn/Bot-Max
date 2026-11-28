@@ -6,6 +6,7 @@ from private_media import song_context
 
 import asyncio
 import logging
+import os
 import json
 import re
 from collections.abc import Awaitable, Callable
@@ -1080,11 +1081,20 @@ def create_router(
     video_generator: Callable[[dict], Awaitable[str]] | None = None,
     avatar_generator: Callable[[str, str], Awaitable[str]] | None = None,
     cartoon_video_generator: Callable[[str, str], Awaitable[str]] | None = None,
+    postcard_privacy_pilot=None,
 ) -> Router:
     default_card_video = video_generator is None
     avatar_generator = avatar_generator or generate_cartoon_avatar
     default_cartoon_video = cartoon_video_generator is None
     cartoon_video_generator = cartoon_video_generator or generate_video
+
+    def postcard_privacy_requested(mode, *, video=False):
+        return (mode == 'mode_ny' and not video
+                and (postcard_privacy_pilot is not None
+                     or os.environ.get('PRIVACY_POSTCARD_PILOT', 'false').strip().lower() != 'false'))
+
+    async def postcard_privacy_hold(event):
+        await _reply(event, 'Новая открытка временно недоступна. Текущие заказы и сохранённые результаты доступны.')
 
     async def retain_song_submission(data):
         if admin_user_id is not None and data.get('song_review_user')==admin_user_id and data.get('cartoon_theme') in MOTHER_THEMES:
@@ -1576,6 +1586,15 @@ def create_router(
             await _reply(event, 'Создание видео будет доступно после подключения оплаты. Выберите действие в меню.', attachments=[main_keyboard()])
             return
 
+        if (postcard_privacy_requested(mode)
+                and (postcard_privacy_pilot is not None or new_batch or data.get('new_batch_requested')
+                     or not data.get('variants'))):
+            if postcard_privacy_pilot is None:
+                await postcard_privacy_hold(event)
+            else:
+                await postcard_privacy_pilot.generate(event, context)
+            return
+
         async def problem(text):
             if is_postcard:
                 await _reply(event, "Не удалось завершить создание или отправку открытки. "
@@ -1667,7 +1686,18 @@ def create_router(
                     sent_count=index + 1, last_image_url=urls[index],
                     last_image_batch_id=data["batch_id"],
                 )
-            from privacy.marketing_gate import MessageKind, allows_max_message
+            from privacy.gate_settings import GateMode, GatePolicy
+            from privacy.marketing_gate import MessageKind, SKIPPED, allows_max_message, send_marketing
+
+            async def offer_reply(kind, text, attachments):
+                if GatePolicy.from_env('MARKETING').mode is GateMode.OFF:
+                    await _reply(event, text, attachments=attachments)
+                    return True
+                if "user_id" not in recipient:
+                    return False
+                result = await send_marketing(bot, user_id=credit_user_id, campaign=kind + ':' + data["batch_id"],
+                                              text=text, attachments=attachments)
+                return result is not SKIPPED
 
             data = await context.get_data()
             if (is_postcard and not data.get('video_upsell_sent')
@@ -1675,15 +1705,15 @@ def create_router(
                 keyboard = InlineKeyboardBuilder().row(
                     CallbackButton(text='🎵 Наложить песню на открытку — 149 ₽', payload='upsell_music')
                 ).as_markup()
-                await _reply(event, VIDEO_UPSELL_TEXT, attachments=[keyboard])
-                await context.update_data(video_upsell_sent=True)
+                if await offer_reply('postcard-upsell', VIDEO_UPSELL_TEXT, [keyboard]):
+                    await context.update_data(video_upsell_sent=True)
             if (mode == "mode_vision" and not data.get("channel_invite_sent")
                     and await allows_max_message(credit_user_id, MessageKind.MARKETING)):
                 keyboard = InlineKeyboardBuilder().row(
                     LinkButton(text="Перейти в канал", url="https://max.ru/se14596751_biz")
                 ).as_markup()
-                await _reply(event, CHANNEL_TEXT, attachments=[keyboard])
-                await context.update_data(channel_invite_sent=True)
+                if await offer_reply('vision-channel', CHANNEL_TEXT, [keyboard]):
+                    await context.update_data(channel_invite_sent=True)
             from private_media import is_private
             if (not data.get("share_prompt_sent") and not is_private(urls[0])
                     and await allows_max_message(credit_user_id, MessageKind.UNKNOWN)):
@@ -1703,8 +1733,8 @@ def create_router(
                     offer = PROMO_TEXT if await is_promo_active(credit_user_id) else NO_CREDITS_TEXT
                     purchase = await purchase_keyboard(credit_user_id)
                     if await allows_max_message(credit_user_id, MessageKind.MARKETING):
-                        await _reply(event, offer, attachments=[purchase])
-                        await context.update_data(package_offer_pending=False)
+                        if await offer_reply('package-offer', offer, [purchase]):
+                            await context.update_data(package_offer_pending=False)
         except ImageModerationError:
             # Generation was rejected before deduct_credit: preserve balance and counters.
             logger.warning("OpenAI отклонил фото или описание пользователя %s; кредит не списан.", credit_user_id)
@@ -2169,7 +2199,7 @@ def create_router(
 
     @router.message_created(Command('broadcast_1111'))
     async def broadcast_1111(event: MessageCreated):
-        from privacy.marketing_gate import MessageKind, allows_max_message
+        from privacy.marketing_gate import SKIPPED, send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1]!=admin_user_id: return
         if not promo1111.open_now():
@@ -2192,9 +2222,10 @@ def create_router(
                     for index,(text,attachments) in enumerate(messages):
                         if row and index<row['next_message']: continue
                         if not promo1111.open_now(): raise PromoUnavailableError(promo1111.EXPIRED)
-                        if not await allows_max_message(user_id, MessageKind.MARKETING):
+                        sent = await send_marketing(event.bot, user_id=user_id, campaign='promo-1111-2026',
+                                                    part=index, text=text, attachments=attachments)
+                        if sent is SKIPPED:
                             break
-                        sent=await event.bot.send_message(user_id=user_id,text=text,attachments=attachments)
                         if sent is None: raise RuntimeError('MAX не подтвердил рассылку.')
                         await promo1111.progress(user_id,index+1,activate=index==len(messages)-1)
                         await asyncio.sleep(0.5)
@@ -2250,7 +2281,7 @@ def create_router(
 
     @router.message_created(Command('broadcast_update'))
     async def broadcast_update(event: MessageCreated) -> None:
-        from privacy.marketing_gate import MessageKind, allows_max_message
+        from privacy.marketing_gate import SKIPPED, send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
@@ -2277,10 +2308,11 @@ def create_router(
                     user = await get_user(user_id)
                     if user is None or not user['is_active']:
                         continue
-                    for text, attachments in messages:
-                        if not await allows_max_message(user_id, MessageKind.MARKETING):
+                    for index, (text, attachments) in enumerate(messages):
+                        sent = await send_marketing(event.bot, user_id=user_id, campaign='update-announcement-v1',
+                                                    part=index, text=text, attachments=attachments)
+                        if sent is SKIPPED:
                             break
-                        sent = await event.bot.send_message(user_id=user_id, text=text, attachments=attachments)
                         if sent is None:
                             raise RuntimeError('MAX не подтвердил отправку части анонса.')
                         await asyncio.sleep(0.5)
@@ -2303,7 +2335,7 @@ def create_router(
             await _reply(event, f'{title}! Успешно: {success_count}, Ошибок: {failed_count}')
 
     async def segmented_broadcast(event: MessageCreated, *, has_generated: bool) -> None:
-        from privacy.marketing_gate import MessageKind, allows_max_message
+        from privacy.marketing_gate import SKIPPED, send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
@@ -2357,11 +2389,11 @@ def create_router(
                     if has_generated:
                         await start_broadcast_promo(user_id, campaign_id)
                     # Четыре фото и кнопка отправляются одним сообщением.
-                    if not await allows_max_message(user_id, MessageKind.MARKETING):
+                    campaign = 'segmented-generated-v1' if has_generated else 'segmented-new-v1'
+                    sent = await send_marketing(event.bot, user_id=user_id, campaign=campaign, text=text,
+                                                attachments=attachments, parse_mode=ParseMode.MARKDOWN)
+                    if sent is SKIPPED:
                         continue
-                    await event.bot.send_message(
-                        user_id=user_id, text=text, attachments=attachments, parse_mode=ParseMode.MARKDOWN,
-                    )
                     success_count += 1
                 except Exception as exc:
                     failed_count += 1
@@ -2385,7 +2417,7 @@ def create_router(
 
     @router.message_created(Command("broadcast_reminder"))
     async def broadcast_reminder(event: MessageCreated) -> None:
-        from privacy.marketing_gate import MessageKind, allows_max_message
+        from privacy.marketing_gate import SKIPPED, send_marketing
 
         if is_bot_message(event) or admin_user_id is None or event.get_ids()[1] != admin_user_id:
             return
@@ -2410,9 +2442,10 @@ def create_router(
                     # Пока шла рассылка, скидку могли использовать или пользователь мог заблокировать бота.
                     if user is None or not user["is_active"] or not await is_promo_active(user_id):
                         continue
-                    if not await allows_max_message(user_id, MessageKind.MARKETING):
+                    sent = await send_marketing(event.bot, user_id=user_id, campaign='promo-reminder-v1',
+                                                text=text, attachments=[keyboard])
+                    if sent is SKIPPED:
                         continue
-                    await event.bot.send_message(user_id=user_id, text=text, attachments=[keyboard])
                     success += 1
                 except Exception as exc:
                     failed += 1
@@ -5643,7 +5676,18 @@ def create_router(
             mode = "mode_bday_young"
         await start_mode_photo(event, context, mode)
 
+    if postcard_privacy_pilot is not None:
+        @router.message_callback(F.callback.payload.startswith('pc:'))
+        async def postcard_privacy_action(event: MessageCallback, context: MemoryContext):
+            await postcard_privacy_pilot.callback(event, context)
+
     async def start_mode_photo(event, context, mode, *, video=False, music_order_id=None, seed=None):
+        if postcard_privacy_requested(mode, video=video):
+            if postcard_privacy_pilot is None:
+                await postcard_privacy_hold(event)
+            else:
+                await postcard_privacy_pilot.open(event, context, waiting_state=PosterStates.waiting_for_photo)
+            return
         await context.clear()
         if seed:await context.update_data(**seed)
         await context.update_data(mode=mode)
@@ -5759,6 +5803,12 @@ def create_router(
         if is_bot_message(event):
             return
         data = await context.get_data()
+        if postcard_privacy_requested(data.get('mode'), video=data.get('video_flow', False)):
+            if postcard_privacy_pilot is None:
+                await postcard_privacy_hold(event)
+            else:
+                await postcard_privacy_pilot.accept_photo(event, context, text_state=PosterStates.waiting_for_card_text)
+            return
         if data.get('video_flow') and not await ensure_music_access(event,context):
             return
         if not data.get('video_flow') and data.get('mode') in ROLE_CARD_FIELDS and not data.get(ROLE_CARD_FIELDS[data['mode']]):
@@ -6502,6 +6552,12 @@ def create_router(
         if is_bot_message(event):
             return
         data = await context.get_data()
+        if postcard_privacy_requested(data.get('mode'), video=data.get('video_flow', False)):
+            if postcard_privacy_pilot is None:
+                await postcard_privacy_hold(event)
+            else:
+                await postcard_privacy_pilot.generate(event, context)
+            return
         if data.get('video_flow') and not await ensure_music_access(event,context):
             return
         if data.get("mode") not in POSTCARD_PROMPTS:
@@ -6545,7 +6601,11 @@ def create_router(
     async def collect_sphere(event: MessageCreated, context: MemoryContext) -> None:
         if is_bot_message(event):
             return
-        if (await context.get_data()).get("mode") in POSTCARD_PROMPTS:
+        data = await context.get_data()
+        if postcard_privacy_requested(data.get('mode'), video=data.get('video_flow', False)):
+            await start_mode_photo(event, context, 'mode_ny')
+            return
+        if data.get("mode") in POSTCARD_PROMPTS:
             await context.set_state(PosterStates.waiting_for_card_text)
             await _reply(event, CARD_TEXT_PROMPT)
             return
@@ -6583,7 +6643,7 @@ def create_router(
         if mode not in GENERATION_EVENTS:
             mode = "mode_vision"
         await event.ack(notification="Жду новое фото.")
-        if mode in ROLE_CARD_FIELDS:
+        if mode in ROLE_CARD_FIELDS or postcard_privacy_requested(mode):
             await start_mode_photo(event, context, mode)
             return
         await context.clear()

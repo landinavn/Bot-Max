@@ -12,9 +12,6 @@ from .errors import RegistryUnavailable
 from .repository import PrivacyRepository, _check_file, _sync_directory
 
 
-MAX_PILOT_EVENTS = 10_000
-
-
 class PilotRepository(PrivacyRepository):
     """Reject snapshots older than the last acknowledged pilot journal write."""
 
@@ -74,8 +71,6 @@ def _extend_chain(db, head: JournalHead = JournalHead()) -> JournalHead:
         if row[0] <= event_id:
             raise RegistryUnavailable('Invalid MAX pilot journal order.')
         count += 1
-        if count > MAX_PILOT_EVENTS:
-            raise RegistryUnavailable('MAX pilot journal capacity reached.')
         encoded = json.dumps(row, ensure_ascii=True, separators=(',', ':')).encode('ascii')
         digest = sha256(digest + encoded).digest()
         event_id = row[0]

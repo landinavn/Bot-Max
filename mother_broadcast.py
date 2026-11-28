@@ -73,7 +73,7 @@ async def progress(user,index,total):
 
 
 async def send(event,lock):
-    from privacy.marketing_gate import MessageKind, allows_max_message
+    from privacy.marketing_gate import SKIPPED, send_marketing
     from handlers import _reply,max_error_status
     if lock.locked():
         await _reply(event,'Рассылка уже выполняется.');return
@@ -95,9 +95,10 @@ async def send(event,lock):
             try:
                 for index,(text,attachments) in enumerate(content):
                     if row and index<row[0]:continue
-                    if not await allows_max_message(user, MessageKind.MARKETING):
+                    sent = await send_marketing(event.bot, user_id=user, campaign=CAMPAIGN, part=index,
+                                                  text=text, attachments=attachments)
+                    if sent is SKIPPED:
                         break
-                    sent=await event.bot.send_message(user_id=user,text=text,attachments=attachments)
                     if sent is None:raise RuntimeError('MAX не подтвердил отправку.')
                     await progress(user,index+1,len(content))
                     await asyncio.sleep(.5)

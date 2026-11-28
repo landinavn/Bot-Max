@@ -48,7 +48,7 @@ async def preview(event,*,confirm=False):
 
 
 async def send(event,lock):
-    from privacy.marketing_gate import MessageKind, allows_max_message
+    from privacy.marketing_gate import SKIPPED, send_marketing
     from ded_moroz import read,tell
     from handlers import max_error_status
     if not campaign_open():
@@ -68,9 +68,10 @@ async def send(event,lock):
                 for index,(text,attachments) in enumerate(content):
                     if row and index<row['next_message']:continue
                     if not campaign_open():stopped=True;break
-                    if not await allows_max_message(user, MessageKind.MARKETING):
+                    result = await send_marketing(event.bot, user_id=user, campaign=CAMPAIGN, part=index,
+                                                  text=text, attachments=attachments)
+                    if result is SKIPPED:
                         break
-                    result=await event.bot.send_message(user_id=user,text=text,attachments=attachments)
                     if result is None:raise RuntimeError('MAX не подтвердил рассылку.')
                     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                         await db.execute('''INSERT INTO ded_moroz_broadcast(campaign,user_id,next_message,completed) VALUES (?,?,?,?)

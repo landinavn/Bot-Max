@@ -51,7 +51,14 @@ def working(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv('PRIVACY_REGISTRY', raising=False)
-    return WorkingPrivacyRepository.initialize(path)
+    from privacy.activation_fence import arm
+    fence_root = tmp_path / 'activation'
+    fence_root.mkdir(mode=0o700)
+    monkeypatch.setattr('privacy.activation_fence.FENCE_ROOT', fence_root)
+    registry = WorkingPrivacyRepository.initialize(path)
+    arm('marketing', registry)
+    arm('analytics', registry)
+    return registry
 
 
 async def test_marketing_checks_current_version_refusal_revocation_and_user(working):
@@ -261,6 +268,12 @@ async def test_flags_off_keep_legacy_and_skip_repository_access(monkeypatch):
 
 
 async def test_analytics_only_selection_leaves_marketing_in_legacy_mode(working, monkeypatch):
+    import privacy.activation_fence as activation
+    # An installation that never armed marketing retains legacy semantics.
+    other_root = activation.FENCE_ROOT.with_name('analytics-only')
+    other_root.mkdir(mode=0o700)
+    monkeypatch.setattr(activation, 'FENCE_ROOT', other_root)
+    activation.arm('analytics', working)
     monkeypatch.setenv('PRIVACY_GATE_CHANNELS', 'analytics')
     monkeypatch.setenv('PRIVACY_MARKETING_ENFORCEMENT', 'false')
     assert GatePolicy.from_env('MARKETING').mode is GateMode.OFF

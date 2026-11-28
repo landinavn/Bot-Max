@@ -62,6 +62,7 @@ class Config:
     private_media_runtime_principal: str | None = field(default=None,repr=False)
     private_media_legacy_principals: frozenset[str] = field(default_factory=frozenset,repr=False)
     private_media_yandex_controls_verified: bool = False
+    max_linking_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -108,6 +109,7 @@ class Config:
         if controls not in ('true','false'):raise ValueError('Invalid Yandex controls confirmation.')
         return cls(
             token=token,
+            max_linking_enabled=os.getenv("MAX_ACCOUNT_LINKING_ENABLED", "false")=="true",
             photo_path=photo_path,
             image_api_key=image_api_key,
             ttapi_key=os.environ.get("TTAPI_KEY", "").strip() or None,

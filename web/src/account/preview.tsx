@@ -14,7 +14,7 @@ import { Permissions } from "./permissions.tsx";
 import { Commerce } from "./commerce.tsx";
 
 const commercePath = "/account?test=postcard";
-const browserPath = () => location.pathname === "/account" && location.search === "?test=postcard"
+const browserPath = () => location.pathname === "/account" && new URLSearchParams(location.search).get("test") === "postcard"
   ? commercePath : location.pathname;
 
 const sections = [

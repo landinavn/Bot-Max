@@ -1,6 +1,7 @@
 """Explicit application factory: no global app, config reads, migrations or network IO."""
 import time
 import logging
+import re
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
@@ -27,6 +28,8 @@ class Boundary:
     """Bound body bytes before FastAPI JSON parsing, including chunked bodies."""
     def __init__(self,app,settings):
         self.app,self.settings=app,settings
+        self.payment_hook = (re.compile(r'/api/v1/hooks/prodamus/[a-z0-9-]{1,48}')
+                             if settings.web_prodamus_enabled else None)
         if settings.web_postcard_upload_enabled:
             from .commerce.upload_storage import MIMES, RAW_LIMIT, UPLOAD_PATH
 
@@ -56,49 +59,52 @@ class Boundary:
         hosts=values(b'host')
         if len(hosts)!=1 or hosts[0] not in {urlsplit(o).netloc for o in s.origins}:
             return await reject(400,'host_denied')
-        origins=values(b'origin')
-        if len(origins)>1 or (origins and origins[0] not in s.origins) or (scope['method'] not in ('GET','HEAD','OPTIONS') and not origins):
-            return await reject(403,'origin_denied')
-        if 'cross-site' in values(b'sec-fetch-site'):
-            return await reject(403,'origin_denied')
-        # Reject duplicate protected cookies rather than guessing which one authenticates.
-        cookie_parts=';'.join(values(b'cookie')).split(';')
-        for name in (s.session_cookie,s.preauth_cookie):
-            if sum(p.strip().split('=',1)[0]==name for p in cookie_parts)>1:
-                return await reject(400,'invalid_request')
-        lengths=values(b'content-length')
-        if len(lengths)>1 or (lengths and (not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0])>10)):
-            return await reject(400,'invalid_request')
-        upload = self.upload and scope['method'] == 'POST' and self.upload[0].fullmatch(scope['path'])
-        maximum = self.upload[1] if upload else s.body_limit
-        if lengths and int(lengths[0]) > maximum:
-            return await reject(413, 'upload_too_large' if upload else 'body_too_large')
-        if upload:
-            # The route authenticates and checks consent before consuming any ASGI body events.
-            types = values(b'content-type')
-            if len(types) != 1 or types[0] not in self.upload[2] or values(b'content-encoding'):
-                return await reject(415, 'unsupported_image')
+        if self.payment_hook and scope['method'] == 'POST' and self.payment_hook.fullmatch(scope['path']):
             buffered = receive
         else:
-            chunks=[];size=0
-            while True:
-                message=await receive()
-                if message['type']=='http.disconnect':return
-                chunk=message.get('body',b'');size+=len(chunk)
-                if size>s.body_limit:return await reject(413,'body_too_large')
-                chunks.append(chunk)
-                if not message.get('more_body'):break
-            if scope['method']=='POST':
-                content_types=values(b'content-type')
-                if len(content_types)!=1 or content_types[0].split(';')[0].strip().lower()!='application/json':
-                    return await reject(415,'json_required')
-            delivered=False
-            async def buffered():
-                nonlocal delivered
-                if not delivered:
-                    delivered=True
-                    return {'type':'http.request','body':b''.join(chunks),'more_body':False}
-                return await receive()
+            origins=values(b'origin')
+            if len(origins)>1 or (origins and origins[0] not in s.origins) or (scope['method'] not in ('GET','HEAD','OPTIONS') and not origins):
+                return await reject(403,'origin_denied')
+            if 'cross-site' in values(b'sec-fetch-site'):
+                return await reject(403,'origin_denied')
+            # Reject duplicate protected cookies rather than guessing which one authenticates.
+            cookie_parts=';'.join(values(b'cookie')).split(';')
+            for name in (s.session_cookie,s.preauth_cookie):
+                if sum(p.strip().split('=',1)[0]==name for p in cookie_parts)>1:
+                    return await reject(400,'invalid_request')
+            lengths=values(b'content-length')
+            if len(lengths)>1 or (lengths and (not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0])>10)):
+                return await reject(400,'invalid_request')
+            upload = self.upload and scope['method'] == 'POST' and self.upload[0].fullmatch(scope['path'])
+            maximum = self.upload[1] if upload else s.body_limit
+            if lengths and int(lengths[0]) > maximum:
+                return await reject(413, 'upload_too_large' if upload else 'body_too_large')
+            if upload:
+                # The route authenticates and checks consent before consuming any ASGI body events.
+                types = values(b'content-type')
+                if len(types) != 1 or types[0] not in self.upload[2] or values(b'content-encoding'):
+                    return await reject(415, 'unsupported_image')
+                buffered = receive
+            else:
+                chunks=[];size=0
+                while True:
+                    message=await receive()
+                    if message['type']=='http.disconnect':return
+                    chunk=message.get('body',b'');size+=len(chunk)
+                    if size>s.body_limit:return await reject(413,'body_too_large')
+                    chunks.append(chunk)
+                    if not message.get('more_body'):break
+                if scope['method']=='POST':
+                    content_types=values(b'content-type')
+                    if len(content_types)!=1 or content_types[0].split(';')[0].strip().lower()!='application/json':
+                        return await reject(415,'json_required')
+                delivered=False
+                async def buffered():
+                    nonlocal delivered
+                    if not delivered:
+                        delivered=True
+                        return {'type':'http.request','body':b''.join(chunks),'more_body':False}
+                    return await receive()
         try:
             await self.app(scope,buffered,safe_send)
         except Exception:
@@ -122,12 +128,15 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 or settings.database != account_data_backend.snapshot.path):
             raise ValueError('Only an explicitly enabled TEST account data backend may be injected.')
     if commerce_backend is not None:
+        from .commerce.payment import SyntheticPayment
         from .commerce.service import SyntheticCommerce
 
         if (settings.environment != 'test' or not settings.web_commerce_enabled
                 or not settings.web_privacy_enabled or type(commerce_backend) is not SyntheticCommerce
                 or account_data_backend is not commerce_backend.data or privacy_backend is not commerce_backend.web_privacy):
             raise ValueError('Only explicitly enabled and co-located TEST commerce authorities may be injected.')
+        if not settings.web_prodamus_enabled and type(commerce_backend.payment) is not SyntheticPayment:
+            raise ValueError('Legacy TEST commerce requires the legacy simulator.')
     if settings.web_postcard_upload_enabled or editor_backend is not None:
         from .commerce.editor import Editor
         from .commerce.worker import PostcardWorker
@@ -136,6 +145,11 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 or type(editor_backend) is not PostcardWorker or type(editor_backend.editor) is not Editor
                 or editor_backend.editor.postcards is not commerce_backend.postcards):
             raise ValueError('An explicitly injected TEST postcard worker is required.')
+    if settings.web_prodamus_enabled or settings.payment_receipt_enforcement:
+        from .commerce.prodamus_adapter import TestProdamusPayment
+
+        if not settings.web_prodamus_enabled or type(getattr(commerce_backend, 'payment', None)) is not TestProdamusPayment:
+            raise ValueError('Explicit receipt-enforced TEST payment adapter required')
     if sender is None:
         from auth.smtp import SMTPEmailSender, SMTPSettings
         sender=SMTPEmailSender(SMTPSettings.from_env())
@@ -215,6 +229,10 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
         app.state.postcard_worker = editor_backend
         app.include_router(postcard_editor.router)
+    if settings.web_prodamus_enabled:
+        from .routes import prodamus_hook
+
+        app.include_router(prodamus_hook.router)
     def contract():
         if app.openapi_schema is not None:
             return app.openapi_schema
@@ -224,9 +242,13 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
             'preauthCookie':{'type':'apiKey','in':'cookie','name':settings.preauth_cookie},
             'csrfHeader':{'type':'apiKey','in':'header','name':'X-CSRF-Token'},
         }
+        if settings.web_prodamus_enabled:
+            schema['components']['securitySchemes']['prodamusSign'] = {'type':'apiKey','in':'header','name':'Sign'}
         for path, operations in schema['paths'].items():
             for method, operation in operations.items():
-                if method=='post':
+                if path.startswith('/api/v1/hooks/prodamus/'):
+                    operation['security'] = [{'prodamusSign': []}]
+                elif method=='post':
                     operation.setdefault('parameters',[]).append({'name':'Origin','in':'header','required':True,
                         'schema':{'type':'string'},'description':'Exact configured origin; absent Origin is rejected.'})
                     session=path.endswith('/logout') or path.endswith('/logout-all') or path.startswith(('/api/v1/account/', '/api/v1/commerce/'))

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Bot-Max TEST Web Commerce",
-    "version": "1.0B"
+    "version": "1.0C"
   },
   "paths": {
     "/api/v1/commerce/packages": {
@@ -4097,6 +4097,158 @@
           }
         ]
       }
+    },
+    "/api/v1/hooks/prodamus/{merchant}": {
+      "post": {
+        "tags": [
+          "Mock Prodamus"
+        ],
+        "summary": "Webhook",
+        "operationId": "webhook_api_v1_hooks_prodamus__merchant__post",
+        "parameters": [
+          {
+            "name": "merchant",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Merchant"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Notification acknowledged, including a durable hold or conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OKResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid notification fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Invalid or missing Sign or unexpected form identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Body exceeds 32 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported content type or encoding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "503": {
+            "description": "Receipt or settlement store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown configured merchant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "prodamusSign": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -4223,13 +4375,25 @@
               "paid",
               "declined",
               "cancelled",
-              "expired"
+              "expired",
+              "link_unknown",
+              "late_confirmed",
+              "reconciliation_required"
             ],
             "title": "State"
           },
           "expires_at": {
             "type": "integer",
             "title": "Expires At"
+          },
+          "payment_flow": {
+            "type": "string",
+            "enum": [
+              "simulator",
+              "prodamus_mock"
+            ],
+            "title": "Payment Flow",
+            "default": "simulator"
           },
           "simulator": {
             "anyOf": [
@@ -4963,6 +5127,11 @@
         "type": "apiKey",
         "in": "header",
         "name": "X-CSRF-Token"
+      },
+      "prodamusSign": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Sign"
       }
     }
   }

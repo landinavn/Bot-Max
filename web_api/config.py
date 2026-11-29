@@ -26,6 +26,8 @@ class APISettings:
     web_commerce_enabled: bool = False
     web_postcard_generation_enabled: bool = False
     web_postcard_upload_enabled: bool = False
+    web_prodamus_enabled: bool = False
+    payment_receipt_enforcement: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
@@ -40,6 +42,14 @@ class APISettings:
             raise ValueError('Commerce and generation flags must be boolean')
         if type(self.web_postcard_upload_enabled) is not bool:
             raise ValueError('Postcard upload flag must be boolean')
+        if type(self.web_prodamus_enabled) is not bool or type(self.payment_receipt_enforcement) is not bool:
+            raise ValueError('Invalid payment feature flags')
+        if (self.web_prodamus_enabled or self.payment_receipt_enforcement) and (
+                self.environment != 'test' or any(urlsplit(origin).hostname not in ('127.0.0.1','::1') for origin in self.origins)):
+            raise ValueError('Payment rehearsal requires loopback TEST')
+        if self.web_prodamus_enabled and not all((self.payment_receipt_enforcement, self.web_commerce_enabled,
+                                                  self.web_account_data_enabled, self.web_privacy_enabled)):
+            raise ValueError('Web Prodamus requires the common receipt TEST authority')
         if self.web_postcard_upload_enabled and (
                 self.environment != 'test' or not all((self.web_commerce_enabled, self.web_postcard_generation_enabled,
                                                        self.web_privacy_enabled, self.web_account_data_enabled))
@@ -95,4 +105,6 @@ class APISettings:
             web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true',
             web_commerce_enabled=os.getenv('WEB_COMMERCE_ENABLED', 'false') == 'true',
             web_postcard_generation_enabled=os.getenv('WEB_POSTCARD_GENERATION_ENABLED', 'false') == 'true',
-            web_postcard_upload_enabled=os.getenv('WEB_POSTCARD_UPLOAD_ENABLED', 'false') == 'true')
+            web_postcard_upload_enabled=os.getenv('WEB_POSTCARD_UPLOAD_ENABLED', 'false') == 'true',
+            web_prodamus_enabled=os.getenv('WEB_PRODAMUS_ENABLED', 'false') == 'true',
+            payment_receipt_enforcement=os.getenv('PAYMENT_RECEIPT_ENFORCEMENT', 'false') == 'true')

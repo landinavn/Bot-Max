@@ -39,19 +39,22 @@ class SyntheticPayment:
         return digest(self._key, value.encode(), 'sha256').hex()
 
     async def create(self, owner, package, command):
-        offer = PACKAGES[package]
         async with self.store.write() as db:
-            previous = await one(db, 'SELECT * FROM web_checkouts WHERE owner=? AND command=?', (owner, command))
-            if previous:
-                if previous['package'] != package:
-                    raise APIError(409, 'idempotency_conflict')
-                return previous
-            identifier, now = str(uuid4()), self.store.now()
-            await db.execute("""INSERT INTO web_checkouts VALUES (?,?,?,?,?,?,?,?,?,?,'pending',NULL,NULL)""",
-                             (identifier, owner, command, offer.code, offer.version, offer.credits,
-                              offer.amount_kopecks, offer.currency, now, now + CHECKOUT_TTL))
-            await index_order(db, owner, identifier, 'web_checkouts', f'Пакет открыток · {offer.credits}', now)
-            return await owned(db, 'checkout', owner, identifier)
+            return await self.create_checkout(db, owner, package, command)
+
+    async def create_checkout(self, db, owner, package, command):
+        offer = PACKAGES[package]
+        previous = await one(db, 'SELECT * FROM web_checkouts WHERE owner=? AND command=?', (owner, command))
+        if previous:
+            if previous['package'] != package:
+                raise APIError(409, 'idempotency_conflict')
+            return previous
+        identifier, now = str(uuid4()), self.store.now()
+        await db.execute("""INSERT INTO web_checkouts VALUES (?,?,?,?,?,?,?,?,?,?,'pending',NULL,NULL)""",
+                         (identifier, owner, command, offer.code, offer.version, offer.credits,
+                          offer.amount_kopecks, offer.currency, now, now + CHECKOUT_TTL))
+        await index_order(db, owner, identifier, 'web_checkouts', f'Пакет открыток · {offer.credits}', now)
+        return await owned(db, 'checkout', owner, identifier)
 
     def notice(self, row, outcome):
         return PaymentNotice(row['id'], row['owner'], row['package'], row['version'], row['currency'],

@@ -2662,7 +2662,29 @@ def create_router(
             logger.exception('Рассылка ко Дню матери остановлена:')
             await _reply(event,'Рассылка остановлена. Прогресс сохранён, можно продолжить той же командой.')
 
-    @router.message_callback(F.callback.payload=='mother_card_start')
+    @router.message_created(Command('broadcast_mother_music_preview'))
+    @router.message_created(Command('broadcast_mother_music'))
+    async def broadcast_mother_music_preview(event: MessageCreated):
+        if is_bot_message(event) or admin_user_id is None or event.get_ids()[1]!=admin_user_id:return
+        from mother_music_broadcast import preview
+        try:
+            await preview(event,confirm=(event.message.body.text or '').split()[0]=='/broadcast_mother_music')
+        except Exception:
+            logger.exception('Не удалось подготовить рассылку музыкальной открытки «День мамы»:')
+            await _reply(event,'Рассылка не запущена. Проверьте, доступен ли файл examples/mother-musical-card.mp4.')
+
+    @router.message_callback(F.callback.payload=='mother_music_broadcast_confirm')
+    async def mother_music_broadcast_confirm(event: MessageCallback):
+        if admin_user_id is None or event.get_ids()[1]!=admin_user_id:
+            await event.ack(notification='Недоступно.');return
+        await event.ack(notification='Начинаю рассылку…')
+        from mother_music_broadcast import send
+        try:await send(event,broadcast_lock)
+        except Exception:
+            logger.exception('Рассылка музыкальной открытки «День мамы» остановлена:')
+            await _reply(event,'Рассылка остановлена. Прогресс сохранён. Повторный запуск пропустит уже отправленные сообщения.')
+
+    @router.message_callback(F.callback.payload.in_({'mother_card_start','mother_music_broadcast_start'}))
     async def mother_card_start(event: MessageCallback,context: MemoryContext):
         if event.message is None or event.get_ids()[1] is None:
             await event.ack(notification='Откройте меню через /start.');return
@@ -2670,6 +2692,9 @@ def create_router(
                 PosterStates.generating_video_teacher,PosterStates.waiting_for_audio_generation):
             await event.ack(notification='Текущая генерация ещё не завершена. Пожалуйста, подождите.');return
         await event.ack(notification='Создаём подарок маме…')
+        if event.callback.payload=='mother_music_broadcast_start':
+            await start_card_song_review(event,context,'music','mode_mother')
+            return
         await increment_counter('mother_broadcast_start',user_id=event.get_ids()[1])
         await increment_counter('theme_mother_click',user_id=event.get_ids()[1])
         await start_card_song_review(event,context,'cartoon','theme_mother')

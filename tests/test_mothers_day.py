@@ -18,7 +18,7 @@ import mothers_day as mother
 import media_service as media
 from config import Config
 from test_prodamus import payments,payment_config
-from test_handlers import callback_event,ready_context,dispatch_callback,event_replies,call_handler,message_event
+from test_handlers import callback_event,cartoon_photo,ready_context,dispatch_callback,event_replies,call_handler,message_event
 
 
 @pytest.mark.parametrize('fmt',['fun','gift'])
@@ -78,6 +78,28 @@ async def test_non_admin_mother_cartoon_still_requires_payment(credit_db):
     await c.update_data(cartoon_flow='short',cartoon_amount_kopecks=59000)
     await dispatch_callback(handlers.create_router(admin_user_id=999),e,c)
     assert not (await c.get_data()).get('chosen_avatar')
+
+
+@pytest.mark.parametrize('theme,flow',[('theme_mother','mother'),('theme_mother_bday','mother_bday')])
+async def test_realistic_mother_avatar_is_not_offered_and_photo_can_be_resent(credit_db,monkeypatch,theme,flow):
+    source='https://photos.example.com/first.png'
+    avatar=AsyncMock(side_effect=image_service.CartoonAvatarStyleError('Получился слишком реалистичный аватар.'))
+    preview=AsyncMock()
+    monkeypatch.setattr(handlers,'count_people_in_photo',AsyncMock(return_value=1))
+    monkeypatch.setattr(handlers,'create_cartoon_avatar_preview',preview)
+    router=handlers.create_router(admin_user_id=456,avatar_generator=avatar)
+    context=await ready_context()
+    await context.update_data(cartoon_flow=flow,cartoon_theme=theme,cartoon_mode='mode_ny',
+        cartoon_session_id='style-check',avatar_attempt=1,avatar_urls={},avatar_preview_urls={})
+    await context.set_state(handlers.PosterStates.waiting_for_avatar_photo)
+    event=cartoon_photo(source)
+    await call_handler(router,'collect_cartoon_photo',event,context)
+    avatar.assert_awaited_once_with(source,theme)
+    preview.assert_not_awaited()
+    assert await context.get_state()==handlers.PosterStates.waiting_for_avatar_photo
+    saved=await context.get_data()
+    assert saved['avatar_urls']=={} and saved['avatar_attempt']==1
+    assert 'слишком реалистичный портрет' in event.message.answer.await_args.args[0]
 
 
 @pytest.fixture

@@ -20,9 +20,9 @@ const sourceLines = text => {
  return lines.slice(1);
 };
 
-test("19 routes prerender real content and unique public SEO without JavaScript", () => {
-  assert.equal(routes.length, 19);
-  const publicRoutes = routes.filter((r) => r.kind !== "private");
+test("storefront, account and legal routes prerender without JavaScript", () => {
+  assert.equal(routes.length, 29);
+  const publicRoutes = routes.filter((r) => r.kind !== "private" && r.kind !== "legal");
   assert.equal(
     new Set(publicRoutes.map((r) => r.title)).size,
     publicRoutes.length,
@@ -197,8 +197,8 @@ test('release keeps provenance private, unique and bound to every public file', 
   }finally{fs.rmSync(temporary,{recursive:true,force:true});}
   assert.equal(checkPublic(process.cwd()).length,65);
   const result=checkDist(process.cwd());
-  assert.equal(result.html,20);
-  assert.equal(result.files.length,89);
+  assert.equal(result.html,30);
+  assert.equal(result.files.length,99);
   for(const name of ['media/works/manifest.json','media/README.md','media/logo/README.md','.vite/manifest.json'])
     assert.ok(!result.files.includes(name),name+' must not be public');
 });
@@ -331,4 +331,21 @@ test('source TSV accepts LF and CRLF without relaxing SHA-256 equality', () => {
    assert.throws(()=>verify(withoutFinalNewline.slice(0,-64)+changed+ending));
   }
  }
+});
+
+test("static build excludes account TEST content, endpoints and legal links", () => {
+  assert.equal(site.webOrdering, false);
+  assert.ok(Object.values(site.legal).every(value => value === null));
+  assert.equal(site.contacts, null);
+  for (const route of routes.filter(route => route.kind === "private" || route.kind === "legal")) {
+    assert.equal(indexable(route, "production"), false);
+    assert.doesNotMatch(sitemap("production"), new RegExp(`>${site.origin}${route.path}</loc>`));
+    assert.doesNotMatch(htmlFor(route), /<form|Тестовый кабинет|Тестовый документ/);
+  }
+  const app = fs.readdirSync("dist/assets").filter(name => name.endsWith(".js"));
+  for (const file of app) {
+    const text = fs.readFileSync(path.join("dist/assets", file), "utf8");
+    assert.doesNotMatch(text, /__account-test|example\.test|\/fixtures\/media|TEST-DATA-|Подтвердить в TEST MAX/);
+  }
+  assert.equal(fs.existsSync("dist/fixtures"), false);
 });

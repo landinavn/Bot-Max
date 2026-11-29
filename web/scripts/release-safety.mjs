@@ -83,6 +83,7 @@ export function checkDist(webRoot,directory=path.join(webRoot,'dist')){
     if(/\.(?:html|js|css|txt|xml)$/.test(name)){
       const content=fs.readFileSync(path.join(directory,name),'utf8');
       if(secretPatterns.some(pattern=>pattern.test(content)))throw Error('Possible credential in build file: '+name);
+      if(/__account-test|(?:studio|empty)@example\.test|\/fixtures\/media|TEST-DATA-/.test(content))throw Error('Account fixture in static build: '+name);
     }
   }
   if(!actual.some(n=>/^assets\/.*\.js$/.test(n))||!actual.some(n=>/^assets\/.*\.css$/.test(n)))throw Error('Missing client assets');

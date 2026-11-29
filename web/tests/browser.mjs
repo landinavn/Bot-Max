@@ -23,7 +23,24 @@ try{
   report.routes.push(route.path);
  }
  assert.deepEqual(mediaRequests,[],'No video/audio requests on initial route loads');
- console.log('PASS: all 19 routes hydrate; no unfinished forms or eager media requests.');
+ const closed=await browser.newContext();
+ await closed.addInitScript(()=>{localStorage.setItem('account-test','true');sessionStorage.setItem('demo','true');});
+ const closedPage=await closed.newPage();
+ const attempts=[];
+ await closed.route('**/*', route=>{
+  const url=new URL(route.request().url());
+  if(url.origin!==base||url.pathname.startsWith('/api/')||url.pathname.startsWith('/__account-test')){
+   attempts.push(url.pathname);return route.abort();
+  }
+  return route.continue();
+ });
+ await closedPage.goto(base+'/login?demo=1&mode=account-test');
+ await closedPage.getByRole('heading',{name:'Личный кабинет пока закрыт.'}).waitFor();
+ assert.equal(await closedPage.locator('form').count(),0);
+ assert.equal(await closedPage.locator('meta[name=robots]').getAttribute('content'),'noindex,nofollow');
+ assert.deepEqual(attempts,[],'Demo browser flags cannot activate the built account.');
+ await closed.close();
+ console.log('PASS: all configured routes hydrate; no unfinished forms or eager media requests.');
  for(const [width,height] of [[320,568],[375,667],[390,844],[393,852],[430,932],[768,1024],[1024,768],[1440,900],[1920,1080]]){
   await page.setViewportSize({width,height});
   for(const path of ['/','/ded-moroz','/photosessions/new-year','/postcards','/vision-board','/cartoons','/songs','/prices','/gallery','/animation']){

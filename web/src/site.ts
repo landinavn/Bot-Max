@@ -6,7 +6,7 @@ export interface Route {
   title: string;
   description: string;
   kind:
-    "home" | "product" | "gallery" | "prices" | "blog" | "private" | "notfound";
+    "home" | "product" | "gallery" | "prices" | "blog" | "private" | "legal" | "notfound";
   product?: Product;
   noindex?: boolean;
 }
@@ -21,6 +21,14 @@ const productTitles: Record<string, string> = {
   "ded-moroz": "Поздравление Деда Мороза для ребёнка или семьи — Нейрофото",
   "custom-order": "Индивидуальный творческий подарок — Нейрофото",
 };
+export const legalTitles = {
+  "/legal/offer": "Оферта",
+  "/legal/privacy": "Политика конфиденциальности",
+  "/legal/consent": "Согласие на обработку данных",
+  "/legal/photo-rules": "Правила работы с фотографиями",
+  "/legal/cookies": "Использование файлов cookie",
+  "/contacts": "Контакты",
+} as const;
 export const routes: Route[] = [
   {
     path: "/",
@@ -77,14 +85,25 @@ export const routes: Route[] = [
     "/login",
     "/account",
     "/account/works",
+    "/account/orders",
     "/account/balance",
+    "/account/linking",
+    "/account/privacy",
     "/account/settings",
+    "/account/data-requests",
   ].map((path) => ({
     path,
     title: "Личный кабинет — Нейрофото",
     description:
       "Веб-кабинет ещё не подключён. Заказы доступны в действующем MAX-боте.",
     kind: "private" as const,
+    noindex: true,
+  })),
+  ...Object.entries(legalTitles).map(([path, title]) => ({
+    path,
+    title: title + " — Нейрофото",
+    description: "Сведения и документы сервиса.",
+    kind: "legal" as const,
     noindex: true,
   })),
 ];

@@ -1,0 +1,200 @@
+const prefix = "/api/v1";
+const privacy = "/account/privacy";
+const linking = "/account/max-link";
+
+export interface Account { id: string; created_at: string }
+export interface Identity { provider: string; verified: boolean }
+export interface EmailChallenge { challenge_id: string; expires_in: number }
+export interface LinkOperation {
+  operation_id: string;
+  status: "pending" | "max_confirmed" | "completed" | "cancelled" | "expired" | "conflict";
+  expires_at: number;
+  max_confirmed: boolean;
+  max_hint: string | null;
+}
+export interface LinkStatus { operation: LinkOperation | null }
+export interface LinkStart extends LinkStatus { code: string; bot_url: string; command: string }
+export const permissions = [
+  "personal_data_processing", "terms_acceptance", "photo_processing", "third_party_photo_authorization",
+  "child_data_representative_confirmation", "marketing_messages", "analytics", "portfolio_publication",
+] as const;
+export type Permission = typeof permissions[number];
+export type Action = "grant" | "accept" | "attest" | "decline" | "revoke";
+export interface Scope { kind: "global" | "product" | "order" | "material"; purpose: "general" | "browser_analytics" | "offline_conversions" }
+export interface DocumentRef { id: string; version: string; sha256: string }
+export interface DocumentSummary extends DocumentRef { permission: Permission; language: string; status: "active" | "retired" }
+export interface DocumentDetail extends DocumentSummary { text: string }
+export interface PermissionStatus {
+  permission: Permission;
+  scope: Scope | null;
+  state: "not_provided" | "provided" | "declined" | "withdrawn" | "reconfirmation_required" | "documents_unavailable" | "scope_unavailable";
+  allowed: boolean;
+  can_decide: boolean;
+  last_action: Action | null;
+  withdraw_document: DocumentSummary | null;
+}
+export interface PrivacyChallenge {
+  challenge: string; expires_at: string; permission: Permission; action: Action; document: DocumentSummary; scope: Scope;
+}
+export interface Receipt {
+  id: string; permission: Permission; scope: Scope; action: Action; document: DocumentRef; occurred_at: string; channel: "web";
+}
+export interface Decision { receipt: Receipt; replayed: boolean; current: PermissionStatus }
+export interface History { events: Receipt[]; next_before: string | null }
+export interface DeletionInfo { available: false; message: string }
+
+const messages: Record<string, string> = {
+  unauthenticated: "Сессия закончилась. Войдите снова.",
+  stale_session: "Аккаунт изменился. Войдите снова.",
+  invalid_code: "Код неверный или больше не действует.",
+  expired_code: "Срок действия кода закончился. Запросите новый.",
+  rate_limited: "Слишком много запросов. Подождите и попробуйте позже.",
+  link_rate_limited: "Слишком много запросов на привязку. Подождите и попробуйте позже.",
+  csrf_denied: "Подтверждение безопасности истекло. Повторите действие.",
+  preauth_required: "Контекст входа истёк. Запросите новый код.",
+  already_authenticated: "В этой вкладке уже есть вход. Обновите страницу.",
+  origin_denied: "Запрос с этой страницы отклонён.",
+  invalid_request: "Не удалось принять эти данные. Проверьте ввод.",
+  fresh_auth_required: "Для привязки нужен свежий вход. Войдите по почте заново.",
+  link_denied: "Привязку не удалось подтвердить.",
+  access_denied: "Этот документ или действие недоступны.",
+  challenge_expired: "Время подтверждения истекло. Откройте документ ещё раз.",
+  document_changed: "Версия документа изменилась. Откройте актуальный текст.",
+  privacy_unavailable: "Раздел конфиденциальности сейчас недоступен.",
+  withdrawal_unconfirmed: "Отзыв пока не подтверждён. Проверьте текущий статус и историю.",
+  unavailable: "Сервис сейчас недоступен. Попробуйте ещё раз позже.",
+};
+
+export class ApiError extends Error {
+  constructor(public readonly code: string, public readonly status = 0) {
+    super(Object.hasOwn(messages, code) ? messages[code] : messages.unavailable);
+  }
+}
+
+export function errorMessage(error: unknown) {
+  return error instanceof ApiError ? error.message : messages.unavailable;
+}
+
+export async function sameOrigin<T>(path: string, signal?: AbortSignal, body?: object, csrf?: string): Promise<T> {
+  if (!path.startsWith("/") || new URL(path, location.origin).origin !== location.origin) throw new ApiError("invalid_request");
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      credentials: "same-origin", cache: "no-store", redirect: "error", signal,
+      ...(body !== undefined && {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf ?? "" },
+        body: JSON.stringify(body),
+      }),
+    });
+  } catch {
+    throw new ApiError("unavailable");
+  }
+  if (response.status === 401) throw new ApiError("unauthenticated", 401);
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new ApiError("unavailable", response.status);
+  }
+  if (!response.ok) {
+    const code = result?.error?.code;
+    throw new ApiError(typeof code === "string" && /^[a-z_]{1,40}$/.test(code) ? code : "unavailable", response.status);
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) throw new ApiError("unavailable");
+  return result as T;
+}
+
+export function createAccountApi(onExpired: () => void, onAccountChanged: () => void) {
+  let session = new AbortController();
+  let csrf: string | undefined;
+  // Tie authenticated UI requests to the cookie owner, including changes made in another tab.
+  let accountId: string | undefined;
+  function clear() {
+    session.abort();
+    session = new AbortController();
+    csrf = undefined;
+    accountId = undefined;
+  }
+  async function request<T>(path: string, body?: object, protectedRequest = true): Promise<T> {
+    const signal = session.signal;
+    async function ensureAccount() {
+      const owner = await sameOrigin<Account>(prefix + "/me", signal);
+      if (!accountId || owner.id !== accountId) {
+        if (!signal.aborted) onAccountChanged();
+        throw new ApiError("stale_session");
+      }
+    }
+    try {
+      if (protectedRequest) await ensureAccount();
+      let token = csrf;
+      if (body !== undefined && !token) {
+        token = (await sameOrigin<{ csrf_token: string }>(prefix + "/auth/csrf", signal)).csrf_token;
+        if (!/^[a-f0-9]{64}$/.test(token) || signal.aborted) throw new ApiError("unavailable");
+        csrf = token;
+        if (protectedRequest) await ensureAccount();
+      }
+      const result = await sameOrigin<T>(path, signal, body, token);
+      if (protectedRequest && body === undefined && path !== prefix + "/me") await ensureAccount();
+      if (signal.aborted) throw new ApiError("unavailable");
+      return result;
+    } catch (error) {
+      if (!signal.aborted && error instanceof ApiError) {
+        if (error.code === "csrf_denied" || error.code === "preauth_required") csrf = undefined;
+        if (error.status === 401 && protectedRequest) onExpired();
+      }
+      throw error;
+    }
+  }
+  const get = <T,>(path: string) => request<T>(prefix + path);
+  const post = <T,>(path: string, body: object) => request<T>(prefix + path, body);
+  async function me() {
+    const signal = session.signal;
+    const account = await sameOrigin<Account>(prefix + "/me", signal);
+    if (signal.aborted || !/^[0-9a-f-]{36}$/.test(account.id)) throw new ApiError("unavailable");
+    accountId = account.id;
+    return account;
+  }
+  return {
+    clear, me,
+    requestCode: (email: string) => request<EmailChallenge>(prefix + "/auth/email/request", { email }, false),
+    async verify(challenge_id: string, code: string) {
+      const signal = session.signal;
+      const result = await request<{ account: Account; csrf_token: string }>(prefix + "/auth/email/verify", { challenge_id, code }, false);
+      if (signal.aborted || !/^[a-f0-9]{64}$/.test(result.csrf_token)) throw new ApiError("unavailable");
+      csrf = result.csrf_token;
+      const account = await me();
+      if (account.id !== result.account?.id) {
+        onAccountChanged();
+        throw new ApiError("stale_session");
+      }
+      return account;
+    },
+    validateSession: () => get<Account>("/me"),
+    logout: () => post<{ status: "ok" }>("/auth/logout", {}),
+    identities: () => get<{ identities: Identity[] }>("/account/identities"),
+    startLink: () => post<LinkStart>(linking + "/start", {}),
+    linkStatus: () => get<LinkStatus>(linking + "/status"),
+    confirmLink: (operation_id: string) => post<LinkStatus>(linking + "/confirm", { operation_id }),
+    cancelLink: (operation_id: string) => post<LinkStatus>(linking + "/cancel", { operation_id }),
+    status: () => get<{ permissions: PermissionStatus[] }>(privacy + "/status"),
+    documents: () => get<{ documents: DocumentSummary[] }>(privacy + "/documents"),
+    document: (id: string) => get<DocumentDetail>(privacy + "/documents/" + encodeURIComponent(id)),
+    challenge: (permission: Permission, action: Action, { id, version, sha256 }: DocumentRef) =>
+      post<PrivacyChallenge>(privacy + "/challenge", { permission, action, document: { id, version, sha256 } }),
+    decision: (challenge: string, action: Action) =>
+      post<Decision>(privacy + (action === "revoke" ? "/withdraw" : "/decision"), { challenge }),
+    history: (before?: string) => get<History>(privacy + "/history?" + new URLSearchParams({ limit: "5", ...(before && { before }) })),
+    deletionInfo: () => get<DeletionInfo>(privacy + "/deletion-info"),
+    fixtureInbox: (challenge_id: string) => request<{ code: string }>("/__account-test/inbox", { challenge_id }, false),
+    fixtureProfile: () => request<{ profile: "studio" | "empty" }>("/__account-test/profile"),
+    fixtureMax: (code: string, operation_id: string) => request<{ status: "ok" }>("/__account-test/max", { code, operation_id }),
+  };
+}
+export type AccountApi = ReturnType<typeof createAccountApi>;
+
+export async function readDeletionInfo(signal: AbortSignal) {
+  const result = await sameOrigin<DeletionInfo>(prefix + privacy + "/deletion-info", signal);
+  if (result.available !== false || typeof result.message !== "string") throw new ApiError("unavailable");
+  return result;
+}

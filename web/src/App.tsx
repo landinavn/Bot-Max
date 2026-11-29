@@ -15,6 +15,7 @@ import {
   SectionHeading,
 } from "./components.tsx";
 import { trackEvent } from "./analytics.ts";
+import { PrivateEntry } from "./account/entry.tsx";
 
 function ProductPage({ route }: { route: Route }) {
   const p = route.product!;
@@ -197,33 +198,6 @@ function Prices() {
     </section>
   );
 }
-function PrivatePage({ route }: { route: Route }) {
-  return (
-    <section className="section container private-page">
-      <p className="eyebrow">Скоро на сайте</p>
-      <h1>
-        {route.path === "/login"
-          ? "Личный кабинет готовится к открытию."
-          : route.path === "/account/works"
-            ? "Ваши работы будут здесь."
-            : route.path === "/account/balance"
-              ? "Баланс появится после подключения кабинета."
-              : route.path === "/account/settings"
-                ? "Настройки кабинета готовятся."
-                : "Рады встрече. Кабинет пока не подключён."}
-      </h1>
-      <p>
-        Сейчас создавать подарки и получать результаты можно в действующем
-        MAX-боте. На этой странице мы не собираем почту, фотографии и данные для
-        оплаты.
-      </p>
-      <OrderAction label="Перейти в MAX" />
-      <a href="/#catalog" className="text-link">
-        Вернуться к каталогу
-      </a>
-    </section>
-  );
-}
 export function App({ route }: { route: Route }) {
   useEffect(() => {
     if (matchMedia('(prefers-reduced-motion: reduce)').matches || !('IntersectionObserver' in window)) return;
@@ -280,8 +254,8 @@ export function App({ route }: { route: Route }) {
               Найти свою идею
             </a>
           </section>
-        ) : route.kind === "private" ? (
-          <PrivatePage route={route} />
+        ) : (route.kind === "private" || route.kind === "legal") ? (
+          <PrivateEntry route={route} />
         ) : (
           <section className="section container private-page">
             <p className="eyebrow">Кажется, эта история ещё не написана</p>

@@ -1,4 +1,6 @@
 """Approved mother greetings and occasion profiles for songs, cards and cartoons."""
+import re
+
 TITLE = '🤱 День матери'
 DETAILS_PROMPT = (
     '🤱 Как зовут маму и что вы хотите ей сказать?\n\n'
@@ -67,7 +69,6 @@ PERSONALIZATION_INSTRUCTION = (
 
 
 def render_approved_song(name_genitive, personal_lines, *, short=False, birthday=False):
-    import re
     if (not isinstance(name_genitive,str) or not name_genitive.strip() or len(name_genitive)>80
             or not re.fullmatch(r"[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z '\-’]*",name_genitive)):
         raise ValueError('Не удалось подготовить имя мамы для песни.')
@@ -88,12 +89,15 @@ def render_approved_song(name_genitive, personal_lines, *, short=False, birthday
             '\n[Bridge]\n'+APPROVED_BRIDGE+'\n[Chorus]\n'+chorus)
 
 
+FIRST_VERSE_SECTION = re.compile(r'^\[Verse(?: 1)?\][ \t]*\r?\n(?!\[)(.*?)(?=\n\[|\Z)', re.M | re.S)
+CHORUS_SECTION = re.compile(r'^\[Chorus\][ \t]*\r?\n(?!\[)(.*?)(?=\n\[|\Z)', re.M | re.S)
+
+
 def minute_excerpt(text):
     """Only the first approved verse and chorus are shown for the one-minute cartoon."""
-    import re
-    verse=re.search(r'\[Verse 1\]\s*\n(.*?)(?=\n\[|$)',text,re.S)
-    chorus=re.search(r'\[Chorus\]\s*\n(.*?)(?=\n\[|$)',text,re.S)
-    if not verse or not chorus:
+    verse=FIRST_VERSE_SECTION.search(text)
+    chorus=CHORUS_SECTION.search(text)
+    if not verse or not chorus or not verse.group(1).strip() or not chorus.group(1).strip():
         raise ValueError('Не найден куплет и припев минутной песни.')
     return '[Verse 1]\n'+verse.group(1).strip()+'\n[Chorus]\n'+chorus.group(1).strip()
 

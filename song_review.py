@@ -4,6 +4,8 @@ from uuid import uuid4
 from maxapi.types import CallbackButton
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from mothers_day import CHORUS_SECTION, FIRST_VERSE_SECTION, MOTHER_LABELS, minute_excerpt
+
 VOICES={'male':('👨 Мужской','male solo vocals'),
         'female':('👩 Женский','female solo vocals'),
         'mixed':('👥 Мужской и женский','duet, male and female vocals')}
@@ -20,6 +22,11 @@ def arguments(data,details,fallback):
     return fallback
 
 
+def _uses_mother_excerpt(data):
+    return (data.get('song_review_label') in MOTHER_LABELS
+            and data.get('song_review_flow') in ('cartoon', 'product:cartoon'))
+
+
 async def show_voice(event,context):
     from handlers import _reply, navigation_keyboard
     d=await context.get_data()
@@ -31,9 +38,8 @@ async def show_voice(event,context):
 async def prepare(event,context,*,flow,details,label,audio_format,style=None,writer=None,admin=None):
     from handlers import PosterStates
     from personal_song import build_request as build_song_request
-    from mothers_day import MOTHER_LABELS
     if label in MOTHER_LABELS or flow in ('video','teacher'):
-        audio_format='gift'  # Review the full approved song; the cartoon uses an excerpt.
+        audio_format='gift'  # Music generation uses the full song.
     d=await context.get_data()
     source=[flow,details,label,audio_format,style]
     if approved(d,details) and d.get('song_review_source')==source:return False
@@ -74,14 +80,14 @@ async def show_text(event,context):
     b.row(CallbackButton(text='🎙 Изменить голос',payload='song_review:voice_menu:'+token))
     b.row(CallbackButton(text='🏠 Главный экран',payload='back_to_main'))
     text=d['song_review_lyrics']
-    from mothers_day import MOTHER_LABELS, minute_excerpt
-    if (not d.get('song_review_admin') and d.get('song_review_label') in MOTHER_LABELS
-            and (d.get('song_review_flow')=='cartoon' or d.get('song_review_flow')=='product:cartoon')):
+    review_instruction='Проверьте текст песни: имя, вашу мысль и поздравление.'
+    if _uses_mother_excerpt(d):
         text=minute_excerpt(text)
+        review_instruction='Проверьте первый куплет и припев.'
     for a,z in (('[Verse 1]','Куплет 1'),('[Verse 2]','Куплет 2'),('[Chorus]','Припев'),('[Bridge]','Переход')):text=text.replace(a,z)
     # Complete text may exceed a single MAX message. Only the final part carries actions.
     parts=[text[i:i+3000] for i in range(0,len(text),3000)]
-    await _reply(event,'📝 Проверьте текст песни: имя, вашу мысль и поздравление.\n🎙 Голос: '+VOICES[d['song_review_voice']][0]+'\n\nМузыка ещё не создавалась.')
+    await _reply(event,f'📝 {review_instruction}\n🎙 Голос: '+VOICES[d['song_review_voice']][0]+'\n\nМузыка ещё не создавалась.')
     for i,part in enumerate(parts):await _reply(event,part,attachments=[b.as_markup()] if i==len(parts)-1 else [])
 
 
@@ -121,7 +127,9 @@ async def action(event,context,writer):
     elif action in ('rewrite','manual') and d.get('song_review_step')=='text' and d.get('song_review_admin'):
         if action=='manual':
             await context.update_data(song_review_step='manual')
-            await _reply(event,'📝 Отправьте полный текст песни. Картинка и выбранный голос сохранятся. До 5000 символов. После этого покажу текст для подтверждения.')
+            instruction=('Отправьте первый куплет и припев с заголовками или полный текст песни.'
+                         if _uses_mother_excerpt(d) else 'Отправьте полный текст песни.')
+            await _reply(event,'📝 '+instruction+' Картинка и выбранный голос сохранятся. До 5000 символов. После этого покажу текст для подтверждения.')
         else:
             await context.update_data(song_review_lyrics=None,song_review_approved=False,song_review_rewrite_pending=True,song_review_token=uuid4().hex)
             await _reply(event,'✍️ Перепишу только слова. Картинка, аватар и готовые сцены сохранены. Новая музыка будет создана после подтверждения текста.')
@@ -160,15 +168,16 @@ async def edit(event,context,writer):
             text='\n'.join(target if line.strip()==source else line for line in text.splitlines())
         validate_song_arguments(text,d['song_review_tags'],d['song_review_title'])
         import re
-        from mothers_day import MOTHER_LABELS
-        if d.get('song_review_label') in MOTHER_LABELS and d.get('song_review_flow')=='cartoon' and not d.get('song_review_admin'):
+        if _uses_mother_excerpt(d):
             parts=re.findall(r'\[([^\]]+)\]\s*\n(.*?)(?=\n\[|$)',text,re.S)
-            if [tag for tag,_ in parts]!=['Verse 1','Chorus']:
+            if [tag for tag,_ in parts]==['Verse 1','Chorus'] and all(body.strip() for _,body in parts):
+                verse,chorus=(body.strip() for _,body in parts)
+                full=d['song_review_lyrics']
+                text=FIRST_VERSE_SECTION.sub(lambda _: '[Verse 1]\n'+verse,full,count=1)
+                text=CHORUS_SECTION.sub(lambda _: '[Chorus]\n'+chorus,text)
+            elif not d.get('song_review_admin'):
                 raise ValueError('Пришлите показанный куплет и припев с заголовками.')
-            verse,chorus=(body.strip() for _,body in parts)
-            full=d['song_review_lyrics']
-            text=re.sub(r'\[Verse 1\]\s*\n.*?(?=\n\[|$)',lambda _: '[Verse 1]\n'+verse,full,flags=re.S)
-            text=re.sub(r'\[Chorus\]\s*\n.*?(?=\n\[|$)',lambda _: '[Chorus]\n'+chorus,text,flags=re.S)
+            minute_excerpt(text)
         if not re.findall(r'\[Chorus\]',text):raise ValueError('Сохраните заголовки куплетов и припева.')
         validate_song_arguments(text,d['song_review_tags'],d['song_review_title'])
         await context.update_data(song_review_lyrics=text,song_review_approved=False,song_review_rewrite_pending=True,

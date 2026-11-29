@@ -1159,10 +1159,9 @@ async def test_people_counter_failure_returns_zero_without_retry(config, api, fa
     ('theme_valentine','Floating red and pink hearts, rose petals, soft romantic pink lighting.'),
     ('theme_feb23','A gently waving St. George ribbon, a softly glowing red star, subtle falling snow, patriotic atmosphere.'),
     ('theme_mar8','Spring tulips and mimosa flowers, warm spring sunlight, gentle petals.'),
-    ('theme_mother','Warm golden hour lighting, gentle floating soft particles (like dandelion fluff), very cozy and tender atmosphere.'),
     ('theme_father','Warm workshop lighting, subtle tools in the background, strong and caring atmosphere.'),
 ])
-async def test_eight_cartoon_themes_use_exact_identity_and_background(monkeypatch,theme,background):
+async def test_cartoon_themes_use_exact_identity_and_background(monkeypatch,theme,background):
     generate=AsyncMock(return_value=['https://cdn.example/clean-avatar.png'])
     monkeypatch.setattr(service,'_generate_and_store',generate)
     assert await service.generate_cartoon_avatar(PHOTO_URL,theme)=='https://cdn.example/clean-avatar.png'
@@ -1178,10 +1177,21 @@ async def test_eight_cartoon_themes_use_exact_identity_and_background(monkeypatc
         + service.FACE_ORIENTATION_REQUIREMENT + ' '
         + service.CARTOON_CLOTHING_STYLE + service.CARTOON_CLOTHING[theme] + ' SCENE & BACKGROUND: - ' + background
     )
-    assert prompt.startswith(expected)
-    if theme=='theme_mother':assert 'EXACTLY ONE adult woman' in prompt
-    else:assert prompt==expected
+    assert prompt==expected
     assert generate.await_args.kwargs['count']==1
+
+
+@pytest.mark.parametrize('theme', ['theme_mother', 'theme_mother_bday'])
+async def test_mother_avatar_uses_light_dress_and_natural_proportions(monkeypatch, theme):
+    generate=AsyncMock(return_value=['https://cdn.example/clean-avatar.png'])
+    monkeypatch.setattr(service,'_generate_and_store',generate)
+    assert await service.generate_cartoon_avatar(PHOTO_URL,theme)=='https://cdn.example/clean-avatar.png'
+    prompt=generate.await_args.kwargs['prompt_override']
+    assert 'Exactly ONE visible person' in prompt
+    assert 'subtle slimming' in prompt and 'Do not widen her torso' in prompt
+    assert 'Keep the cut of the reference dress' in prompt and 'light-colored festive dress' in prompt
+    assert 'No jeans, denim, trousers' in prompt and 'IGNORE the clothing' not in prompt
+    assert ('balloons' in prompt)==(theme=='theme_mother_bday')
 
 
 async def test_cartoon_preview_publishes_separate_watermarked_image_without_overwriting_original(monkeypatch,tmp_path):

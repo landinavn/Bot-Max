@@ -9,6 +9,7 @@ import pytest
 
 import mother_story as story
 import mother_storyboard as current
+import mother_storyboard_legacy_identity as previous_identity
 import mother_storyboard_legacy_v2 as previous
 from mother_story_revision import prepare_revision, prepare_order
 from song_alignment import alignment_source
@@ -36,12 +37,25 @@ def test_new_prompts_preserve_master_style_and_do_not_impose_grandmother_traits(
     policy,shots,base=current.storyboard(birthday)
     assert policy not in (previous.POLICY,previous.BIRTHDAY_POLICY)
     for i in range(6):
-        for prompt in (current.image_prompt(i,birthday=birthday),current.video_prompt(i,birthday=birthday)):
+        frame_prompt=current.image_prompt(i,birthday=birthday)
+        motion_prompt=current.video_prompt(i,birthday=birthday)
+        for prompt in (frame_prompt,motion_prompt):
             assert 'APPROVED character master' in prompt and 'ONLY visual identity authority' in prompt
             assert 'cream cardigan' not in prompt and 'pearl earrings' not in prompt and 'grey or natural hair' not in prompt
             assert 'exact hair color' in prompt and 'realism and facial proportions' in prompt
+            assert 'Exactly ONE visible person' in prompt and 'No guests, children, background figures' in prompt
+            assert 'Never enlarge her body' in prompt and 'no more than 60% of frame height' in prompt
+            assert 'light-colored festive dress' in prompt and 'No jeans, denim, trousers' in prompt
+            assert 'No doors, doorways, arches, corridors' in prompt
+        assert 'Copy the approved light-colored festive dress exactly' in frame_prompt
+        assert 'face shape, eyes, nose, lips' in frame_prompt
+        assert 'Keep her face shape, eyes, nose, lips' in motion_prompt
+        assert 'exact hair color' in motion_prompt and 'identical from the first frame to the last' in motion_prompt
+        assert 'change the color, cut, neckline, sleeves or fabric' in motion_prompt
+        assert 'with a locked camera' in motion_prompt and 'perform only the specified action once' in motion_prompt
     assert len(shots)==6
     assert 'birthday cake' in current.image_prompt(2,birthday=True)
+    assert 'Looking only at the table' in current.video_prompt(3,birthday=birthday)
 
 
 @pytest.mark.parametrize('birthday',[False,True])
@@ -54,6 +68,27 @@ async def test_old_six_shot_order_keeps_previous_policy_prompts_and_references(r
     assert images.await_args_list[0].args[1]==previous.image_prompt(0,birthday=birthday)
     assert images.await_args_list[1].kwargs['style_reference_urls']==('https://cdn.example/image-0.png','https://cdn.example/end-0.png')
     assert submit.await_count==6
+
+
+@pytest.mark.parametrize('birthday',[False,True])
+@pytest.mark.parametrize('started',[False,True])
+async def test_previous_identity_story_changes_policy_only_before_visual_requests(renderer,birthday,started):
+    images,submit,_=renderer
+    policy,_,_=previous_identity.storyboard(birthday)
+    shots=[{} for _ in range(6)]
+    if started:
+        shots[0].update(image_url='https://cdn.example/existing.png',task_id='existing-animation')
+    data={'cartoon_theme':'theme_mother_bday' if birthday else 'theme_mother','chosen_avatar':MASTER,
+          'cartoon_kling_story':{'source':[policy,MASTER],'shot_seconds':10,'shots':shots}}
+    await story.generate(data,MASTER,AUDIO,checkpoint=AsyncMock(),progress=AsyncMock())
+    if started:
+        assert data['cartoon_kling_story']['source']==[policy,MASTER]
+        assert images.await_args_list[0].args[1]==previous_identity.image_prompt(1,birthday=birthday)
+        assert shots[0]['task_id']=='existing-animation' and submit.await_count==5
+    else:
+        assert data['cartoon_kling_story']['source']==[current.storyboard(birthday)[0],MASTER]
+        assert images.await_args_list[0].args[1]==current.image_prompt(0,birthday=birthday)
+        assert submit.await_count==6
 
 
 async def test_new_story_rejects_conflicting_approved_master_before_provider_calls(renderer):

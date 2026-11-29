@@ -1,131 +1,129 @@
-"""Versioned minute-long story. These exact strings form image and HeyGen prompts."""
-POLICY='mother-approved-identity-six-ten-second-shots-v3'
-SHOT_SECONDS=10
-DURATION=60
-BASE=(
-    'A coherent, gentle, high-quality animated family film, horizontal 16:9. '
-    'The single supplied image is the APPROVED character master for this entire film. '
-    'Match its exact rendering style, realism and facial proportions in EVERY shot; do not invent a new cartoon style. '
-    'Exactly ONE visible character: the same adult mother from the identity reference. '
-    'Preserve her recognizable facial structure, eye shape and color, skin tone, visible age, '
-    'exact hair color, length, fringe and parting, body proportions and silhouette. '
-    "Copy the master's exact clothing layers, colors, knit texture, patterns, buttons and accessories. "
-    'Do not replace her clothes, add jewelry or glasses, recolor her hair, enlarge her eyes, '
-    'smooth away age, beautify, make her younger or substitute a different person. '
-    'Use the reference portrait for identity ONLY, never copy its close-up composition. '
-    'Wide or medium-wide 35mm eye-level camera, full body or knees-up with surrounding furniture. '
-    'Her figure occupies at most 60% of frame height; her face is a small part of the frame. '
-    'Keep her entire head, hands, props and relevant furniture inside the central widescreen safe area '
-    'with comfortable margins. No headshot, face close-up, hand close-up, zoom-in, orbit or abrupt camera moves. '
-    'Same apartment in every shot: sunset window and wooden sideboard at left, oval wooden dining '
-    'table at center, cream armchair and warm floor lamp at right. Warm natural light stays constant. '
-    'Dining table has exactly three cream plates, three matching cups and cutlery, fixed in place. '
-    'The flower vase belongs on the SIDEBOARD, never on the dining table. '
-    'Follow the same written apartment layout and object locations in every shot. '
-    'The approved portrait is the ONLY visual identity authority; do not reconstruct her face '
-    'from a previous generated scene. Follow the specified starting state of THIS shot. '
-    'Objects keep their positions after being placed; do not reset, remove, duplicate or teleport them. '
-    'No other people, reflected faces, visible photo portraits, crowds, animals, readable text, subtitles, '
-    'logos, watermarks, birthday decorations or Christmas ornaments. One uninterrupted composition. '
-    'Mother is a SILENT character: lips stay gently CLOSED for the entire shot, including her smile. '
-    'No speech, singing, humming, lip-sync or mouth articulation. No dialogue or voice-over; '
-    'no generated music. A separate off-screen singer will be added in post-production. '
+"""Story and prompts for the two minute-long cards for mothers."""
+from mother_storyboard_legacy_identity import BIRTHDAY_SHOTS as _BIRTHDAY_SHOTS, SHOTS as _MOTHER_SHOTS
+
+POLICY = 'mother-festive-dress-six-shots-v4'
+BIRTHDAY_POLICY = 'mother-birthday-festive-dress-six-shots-v3'
+SHOT_SECONDS = 10
+DURATION = 60
+
+SINGLE_CHARACTER = (
+    'Exactly ONE visible person: the adult mother in the reference. She is alone throughout. '
+    'Every other area of the room is empty of people. No guests, children, background figures, '
+    'human silhouettes or shadows of other people, faces in reflections, portraits, album photos, '
+    'or hands entering from off screen. '
 )
-MOTION_RULE=(
-    'Duration exactly 10 seconds, one continuous take. 0–2 seconds: establish the starting pose. '
-    '2–7 seconds: perform the specified action ONCE, slowly and naturally. 7–10 seconds: settle '
-    'into the completed pose with subtle breathing and a gentle closed-lip smile. '
-    'Do not restart, reverse, loop or repeat the action. No extra hand gestures or business, '
-    'no freeze frame, speed ramp, time lapse, internal cuts or repeated manipulation. '
-    'Camera remains locked or drifts laterally by less than 10 cm; never moves closer. '
-    'Her facial identity, age, hair color, hairstyle, clothing and rendering style remain unchanged '
-    'from the input frame throughout the take. No face morphing, age transition or wardrobe change. '
+IVORY_DRESS = 'a solid ivory knee-length dress with short sleeves, a round neckline and matte fabric'
+NO_CASUAL_CLOTHES = 'No jeans, denim, trousers, casual layers, or wardrobe changes. '
+ROOM_BOUNDARIES = (
+    'Frame only the room with solid, uninterrupted walls behind the furniture. '
+    'No doors, doorways, arches, corridors or openings into adjoining rooms anywhere in frame. '
+    'Keep the sunset window free of people, silhouettes and human reflections. '
 )
-SHOTS=(
-    {'label':'Цветы — один бережный жест',
-     'start':'Wide establishing view of the apartment. Mother stands beside the sideboard, holding '
-             'one bouquet above an empty stable vase. The dining table already has three plates, '
-             'three cups and cutlery; one folded napkin and the pie are not yet on it. '
-             'A plain closed album lies beside the armchair. Show the room and her full figure.',
-     'action':'She lowers the bouquet into the sideboard vase ONCE and lets go. The stems stay '
-              'inside the vase; she does not take them out, rearrange or insert them again. '
-              'She rests her hands and looks at the flowers with a small closed-lip smile. '
-              'End state: flowers remain in the vase for ALL later scenes.'},
-    {'label':'Последний штрих сервировки',
-     'start':'Medium-wide knees-up side view of the same dining table. Flowers are already in '
-             'the vase on the sideboard. All three plates, cups and cutlery are already in place. '
-             'Mother holds one folded cream napkin above the nearest plate. No pie yet.',
-     'action':'She places the folded napkin beside the nearest plate ONCE, then lowers her hands. '
-              'She does not touch, stack, remove or rearrange plates and cups. '
-              'End state: three complete place settings remain on the table.'},
-    {'label':'Домашний пирог к чаю',
-     'start':'Wide three-quarter view. The sideboard bouquet and three completed place settings '
-             'remain exactly as before. Mother stands next to the table holding a round homemade '
-             'apple pie on one plain serving board just above the clear center of the table. '
-             'The pie is whole, with no candles, lettering or birthday decorations.',
-     'action':'She sets the serving board and pie in the center ONCE, releases the board and rests '
-              'her hands. Do not lift or move it again and do not serve slices. '
-              'End state: whole pie in the center, all three place settings intact.'},
-    {'label':'Приглашение к готовому столу',
-     'start':'Wide view showing mother from head to knees beside the FULLY SET table. '
-             'The same whole pie, three plates, cups, cutlery and folded napkin are clearly visible. '
-             'The bouquet stays on the sideboard. The doorway is visible but contains no people.',
-     'action':'She looks toward the doorway and makes ONE small open-palm invitation toward '
-              'the prepared table. Then her arm rests naturally. Her lips stay closed; she says '
-              'nothing. No guests enter. Do not clear the table. '
-              'End state: table stays fully set, with pie and cups in their established positions.'},
-    {'label':'Альбом в любимом кресле',
-     'start':'Wide seated view of mother ALREADY sitting comfortably in the cream armchair by '
-             'the floor lamp, feet and armrests visible. She holds the closed plain album on her lap, '
-             'NOT at the dining table. In the background the prepared table, whole pie and bouquet '
-             'retain their positions. No walking or sitting-down transition inside this shot.',
-     'action':'She slowly opens the album ONCE on her lap and looks at the first open spread. '
-              'Pages contain only soft abstract memory shapes, no readable lettering or faces. '
-              'A small cream keepsake card with a simple red paper heart is tucked on the right '
-              'page. Do not turn pages repeatedly. End state: album open on her lap, card visible.'},
-    {'label':'Сохранённая открытка — тёплый финал',
-     'start':'Medium-wide three-quarter armchair view, full seated figure and room still visible. '
-             'Mother remains in the SAME chair. The same album is open on her lap and the small '
-             'cream card with a red paper heart rests on its right page. The table behind her '
-             'still has all three place settings and the whole pie. Bouquet stays on sideboard.',
-     'action':'She lifts the keepsake card ONCE and gently holds it against her chest, then looks '
-              'up with warm eyes and a tender closed-lip smile. Album remains open and supported '
-              'on her lap. No speaking, kissing, waving, page turning or second gesture. '
-              'End on her quiet natural smile and the warm room, without a black screen or text.'},
+AVATAR_WARDROBE = (
+    'She wears one light-colored festive dress. Keep the cut of the reference dress if visible '
+    'and preserve its color if already light. If the clothes are unclear, dark, or casual, use '
+    + IVORY_DRESS + '. '
+    + NO_CASUAL_CLOTHES
+)
+SCENE_WARDROBE = (
+    'Copy the approved light-colored festive dress exactly in every scene. Match its exact color, cut, '
+    'length, neckline, sleeves, fabric, and any visible details or accessories. '
+    'If the approved avatar does not show a light dress, always use ' + IVORY_DRESS + '. '
+    + NO_CASUAL_CLOTHES
+)
+AVATAR_PROMPT = (
+    SINGLE_CHARACTER
+    + 'Create a softly stylized 3D animated portrait. Preserve her recognizable face, real age, '
+    'natural eye size, skin tone, exact hair color and hairstyle. Keep believable adult proportions, '
+    'with only a subtle slimming of her body silhouette relative to the original photo. '
+    'Do not widen her torso or limbs, round her face, exaggerate her figure, or make her younger. '
+    + AVATAR_WARDROBE
+    + 'Show her from head to knees, with the dress clearly visible and space around her. '
+    'Eye-level camera, natural perspective, relaxed closed lips, warm sunset light in a cozy apartment. '
+    + ROOM_BOUNDARIES
+    + 'One frame, no collage, readable text, or watermarks. '
+)
+BIRTHDAY_DECOR = (
+    'Cream-and-gold balloons stay by the window and warm fairy-light garlands stay along the sideboard. '
+    'No age numbers or lettering. '
+)
+
+FRAME_IDENTITY = (
+    'The supplied image is the APPROVED character master and the ONLY visual identity authority. '
+    'Match its exact style, realism and facial proportions. Copy her face shape, eyes, nose, lips, '
+    'skin tone and visible age. Preserve her exact hair color, length, hairline, part and hairstyle. '
+    'Lighting changes must never change the apparent color of her hair or dress. '
+    'Use a natural, subtly streamlined silhouette relative to the source. If the approved figure is '
+    'already slightly slimmed, retain it. Never enlarge her body, widen her torso or limbs, '
+    'or distort her face or proportions. '
+    + SCENE_WARDROBE
+)
+VIDEO_IDENTITY = (
+    'The supplied first frame was built from the APPROVED character master and is the ONLY visual '
+    'identity authority for this shot. Match its exact style, realism and facial proportions. '
+    'Keep her face shape, eyes, nose, lips, skin tone, visible age, exact hair color, hairline, '
+    'part, length and hairstyle identical from the first frame to the last. '
+    'Never enlarge her body, warp her face or change the color, cut, neckline, sleeves or fabric '
+    'of her light-colored festive dress. Preserve every visible accessory. '
+    'Lighting changes must never change the apparent color of her hair or dress. '
+    + NO_CASUAL_CLOTHES
+)
+BASE = (
+    'Horizontal 16:9. Wide or medium-wide eye-level shot with natural perspective. '
+    'Her figure fills no more than 60% of frame height. Keep her head, hands and required props '
+    'fully visible inside the central widescreen area. No close-ups, zoom, orbit or reframing. '
+    'Same apartment: sunset window and wooden sideboard on the left, oval wooden dining table '
+    'in the center, cream armchair and warm floor lamp on the right. Constant warm natural light. '
+    + ROOM_BOUNDARIES
+    + 'The sideboard holds the vase. Three cream place settings stay fixed at the table. '
+    'Use only the specified scene props and keep them in the stated positions. '
+    'No added characters, events, props, animals, text, subtitles, logos or watermarks. '
+    'Mother is SILENT with gently closed lips. No speech, singing, humming, lip-sync, '
+    'dialogue, voice-over or generated music.'
+)
+MOTION_RULE = (
+    'One uninterrupted 10-second take with a locked camera. 0–2 s: hold the specified starting pose. '
+    '2–7 s: perform only the specified action once, slowly. 7–10 s: hold the specified end pose '
+    'with subtle breathing. Preserve her body shape and framing exactly as they appear in the input frame. '
+    'No additional gestures, entrances, cuts, loops, or movements of unrelated props. '
+    'Keep her alone and her lips closed for the entire shot.'
 )
 
 
-def image_prompt(index, *, birthday=False):
-    _,shots,base=storyboard(birthday)
-    shot=shots[index]
-    return base+'\nFIRST FRAME ONLY: '+shot['start']+'\nShow the moment BEFORE the action starts. Do not depict a later result or a collage.'
+def _table_scene(shots, dessert):
+    return (
+        *shots[:3],
+        {
+            'label': 'Приглашение к готовому столу',
+            'start': 'Wide view of mother alone beside the FULLY SET table, framed from head to knees. '
+                     f'The whole {dessert}, three place settings and folded napkin are visible. '
+                     'The bouquet stays on the sideboard. Frame the table against a solid wall.',
+            'action': 'Looking only at the table, she makes one small open-palm gesture toward it, '
+                      'then rests her hand. She keeps a closed-lip smile. '
+                      'End state: she is still alone and all table items stay in place.',
+        },
+        *shots[4:],
+    )
 
 
-def video_prompt(index, *, birthday=False):
-    _,shots,base=storyboard(birthday)
-    shot=shots[index]
-    return base+'\nSTARTING STATE: '+shot['start']+'\nACTION AND END STATE: '+shot['action']+'\n'+MOTION_RULE
-
-
-BIRTHDAY_POLICY='mother-birthday-approved-identity-six-shots-v2'
-BIRTHDAY_BASE=BASE.replace('birthday decorations or Christmas ornaments', 'Christmas ornaments').replace(
-    'Warm natural light stays constant.',
-    'Warm natural light stays constant. Festive birthday room: restrained cream-and-gold balloons '
-    'by the window, fresh flowers and warm fairy-light garlands along the sideboard. Decorations '
-    'stay fixed across all shots, never obstruct mother or appear suddenly. No readable slogans '
-    'or age numbers. No other characters.')
-BIRTHDAY_SHOTS=[]
-for shot in SHOTS:
-    item={key:value.replace('apple pie', 'birthday cake with exactly three lit candles').replace(
-        'homemade ', '').replace('pie', 'cake').replace(
-        'The cake is whole, with no candles, lettering or birthday decorations.',
-        'The cake is whole, topped with exactly three small lit candles, no lettering or age numbers. '
-        'Candle count and placement remain unchanged in later shots. Mother does not blow out the candles.')
-        for key,value in shot.items()}
-    if item['label']=='Домашний пирог к чаю':item['label']='Праздничный торт со свечами'
-    BIRTHDAY_SHOTS.append(item)
-BIRTHDAY_SHOTS=tuple(BIRTHDAY_SHOTS)
+SHOTS = _table_scene(_MOTHER_SHOTS, 'pie')
+BIRTHDAY_SHOTS = _table_scene(_BIRTHDAY_SHOTS, 'cake with three lit candles')
+MOTHER_BASE = BASE + ' No birthday or Christmas decorations.'
+BIRTHDAY_BASE = BASE + ' No Christmas decorations. ' + BIRTHDAY_DECOR
 
 
 def storyboard(birthday=False):
-    return (BIRTHDAY_POLICY,BIRTHDAY_SHOTS,BIRTHDAY_BASE) if birthday else (POLICY,SHOTS,BASE)
+    return (BIRTHDAY_POLICY, BIRTHDAY_SHOTS, BIRTHDAY_BASE) if birthday else (POLICY, SHOTS, MOTHER_BASE)
+
+
+def image_prompt(index, *, birthday=False):
+    _, shots, base = storyboard(birthday)
+    return (SINGLE_CHARACTER + FRAME_IDENTITY + base + '\nFIRST FRAME ONLY: ' + shots[index]['start']
+            + '\nShow only the stated starting pose and props, before the action. One image, no collage.')
+
+
+def video_prompt(index, *, birthday=False):
+    _, shots, base = storyboard(birthday)
+    shot = shots[index]
+    return (SINGLE_CHARACTER + VIDEO_IDENTITY + base + '\nSTARTING STATE: ' + shot['start'] + '\nACTION AND END STATE: '
+            + shot['action'] + '\n' + MOTION_RULE)

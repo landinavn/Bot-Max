@@ -11,6 +11,7 @@ from maxapi.exceptions import MaxApiError
 import database
 import handlers
 import mother_broadcast as campaign
+import mother_music_broadcast as music_campaign
 import mothers_day
 import song_review
 from prodamus import parse_form_fields
@@ -177,3 +178,47 @@ async def test_campaign_start_cannot_interrupt_active_render(credit_db):
     await dispatch_callback(handlers.create_router(admin_user_id=999),e,ctx)
     assert await ctx.get_data()==before and await ctx.get_state()==handlers.PosterStates.cartoon_generating
     e.bot.upload_media.assert_not_awaited()
+
+
+async def test_musical_final_day_preview_and_confirm_share_the_video_and_send_once(credit_db,media,monkeypatch):
+    monkeypatch.setattr(music_campaign,'EXAMPLE',campaign.EXAMPLE)
+    monkeypatch.setattr(music_campaign.friday,'now',lambda:music_campaign.friday.END-1)
+    await subscribers()
+    event=media('/broadcast_mother_music')
+    router=handlers.create_router(admin_user_id=456)
+    await call_handler(router,'broadcast_mother_music_preview',event)
+    event.bot.send_message.assert_not_awaited()
+    preview,confirmation=event.message.answer.await_args_list
+    text,=preview.args
+    assert 'до 23:59 по Москве' in text and 'с песней позже' in text
+    video,keyboard=preview.kwargs['attachments']
+    assert video.type.value=='video'
+    assert [(row[0].text,row[0].payload) for row in keyboard.payload.buttons]==[
+        ('🚀 Старт','mother_music_broadcast_start'),('🏠 Главная страница','back_to_main')]
+    button=confirmation.kwargs['attachments'][0].payload.buttons[0][0]
+    confirm=callback_event(button.payload)
+    confirm.bot=event.bot
+    context=await ready_context()
+    await dispatch_callback(router,confirm,context)
+    await dispatch_callback(router,confirm,context)
+    sent=event.bot.send_message.await_args_list
+    assert [call.kwargs['user_id'] for call in sent]==[101,103]
+    assert all(call.kwargs['text']==text and call.kwargs['attachments'][0] is video for call in sent)
+    event.bot.upload_media.assert_awaited_once()
+
+
+async def test_musical_campaign_expires_but_start_still_opens_paid_workflow(credit_db,monkeypatch):
+    monkeypatch.setattr(music_campaign.friday,'now',lambda:music_campaign.friday.END)
+    await subscribers()
+    router=handlers.create_router(admin_user_id=456)
+    context=await ready_context()
+    confirm=callback_event('mother_music_broadcast_confirm')
+    await dispatch_callback(router,confirm,context)
+    confirm.bot.send_message.assert_not_awaited()
+    confirm.bot.upload_media.assert_not_awaited()
+    assert 'Акция не действует' in confirm.send.await_args.args[0]
+    start=callback_event('mother_music_broadcast_start')
+    await dispatch_callback(router,start,context)
+    data=await context.get_data()
+    assert data['card_song_kind']=='music' and data['card_song_target']=='mode_mother'
+    assert await context.get_state()==handlers.PosterStates.waiting_for_song_setup

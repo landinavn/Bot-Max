@@ -24,13 +24,14 @@ SCHEMA='''CREATE TABLE IF NOT EXISTS mother_broadcast_recipients (
     completed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(campaign,user_id))'''
 
 
-async def example_attachment(bot):
-    if not EXAMPLE.is_file() or not 0<EXAMPLE.stat().st_size<=100*1024*1024:
-        raise ValueError('Добавьте examples/den_mama.mp4 — пример мульт-открытки ко Дню матери.')
-    key=(id(bot),str(EXAMPLE),EXAMPLE.stat().st_mtime_ns,EXAMPLE.stat().st_size)
+async def example_attachment(bot, *, path=None):
+    path = path if path is not None else EXAMPLE
+    if not path.is_file() or not 0<path.stat().st_size<=100*1024*1024:
+        raise ValueError(f'Не найден видео-пример или неверный размер файла {path.name}.')
+    key=(id(bot),str(path),path.stat().st_mtime_ns,path.stat().st_size)
     cached=_example_cache.get(key)
     if cached and cached[0]>time.monotonic():return cached[1]
-    attachment=await bot.upload_media(InputMedia(path=str(EXAMPLE),type=UploadType.VIDEO))
+    attachment=await bot.upload_media(InputMedia(path=str(path),type=UploadType.VIDEO))
     if getattr(attachment,'type',None)!='video':
         raise ValueError('MAX не подтвердил загрузку видео-примера.')
     for old in list(_example_cache):

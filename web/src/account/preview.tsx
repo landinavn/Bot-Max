@@ -4,9 +4,11 @@ import { legalTitles, routeFor } from "../site.ts";
 import type { Route } from "../site.ts";
 import { ApiError, createAccountApi, errorMessage } from "./api.ts";
 import type { Account, AccountApi, EmailChallenge } from "./api.ts";
-import { fixtureData, fixtureEmails } from "./fixtures.ts";
-import type { FixtureData, RequestFixture } from "./fixtures.ts";
-import { DataRequests, Grants, LegalPreview, Notice, OrderList, SectionTitle, Status, WorkList } from "./panels.tsx";
+import { fixtureEmails } from "./fixtures.ts";
+import type { RequestFixture } from "./fixtures.ts";
+import type { Overview as OverviewData } from "./data.ts";
+import { DataQuery } from "./query.tsx";
+import { DataRequests, Grants, LegalPreview, Notice, OrderList, OrdersPanel, SectionTitle, Status, WorkList, WorksPanel } from "./panels.tsx";
 import { Linking } from "./linking.tsx";
 import { Permissions } from "./permissions.tsx";
 
@@ -84,7 +86,8 @@ function Login({ api, alert, onLogin }: { api: AccountApi; alert: string; onLogi
           <label className="account-field">Тестовый email
             <select value={email} disabled={busy} onChange={event => setEmail(event.target.value)}>
               <option value={fixtureEmails[0]}>{fixtureEmails[0]} · с примерами</option>
-              <option value={fixtureEmails[1]}>{fixtureEmails[1]} · пустой кабинет</option>
+              <option value={fixtureEmails[1]}>{fixtureEmails[1]} · другой аккаунт</option>
+              <option value={fixtureEmails[2]}>{fixtureEmails[2]} · пустой кабинет</option>
             </select>
           </label>
           <button className="button" disabled={busy}>{busy ? "Запрашиваем…" : "Получить код"}</button>
@@ -122,7 +125,7 @@ function Login({ api, alert, onLogin }: { api: AccountApi; alert: string; onLogi
   </section>;
 }
 
-function Overview({ data, linked, navigate }: { data: FixtureData; linked: boolean; navigate: Navigate }) {
+function Overview({ api, data, linked, navigate }: { api: AccountApi; data: OverviewData; linked: boolean; navigate: Navigate }) {
   return <div className="account-stack account-overview">
     <section className="account-intro">
       <div>
@@ -134,16 +137,16 @@ function Overview({ data, linked, navigate }: { data: FixtureData; linked: boole
     </section>
     <section className="account-stack">
       <SectionTitle title="Права на генерации" link="/account/balance" label="Все права" navigate={navigate} />
-      <Grants grants={data.grants} />
+      <Grants entitlements={data.entitlements} />
     </section>
     <section className="account-stack">
       <SectionTitle title="Последние работы" link="/account/works" label="Вся галерея" navigate={navigate} />
-      <WorkList works={data.works.slice(0, 3)} />
+      <WorkList api={api} works={data.works} />
     </section>
     <div className="account-overview-bottom">
       <section className="account-stack">
         <SectionTitle title="Последние заказы" link="/account/orders" label="Все заказы" navigate={navigate} />
-        <OrderList orders={data.orders.slice(0, 3)} />
+        <OrderList api={api} orders={data.orders} />
       </section>
       <section className="account-card account-stack">
         <h2>Связь с MAX</h2>
@@ -173,13 +176,9 @@ function Settings({ logout, busy }: { logout: () => void; busy: boolean }) {
   </div>;
 }
 
-interface Session {
-  account: Account;
-  data: FixtureData;
-}
 export function Workspace({ route }: { route: Route }) {
   const [path, setPath] = useState(route.path);
-  const [session, setSession] = useState<Session>();
+  const [session, setSession] = useState<Account>();
   const [boot, setBoot] = useState(true);
   const [error, setError] = useState("");
   const [linked, setLinked] = useState(false);
@@ -190,6 +189,7 @@ export function Workspace({ route }: { route: Route }) {
   const title = useRef<HTMLHeadingElement>(null);
   const focusTitle = useRef(false);
   const apiRef = useRef<AccountApi>(null);
+  const authEvents = useRef<BroadcastChannel | null>(null);
   const replace = useCallback((value: string) => {
     history.replaceState(null, "", value);
     setPath(value);
@@ -215,26 +215,17 @@ export function Workspace({ route }: { route: Route }) {
     setLinked(identities.some(identity => identity.provider === "max" && identity.verified));
   }, [api]);
 
-  const load = useCallback(async (account: Account) => {
-    setBoot(true);
+  const load = useCallback((account: Account) => {
     setError("");
-    try {
-      const [{ profile }] = await Promise.all([api.fixtureProfile(), refreshIdentity()]);
-      if (profile !== "studio" && profile !== "empty") throw new ApiError("unavailable");
-      const data = fixtureData(profile);
-      setSession({ account, data });
-      setRequests([...data.requests]);
-      if (location.pathname === "/login") replace("/account");
-    } catch (failure) {
-      if (!(failure instanceof ApiError && (failure.status === 401 || failure.code === "stale_session"))) setError(errorMessage(failure));
-    } finally {
-      setBoot(false);
-    }
-  }, [api, refreshIdentity, replace]);
+    setSession(account);
+    setRequests([]);
+    setBoot(false);
+    if (location.pathname === "/login") replace("/account");
+  }, [replace]);
 
   useEffect(() => {
     let active = true;
-    api.me().then(account => { if (active) return load(account); }).catch(failure => {
+    api.me().then(account => { if (active) load(account); }).catch(failure => {
       if (!active) return;
       if (!(failure instanceof ApiError && failure.status === 401)) setError(errorMessage(failure));
       setBoot(false);
@@ -242,6 +233,22 @@ export function Workspace({ route }: { route: Route }) {
     return () => { active = false; api.clear(); };
   }, [api, load]);
 
+  useEffect(() => {
+    if (!session) return;
+    void refreshIdentity().catch(() => {});
+  }, [session, refreshIdentity]);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel !== "function") return;
+    const events = new BroadcastChannel("wish-account-session");
+    events.onmessage = event => {
+      if (event.data === "changed") clearView(errorMessage(new ApiError("stale_session")));
+    };
+    authEvents.current = events;
+    return () => { events.close(); authEvents.current = null; };
+  }, [clearView]);
+
+  const listForRequests = useCallback(() => api.works(), [api]);
   useEffect(() => {
     const pop = () => { setPath(location.pathname); setNavOpen(false); focusTitle.current = true; };
     window.addEventListener("popstate", pop);
@@ -286,6 +293,7 @@ export function Workspace({ route }: { route: Route }) {
     setError("");
     try {
       await api.logout();
+      authEvents.current?.postMessage("changed");
       clearView();
     } catch (failure) {
       if (!(failure instanceof ApiError && (failure.status === 401 || failure.code === "stale_session"))) {
@@ -302,23 +310,27 @@ export function Workspace({ route }: { route: Route }) {
       {logoutState === "busy" ? <p role="status">Завершаем сессию…</p> : <button className="button" onClick={logout}>Повторить выход</button>}
     </div>
   </section>;
-  if (!session) return <Login api={api} alert={error} onLogin={load} />;
+  if (!session) return <Login api={api} alert={error} onLogin={account => {
+    authEvents.current?.postMessage("changed");
+    load(account);
+  }} />;
 
   const current = sections.find(([url]) => url === path) ?? sections[0];
-  const data = session.data;
   const content = {
-    "/account": <Overview data={data} linked={linked} navigate={navigate} />,
-    "/account/works": <WorkList works={data.works} showFilter />,
-    "/account/orders": <OrderList orders={data.orders} />,
+    "/account": <DataQuery load={api.overview}>{data =>
+      <Overview api={api} data={data} linked={linked} navigate={navigate} />}</DataQuery>,
+    "/account/works": <WorksPanel api={api} />,
+    "/account/orders": <OrdersPanel api={api} />,
     "/account/balance": <div className="account-stack">
-      <Notice>Права учитываются отдельно по продуктам и источникам. Денежный баланс в прототипе недоступен.</Notice>
-      <Grants grants={data.grants} />
-      <p className="account-muted">История операций пока недоступна через Web API.</p>
+      <Notice>Права учитываются отдельно по продуктам и источникам.</Notice>
+      <DataQuery load={api.entitlements} refreshMs={15000}>{entitlements => <Grants entitlements={entitlements} showMax />}</DataQuery>
     </div>,
     "/account/linking": <Linking api={api} linked={linked} refreshIdentity={refreshIdentity} />,
     "/account/privacy": <Permissions api={api} />,
     "/account/settings": <Settings busy={logoutState !== "idle"} logout={logout} />,
-    "/account/data-requests": <DataRequests api={api} works={data.works} ordersCount={data.orders.length} requests={requests} add={request => setRequests(items => [...items, request])} />,
+    "/account/data-requests": <DataQuery load={listForRequests}>{page =>
+      <DataRequests api={api} works={page.items} requests={requests} add={request => setRequests(items => [...items, request])} />}
+    </DataQuery>,
   };
 
   return <section className="container account-preview">
@@ -338,7 +350,7 @@ export function Workspace({ route }: { route: Route }) {
     <div className="account-content">
       <TestBanner />
       <h1 ref={title} tabIndex={-1}>{current[0] === "/account" ? "Личный кабинет" : current[1]}</h1>
-      <div key={session.account.id + current[0]}>{content[current[0]]}</div>
+      <div key={session.id + current[0]}>{content[current[0]]}</div>
     </div>
   </section>;
 }

@@ -1,3 +1,5 @@
+import type { Entitlements, Order, Overview, Page, Product, Work } from "./data.ts";
+
 const prefix = "/api/v1";
 const privacy = "/account/privacy";
 const linking = "/account/max-link";
@@ -63,6 +65,11 @@ const messages: Record<string, string> = {
   privacy_unavailable: "Раздел конфиденциальности сейчас недоступен.",
   withdrawal_unconfirmed: "Отзыв пока не подтверждён. Проверьте текущий статус и историю.",
   unavailable: "Сервис сейчас недоступен. Попробуйте ещё раз позже.",
+  account_data_unavailable: "Данные кабинета недоступны. Попробуйте загрузить их снова.",
+  ownership_unverified: "Принадлежность материала не подтверждена.",
+  material_unavailable: "Материал сейчас недоступен.",
+  invalid_cursor: "Эта страница больше недоступна. Откройте список снова.",
+  not_found: "Объект не найден.",
 };
 
 export class ApiError extends Error {
@@ -118,9 +125,10 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
   }
   async function request<T>(path: string, body?: object, protectedRequest = true): Promise<T> {
     const signal = session.signal;
+    const expectedAccount = accountId;
     async function ensureAccount() {
       const owner = await sameOrigin<Account>(prefix + "/me", signal);
-      if (!accountId || owner.id !== accountId) {
+      if (!expectedAccount || owner.id !== expectedAccount || accountId !== expectedAccount) {
         if (!signal.aborted) onAccountChanged();
         throw new ApiError("stale_session");
       }
@@ -187,7 +195,15 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
     history: (before?: string) => get<History>(privacy + "/history?" + new URLSearchParams({ limit: "5", ...(before && { before }) })),
     deletionInfo: () => get<DeletionInfo>(privacy + "/deletion-info"),
     fixtureInbox: (challenge_id: string) => request<{ code: string }>("/__account-test/inbox", { challenge_id }, false),
-    fixtureProfile: () => request<{ profile: "studio" | "empty" }>("/__account-test/profile"),
+    overview: () => get<Overview>("/account/overview"),
+    entitlements: () => get<Entitlements>("/account/entitlements"),
+    orders: (cursor?: string) => get<Page<Order>>("/account/orders" + (cursor ? "?" + new URLSearchParams({ cursor }) : "")),
+    order: (id: string) => get<Order>("/account/orders/" + encodeURIComponent(id)),
+    works: (cursor?: string, product?: Product) => {
+      const query = new URLSearchParams({ ...(cursor && { cursor }), ...(product && { product }) });
+      return get<Page<Work>>("/account/works" + (query.size ? "?" + query : ""));
+    },
+    work: (id: string) => get<Work>("/account/works/" + encodeURIComponent(id)),
     fixtureMax: (code: string, operation_id: string) => request<{ status: "ok" }>("/__account-test/max", { code, operation_id }),
   };
 }

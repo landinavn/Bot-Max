@@ -12,7 +12,10 @@ export default defineConfig(({ command, mode }) => {
       port: 4173,
       ...(accountTest && {
         strictPort: true,
-        fs: { allow: [fileURLToPath(new URL(".", import.meta.url))] },
+        fs: {
+          allow: [fileURLToPath(new URL(".", import.meta.url))],
+          deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/fixtures/**"],
+        },
         proxy: {
           "/api/v1": fixtureProxy,
           "/__account-test": fixtureProxy,

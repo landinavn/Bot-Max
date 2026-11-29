@@ -97,8 +97,15 @@ class Boundary:
 
 
 def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=None, clock=time.time,
-               privacy_backend=None):
+               privacy_backend=None, account_data_backend=None):
     settings=settings or APISettings.from_env()
+    if account_data_backend is not None:
+        from .account_data.service import SyntheticAccountData
+
+        if (settings.environment != 'test' or not settings.web_account_data_enabled
+                or type(account_data_backend) is not SyntheticAccountData
+                or settings.database != account_data_backend.snapshot.path):
+            raise ValueError('Only an explicitly enabled TEST account data backend may be injected.')
     if sender is None:
         from auth.smtp import SMTPEmailSender, SMTPSettings
         sender=SMTPEmailSender(SMTPSettings.from_env())
@@ -161,6 +168,11 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
         install_safe_logging()
         app.state.privacy = privacy_backend
         app.include_router(privacy.router)
+    if account_data_backend is not None:
+        from .routes import account_data
+
+        app.state.account_data = account_data_backend
+        app.include_router(account_data.router)
     def contract():
         if app.openapi_schema is not None:
             return app.openapi_schema

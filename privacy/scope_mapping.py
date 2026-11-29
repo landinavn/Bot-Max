@@ -20,6 +20,7 @@ class OrderSource(StrEnum):
     DED_MOROZ = 'ded_moroz_orders'
     DED_MOROZ_PAYMENT = 'ded_moroz_payments'
     STUDIO_JOB = 'cartoon_jobs'
+    WEB_POSTCARD = 'web_postcards'
 
 
 class MaterialSource(StrEnum):
@@ -45,6 +46,7 @@ _RULES = {
     OrderSource.DED_MOROZ: (Product.DED_MOROZ, _HEX),
     OrderSource.DED_MOROZ_PAYMENT: (Product.DED_MOROZ, rf'dm_{_HEX}'),
     OrderSource.STUDIO_JOB: (Product.MULTSTUDIO, _HEX),
+    OrderSource.WEB_POSTCARD: (Product.POSTCARDS, _HEX),
 }
 
 

@@ -1,0 +1,12 @@
+.account-commerce-packages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: .75rem;
+}
+.account-commerce-packages label {
+  cursor: pointer;
+  padding: .85rem;
+}
+.account-commerce-packages label:has(input:checked) {
+  border-color: currentColor;
+}

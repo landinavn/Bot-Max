@@ -1,13 +1,20 @@
 """Loopback TEST server for the account preview. Never import from a runtime entry point."""
 
+import argparse
 import asyncio
+from contextlib import closing
+import os
+import stat
+import time
 from pathlib import Path
+from typing import Annotated, Literal
 import re
 from secrets import compare_digest, token_bytes
 import sqlite3
 from tempfile import TemporaryDirectory
 
 from fastapi import Request
+from pydantic import Field
 import uvicorn
 
 from account_linking.security import code_mac
@@ -19,12 +26,16 @@ from privacy import DocumentRegistry
 from privacy.models import Permission
 from web_api.app import create_app
 from web_api.config import APISettings
+from web_api.commerce.render import SyntheticRenderer
+from web_api.commerce.service import SyntheticCommerce
+from web_api.routes.commerce import CheckoutView, checkout_view
+from web_api.routes.privacy import UUIDText
 from web_api.dependencies import current_account, mutation
 from web_api.privacy_backend import SyntheticWebPrivacy, WebPilotRepository
 from web_api.routes.auth import preauth
 from web_api.schemas import StrictSchema
 from web_api.security import APIError
-from .account_sources import EMAILS, MAX_ACTOR, initialize_sources, prepare_legacy_auth_db
+from .account_sources import EMAILS, MAX_ACTOR, initialize_sources, open_sources, prepare_legacy_auth_db
 
 
 TEST_ORIGIN = "http://127.0.0.1:4173"
@@ -47,31 +58,70 @@ class MaxFixture(StrictSchema):
     code: str
 
 
-async def make_preview(directory: Path, *, account_data_enabled=True):
+class PaymentFixture(StrictSchema):
+    token: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
+    scenario: Literal['approve', 'cancel', 'decline', 'expire', 'lost_response', 'replay']
+
+
+async def make_preview(directory: Path, *, account_data_enabled=True, commerce_enabled=True, generation_enabled=True,
+                       clock=time.time):
+    directory = directory.resolve(strict=True)
+    if directory.is_relative_to(Path(__file__).resolve().parents[2]) or directory.stat().st_mode & 0o077:
+        raise ValueError('Use a private local TEST directory outside the repository.')
     path = directory / "accounts.sqlite3"
-    with sqlite3.connect(path) as db:
-        prepare_legacy_auth_db(db)
-    await migrate(path)
-    account_data = await initialize_sources(path, directory) if account_data_enabled else None
-    repository = WebPilotRepository.initialize(directory / "privacy.sqlite3")
-    documents = DocumentRegistry(repository)
-    for permission in Permission:
-        document = documents.register_draft(
-            permission, "TEST-1", "ru",
-            f"TEST Тестовый документ. Назначение — проверить интерфейс для категории {permission.value}.\n\n"
-            "Действие сохраняется в локальной фикстуре. Текст не устанавливает условий оказания услуг.",
-        )
-        documents.approve(document.reference.document_id)
-        documents.activate(document.reference.document_id)
+    key_path = directory / 'preview.key'
+    existing = path.exists()
+    if existing:
+        info = key_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+            raise ValueError('Invalid TEST directory marker.')
+        commerce_key = key_path.read_bytes()
+        if len(commerce_key) != 32:
+            raise ValueError('Invalid TEST directory marker.')
+        account_data = open_sources(path, directory) if account_data_enabled else None
+        repository = WebPilotRepository(directory / "privacy.sqlite3")
+    else:
+        if any(directory.iterdir()):
+            raise ValueError('An empty isolated TEST directory is required.')
+        commerce_key = token_bytes(32)
+        with closing(sqlite3.connect(path)) as db, db:
+            prepare_legacy_auth_db(db)
+        await migrate(path)
+        account_data = await initialize_sources(path, directory)
+        repository = WebPilotRepository.initialize(directory / "privacy.sqlite3")
+        documents = DocumentRegistry(repository)
+        for permission in Permission:
+            document = documents.register_draft(
+                permission, "TEST-1", "ru",
+                f"TEST Тестовый документ. Назначение — проверить интерфейс для категории {permission.value}.\n\n"
+                "Действие сохраняется в локальной фикстуре. Текст не устанавливает условий оказания услуг.",
+            )
+            documents.approve(document.reference.document_id)
+            documents.activate(document.reference.document_id)
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as marker:
+            marker.write(commerce_key)
+
+    if not account_data_enabled:
+        account_data = None
+    privacy = SyntheticWebPrivacy(repository)
+    commerce = None
+    if commerce_enabled and account_data is not None:
+        fixtures = Path(__file__).resolve().parents[2] / 'tests' / 'fixtures' / 'web-account-media'
+        commerce = SyntheticCommerce(account_data, privacy, commerce_key, SyntheticRenderer(fixtures), clock=clock)
+        await commerce.store.install()
+        await commerce.payment.resume()
 
     mail = FakeEmailSender()
     settings = APISettings(database=path, secret=token_bytes(32), environment="test",
                            origin=TEST_ORIGIN, secure_cookies=False, max_linking_enabled=True,
                            linking_secret=token_bytes(32), web_privacy_enabled=True,
-                           web_account_data_enabled=account_data_enabled)
+                           web_account_data_enabled=account_data_enabled,
+                           web_commerce_enabled=commerce is not None,
+                           web_postcard_generation_enabled=commerce is not None and generation_enabled)
     auth_settings = AuthSettings(secret=settings.secret, environment="test", resend_interval=5)
     app = create_app(settings, sender=mail, auth_settings=auth_settings,
-                     privacy_backend=SyntheticWebPrivacy(repository), account_data_backend=account_data)
+                     privacy_backend=privacy, account_data_backend=account_data, commerce_backend=commerce)
     app.state.auth = TestAuth(path, auth_settings, mail)
 
     def query(sql, args):
@@ -110,14 +160,32 @@ async def make_preview(directory: Path, *, account_data_enabled=True):
         await linking.confirm_from_max(MAX_ACTOR, body.operation_id)
         return {"status": "ok"}
 
+    if commerce is not None:
+        @app.post("/__account-test/payments/{identifier}", include_in_schema=False, response_model=CheckoutView)
+        async def fixture_payment(identifier: UUIDText, body: PaymentFixture, request: Request):
+            account = await current_account(request)
+            mutation(request, request.cookies.get(settings.session_cookie))
+            row = await commerce.payment.simulate(account.id, identifier, body.token, body.scenario)
+            return checkout_view(row, commerce.payment)
+
     return app
 
 
+async def serve(directory):
+    app = await make_preview(directory)
+    await uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=4186, access_log=False,
+                                      proxy_headers=False)).serve()
+
+
 async def main():
-    with TemporaryDirectory(prefix="botmax-account-test-") as directory:
-        app = await make_preview(Path(directory))
-        await uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=4186, access_log=False,
-                                          proxy_headers=False)).serve()
+    parser = argparse.ArgumentParser(description='Loopback-only Bot-Max TEST cabinet')
+    parser.add_argument('--directory', type=Path, help='Existing private directory for restart tests')
+    args = parser.parse_args()
+    if args.directory is not None:
+        await serve(args.directory)
+    else:
+        with TemporaryDirectory(prefix="botmax-account-test-") as directory:
+            await serve(Path(directory))
 
 
 if __name__ == "__main__":

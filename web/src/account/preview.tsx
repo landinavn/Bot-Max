@@ -11,9 +11,15 @@ import { DataQuery } from "./query.tsx";
 import { DataRequests, Grants, LegalPreview, Notice, OrderList, OrdersPanel, SectionTitle, Status, WorkList, WorksPanel } from "./panels.tsx";
 import { Linking } from "./linking.tsx";
 import { Permissions } from "./permissions.tsx";
+import { Commerce } from "./commerce.tsx";
+
+const commercePath = "/account?test=postcard";
+const browserPath = () => location.pathname === "/account" && location.search === "?test=postcard"
+  ? commercePath : location.pathname;
 
 const sections = [
   ["/account", "Обзор", "⌂"],
+  [commercePath, "Открытки TEST", "✦"],
   ["/account/works", "Мои работы", "◇"],
   ["/account/orders", "Мои заказы", "▤"],
   ["/account/balance", "Баланс и права", "✧"],
@@ -131,7 +137,10 @@ function Overview({ api, data, linked, navigate }: { api: AccountApi; data: Over
       <div>
         <h2>Ваши подарки и творческие работы</h2>
         <p>Добро пожаловать! Здесь собраны ваши работы, заказы и доступные генерации.</p>
-        <a className="button" href="/#catalog">Открыть каталог</a>
+        <div className="account-actions">
+          <a className="button" href="/#catalog">Открыть каталог</a>
+          <a className="button secondary" href={commercePath} onClick={navigate(commercePath)}>Создать открытку TEST</a>
+        </div>
       </div>
       <div className="account-intro-mark" aria-hidden="true">✧</div>
     </section>
@@ -176,8 +185,8 @@ function Settings({ logout, busy }: { logout: () => void; busy: boolean }) {
   </div>;
 }
 
-export function Workspace({ route }: { route: Route }) {
-  const [path, setPath] = useState(route.path);
+export function Workspace() {
+  const [path, setPath] = useState(browserPath);
   const [session, setSession] = useState<Account>();
   const [boot, setBoot] = useState(true);
   const [error, setError] = useState("");
@@ -250,12 +259,12 @@ export function Workspace({ route }: { route: Route }) {
 
   const listForRequests = useCallback(() => api.works(), [api]);
   useEffect(() => {
-    const pop = () => { setPath(location.pathname); setNavOpen(false); focusTitle.current = true; };
+    const pop = () => { setPath(browserPath()); setNavOpen(false); focusTitle.current = true; };
     window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);
   }, []);
   useEffect(() => {
-    document.title = routeFor(path).title;
+    document.title = routeFor(path.split("?")[0]).title;
     if (focusTitle.current && title.current) {
       title.current.focus();
       focusTitle.current = false;
@@ -319,6 +328,7 @@ export function Workspace({ route }: { route: Route }) {
   const content = {
     "/account": <DataQuery load={api.overview}>{data =>
       <Overview api={api} data={data} linked={linked} navigate={navigate} />}</DataQuery>,
+    [commercePath]: <Commerce api={api} navigate={navigate} />,
     "/account/works": <WorksPanel api={api} />,
     "/account/orders": <OrdersPanel api={api} />,
     "/account/balance": <div className="account-stack">
@@ -358,5 +368,5 @@ export function Workspace({ route }: { route: Route }) {
 export default function AccountPreview({ route }: { route: Route }) {
   return route.kind === "legal"
     ? <LegalPreview path={route.path as keyof typeof legalTitles} />
-    : <Workspace route={route} />;
+    : <Workspace />;
 }

@@ -100,6 +100,21 @@ class Snapshot:
 
 async def order_status(db, entry, native_owner):
     table = entry['source']
+    if table in ('web_checkouts', 'web_postcards'):
+        if entry['product'] != 'postcards' or entry['source_ref'] != entry['public_id']:
+            return 'needs_review', False
+        record = await one(db, f'SELECT * FROM {table} WHERE owner=? AND id=?',
+                           (entry['account_id'], entry['source_ref']))
+        if record is None:
+            return 'needs_review', False
+        state = record['state']
+        if table == 'web_checkouts':
+            if state == 'pending' and (await one(db, 'SELECT unixepoch() AS now'))['now'] >= record['expires']:
+                return 'cancelled', True
+            return {'pending': 'awaiting_payment', 'confirmed': 'needs_review', 'paid': 'paid',
+                    'declined': 'cancelled', 'cancelled': 'cancelled', 'expired': 'cancelled'}[state], True
+        return {'draft': 'queued', 'running': 'running', 'blocked': 'needs_review',
+                'unknown': 'needs_review', 'ready': 'ready'}[state], True
     if entry['product'] not in SOURCE_PRODUCTS.get(table, ()):
         return 'needs_review', False
     key = entry['source_ref']

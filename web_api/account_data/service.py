@@ -56,8 +56,16 @@ class SyntheticAccountData:
         for item in items:
             order = await self.snapshot.item(db, owner, 'orders', item['order_id'])
             state, owned = await order_status(db, order, native)
-            if order['product'] != item['product']:
+            if order['product'] != item['product'] or order['source'] == 'web_checkouts':
                 owned = False
+            if owned and order['source'] == 'web_postcards':
+                binding = await one(db, '''SELECT work_id,asset_id,result_hash,result_size FROM web_postcards
+                    WHERE owner=? AND id=? AND state='ready' ''', (owner, order['source_ref']))
+                owned = bool(binding and (binding['work_id'], binding['asset_id']) ==
+                             (item['public_id'], item['asset_id']))
+                if owned:
+                    item = {**item, 'operation_id': f"web-postcard:{order['public_id']}:image",
+                            'result_hash': binding['result_hash'], 'result_size': binding['result_size']}
             complete = state in ('ready', 'delivered') or (order['source'] == 'payment_orders' and state == 'paid')
             verified.append((item, (owned, complete)))
         return verified
@@ -65,7 +73,7 @@ class SyntheticAccountData:
     async def _owned_work(self, owner, ref):
         async with self.snapshot.read(account_id(owner)) as (db, native):
             item = await self.snapshot.item(db, owner, 'works', ref)
-            _, proof = (await self._verified_works(db, owner, native, [item]))[0]
+            item, proof = (await self._verified_works(db, owner, native, [item]))[0]
         if not proof[0]:
             raise APIError(409, 'ownership_unverified')
         return item, proof

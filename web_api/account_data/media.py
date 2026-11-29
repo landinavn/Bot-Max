@@ -1,5 +1,7 @@
 """Confined TEST file transfer after the established PrivateMedia owner check."""
 import asyncio
+from functools import lru_cache
+import hashlib
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -23,10 +25,23 @@ class Asset:
     kind: str
     size: int
     version: tuple = field(repr=False)
+    sha256: str = field(repr=False)
 
 
 def version(info):
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+@lru_cache(maxsize=128)
+def file_digest(path, expected):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        if version(os.fstat(handle.fileno())) != expected:
+            raise OSError('TEST file changed')
+        digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+        if version(os.fstat(handle.fileno())) != expected:
+            raise OSError('TEST file changed')
+        return digest
 
 
 class SyntheticMedia:
@@ -45,7 +60,10 @@ class SyntheticMedia:
         access = Access(Owner('account', owner), order_id=order, entitlements=frozenset({order}))
         with self.registry._db() as db:
             row = self.registry._row(db, PREFIX + work['asset_id'], access, owner_only=True)
-            if (row['order_id'] != order or row['state'] != 'ready' or
+            if (('operation_id' in work and row['operation_id'] != work['operation_id']) or
+                    ('result_hash' in work and row['sha256'] != work['result_hash']) or
+                    ('result_size' in work and row['size'] != work['result_size']) or
+                    not re.fullmatch(r'[a-f0-9]{32}', row['id']) or row['order_id'] != order or row['state'] != 'ready' or
                     row['content_type'] != MIME[work['kind']] or
                     not 0 < row['size'] <= media_limit(row['content_type']) or
                     row['object_key'] != row['id']):
@@ -54,7 +72,10 @@ class SyntheticMedia:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != row['size']:
             raise APIError(409, 'material_unavailable')
-        return Asset(path, work['kind'], info.st_size, version(info))
+        identity = version(info)
+        if file_digest(path, identity) != row['sha256']:
+            raise APIError(409, 'material_unavailable')
+        return Asset(path, work['kind'], info.st_size, identity, row['sha256'])
 
     async def asset(self, owner, entry):
         try:
@@ -91,7 +112,7 @@ async def stream(asset, start, end, recheck):
             left = end - start + 1
             while left and await recheck():
                 chunk = await asyncio.to_thread(handle.read, min(left, CHUNK))
-                if not chunk:
+                if not chunk or version(os.fstat(handle.fileno())) != asset.version:
                     return
                 yield chunk
                 left -= len(chunk)

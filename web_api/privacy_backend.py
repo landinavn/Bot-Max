@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from privacy.errors import DocumentUnavailable, PrivacyAccessDenied, RegistryUnavailable
 from privacy.models import Action, DocumentRef, Permission, Purpose, Scope
 from privacy.registry_executor import run_synthetic
-from privacy.repository import DispatchRepository
+from privacy.repository import PostcardPilotRepository
 from privacy.service import PrivacyService
 from privacy.working_owner import shared_anchor
 
@@ -16,7 +16,7 @@ _GLOBAL_PERMISSIONS = frozenset({
 CHALLENGE_TTL = 180
 
 
-class WebPilotRepository(DispatchRepository):
+class WebPilotRepository(PostcardPilotRepository):
     """Uses Privacy Core and its checkpoint, with an isolated SQLite authority."""
 
     application_id = 0x50525745

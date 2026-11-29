@@ -190,6 +190,16 @@ class PrivacyService:
                 latest = _event(row) if row else None
             return self._documents._require(db, latest.document.document_id) if latest else None
 
+    def material_withdrawal_document(self, actor: Actor, permission: Permission, scope: Scope) -> Document | None:
+        """Resolve a withdrawal document only for the exact caller-authorized material."""
+        _validate_context(actor, None, permission, scope)
+        _validate_action(permission, Action.REVOKE)
+        if scope.kind is not ScopeKind.MATERIAL:
+            raise InvalidPrivacyInput('Expected an exact material withdrawal scope.')
+        with self._repository._transaction() as db:
+            latest = _last_event(db, actor, permission, scope, actions=(_positive_action(permission),))
+            return self._documents._require(db, latest.document.document_id) if latest else None
+
     def _record(self, actor, permission, scope, document, request_id, action):
         validate_uuid(request_id)
         _validate_reference(document)

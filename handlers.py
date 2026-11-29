@@ -4325,11 +4325,12 @@ def create_router(
     async def run_selected_video(event, context):
         if not await ensure_music_access(event,context):
             return
+        user_id = event.get_ids()[1]
         data = await context.get_data()
         scenario = data['video_song_scenario']
         scenarios = VIDEO_SHORT_SCENARIOS if data.get('video_product') in {'animate', 'upsell'} else VIDEO_SONG_SCENARIOS
         await context.set_state(PosterStates.waiting_for_video_payment)
-        if admin_user_id is not None and event.get_ids()[1] == admin_user_id:
+        if admin_user_id is not None and user_id == admin_user_id:
             await context.set_state(PosterStates.generating)
             generation_id = uuid4().hex
             await context.update_data(video_generation_id=generation_id)

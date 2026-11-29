@@ -129,6 +129,27 @@ async def test_birthday_invoice_cannot_be_relabelled_or_underpaid(credit_db,paym
     assert order['status']=='pending'
 
 
+@pytest.mark.parametrize('occasion',['mother','mother_bday'])
+async def test_admin_musical_mother_delivery_records_success(credit_db,monkeypatch,occasion):
+    render=AsyncMock(return_value='https://cdn.example/ready.mp4')
+    monkeypatch.setattr(handlers,'create_musical_video',render)
+    monkeypatch.setattr(handlers,'upload_video_for_max',AsyncMock(return_value=object()))
+    router=handlers.create_router(admin_user_id=456)
+    ctx=await ready_context()
+    details='Ольга; спасибо за заботу'
+    scenario='audio_fun_'+occasion
+    await ctx.update_data(video_flow=True,video_product='direct',mode='mode_'+occasion,
+        video_song_scenario=scenario,song_custom_text=details,video_source_image='https://cdn.example/card.jpg',
+        video_song_source=[scenario,details,'custom_text'],video_song_url='https://cdn.example/song.mp3')
+    await ctx.set_state(handlers.PosterStates.waiting_for_video_payment)
+    event=callback_event('retry_music_checkout')
+    await dispatch_callback(router,event,ctx)
+    render.assert_awaited_once_with('https://cdn.example/card.jpg','https://cdn.example/song.mp3')
+    assert await ctx.get_state()==handlers.PosterStates.waiting_for_mode
+    assert (await database.get_all_counters())[occasion+'_music_ready']==1
+    assert all('Не удалось' not in call.args[0] for call in event.send.await_args_list)
+
+
 async def test_birthday_six_scene_prompts_and_cached_result_reused(renderer):
     images,submit,poll=renderer;data={'cartoon_theme':'theme_mother_bday'}
     url=await story.generate(data,'https://cdn.example/mom.png','https://cdn.example/song.mp3',checkpoint=AsyncMock(),progress=AsyncMock())

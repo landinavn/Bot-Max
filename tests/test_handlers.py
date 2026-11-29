@@ -6107,7 +6107,7 @@ async def test_musical_card_wait_notice_is_sent_before_ffmpeg(credit_db,monkeypa
     event=callback_event('video_song:audio_fun_ny')
     async def render(image_url,audio_url):
         assert event.send.await_args.args[0] == handlers.MUSICAL_VIDEO_WAIT_MESSAGE
-        assert '1-2 минут' in event.send.await_args.args[0]
+        assert 'Готовое видео пришлю в этот чат' in event.send.await_args.args[0]
         return 'https://cdn.example/ready.mp4'
     monkeypatch.setattr(handlers,'create_musical_video',AsyncMock(side_effect=render))
     await dispatch_callback_and_phrase(router,event,context)

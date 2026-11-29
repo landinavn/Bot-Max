@@ -19,8 +19,7 @@ logger = logging.getLogger(__name__)
 VIDEO_MERGE_POLICY = 'h264-aac-full-song-v2'
 MUSICAL_VIDEO_POLICY = 'static-image-h264-aac-full-song-v2'
 MUSICAL_VIDEO_WAIT_MESSAGE = (
-    '🎵 Создаю вашу музыкальную открытку. Пожалуйста, подождите около 1-2 минут — '
-    'я накладываю музыку и готовлю видео-файл. Не закрывайте чат!'
+    '🎵 Создаю вашу музыкальную открытку. Готовое видео пришлю в этот чат.'
 )
 
 
@@ -133,15 +132,17 @@ async def create_musical_video(image_url: str, audio_url: str, *, animated_video
                 await _download(http, image_url, image, 32 * 1024 * 1024)
                 await _download(http, audio_url, audio, 32 * 1024 * 1024)
             duration = await audio_duration(audio)
-            # Чётные размеры и yuv420p обеспечивают совместимость H.264 на телефонах.
+            logger.info('Кодирую музыкальную открытку в MP4, длительность %.2f секунд.', duration)
+            # Масштабируем картинку один раз и повторяем готовый кадр на всю песню.
             await run_media_process(binary, '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-                '-y', '-loop', '1', '-framerate', '25', '-i', str(image), '-i', str(audio),
-                '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-tune', 'stillimage',
-                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:a', 'aac', '-b:a', '192k',
+                '-y', '-framerate', '25', '-i', str(image), '-i', str(audio),
+                '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage',
+                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,tpad=stop_mode=clone:stop=-1', '-c:a', 'aac', '-b:a', '192k',
                 '-pix_fmt', 'yuv420p', '-t', f'{duration:.6f}', '-shortest', '-movflags', '+faststart',
                 '-map_metadata', '-1', '-map_chapters', '-1', str(target), timeout=600)
             if not target.is_file() or not target.stat().st_size:
                 raise MediaServiceError('ffmpeg не создал музыкальную открытку.')
+            logger.info('Загружаю музыкальную открытку в Object Storage.')
             result = await asyncio.to_thread(_upload_video, client, settings, target)
             logger.info('Музыкальная открытка готова, длительность %.2f секунд.', duration)
             return result
@@ -157,6 +158,7 @@ async def upload_video_for_max(bot, video_url: str):
         path = Path(directory)/'musical-card.mp4'
         async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
             await _download(http, video_url, path, 128 * 1024 * 1024)
+        logger.info('Загружаю готовое видео в MAX.')
         attachment = await bot.upload_media(InputMedia(path=str(path), type=UploadType.VIDEO))
         if getattr(attachment.type, 'value', attachment.type) != 'video':
             raise MediaServiceError('MAX вернул вложение другого типа вместо video.')

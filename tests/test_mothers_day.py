@@ -69,7 +69,7 @@ async def test_ordinary_and_music_menu_and_song_options_are_wired(credit_db):
     await dispatch_callback(handlers.create_router(admin_user_id=456),e,c)
     buttons=e.send.await_args.kwargs['attachments'][0].payload.buttons
     payloads=[b.payload for row in buttons for b in row]
-    assert 'video_style:mode_mother' not in payloads
+    assert 'video_style:mode_mother' in payloads
     assert 'video_style:mode_mother_bday' in payloads
 
 

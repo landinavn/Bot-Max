@@ -7,7 +7,8 @@ from accounts.storage import connect, transaction
 from web_api.account_data.repository import SNAPSHOT_VERSION, one
 from web_api.security import APIError
 
-SCHEMA_VERSION = 'TEST-web-commerce-1'
+SCHEMA_VERSION = 'TEST-web-commerce-2'
+PREVIOUS_VERSION = 'TEST-web-commerce-1'
 SCHEMA = """
 CREATE TABLE web_commerce_format(version TEXT PRIMARY KEY) STRICT;
 CREATE TABLE web_checkouts(
@@ -39,6 +40,24 @@ CREATE TABLE web_postcards(
 ) STRICT;
 CREATE INDEX web_postcard_owner ON web_postcards(owner,created DESC,id DESC);
 """
+EDITOR_SCHEMA = """
+ALTER TABLE web_postcards ADD COLUMN editor INTEGER NOT NULL DEFAULT 0 CHECK(editor IN (0,1));
+ALTER TABLE web_postcards ADD COLUMN expires INTEGER;
+ALTER TABLE web_postcards ADD COLUMN subject TEXT CHECK(subject='own_adult');
+ALTER TABLE web_postcards ADD COLUMN photo_sha256 TEXT;
+ALTER TABLE web_postcards ADD COLUMN photo_size INTEGER;
+ALTER TABLE web_postcards ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN (0,1));
+CREATE TABLE web_postcard_jobs(
+    draft_id TEXT PRIMARY KEY REFERENCES web_postcards(id),
+    owner TEXT NOT NULL REFERENCES accounts(id),
+    binding TEXT NOT NULL,
+    queued INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','running','done','cancelled')),
+    error TEXT
+) STRICT;
+CREATE INDEX web_postcard_jobs_pending ON web_postcard_jobs(state,queued);
+"""
+
 SCHEMA_ACTIONS = tuple(part.strip() for part in SCHEMA.split(';') if part.strip())
 
 
@@ -64,13 +83,18 @@ class Store:
             if await one(db, 'SELECT version FROM account_data_test_format') != {'version': SNAPSHOT_VERSION}:
                 raise ValueError('The commerce adapter requires a detached Account Data TEST store.')
             found = await one(db, "SELECT name FROM sqlite_schema WHERE name='web_commerce_format'")
-            if found:
-                if await one(db, 'SELECT version FROM web_commerce_format') != {'version': SCHEMA_VERSION}:
-                    raise ValueError('Unexpected TEST commerce schema.')
-                return
-            for ddl in SCHEMA_ACTIONS:
-                await db.execute(ddl)
-            await db.execute('INSERT INTO web_commerce_format VALUES (?)', (SCHEMA_VERSION,))
+            if not found:
+                for ddl in SCHEMA_ACTIONS:
+                    await db.execute(ddl)
+                await db.execute('INSERT INTO web_commerce_format VALUES (?)', (PREVIOUS_VERSION,))
+            marker = await one(db, 'SELECT version FROM web_commerce_format')
+            if marker == {'version': PREVIOUS_VERSION}:
+                for ddl in EDITOR_SCHEMA.split(';'):
+                    if ddl.strip():
+                        await db.execute(ddl)
+                await db.execute('UPDATE web_commerce_format SET version=?', (SCHEMA_VERSION,))
+            elif marker != {'version': SCHEMA_VERSION}:
+                raise ValueError('Unexpected TEST commerce schema.')
 
     async def read(self, table, owner, identifier):
         async with connect(self.path, 3, readonly=True) as db:

@@ -25,6 +25,7 @@ class APISettings:
     web_account_data_enabled: bool = False
     web_commerce_enabled: bool = False
     web_postcard_generation_enabled: bool = False
+    web_postcard_upload_enabled: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
@@ -37,6 +38,13 @@ class APISettings:
             raise ValueError('Account data flag must be boolean')
         if type(self.web_commerce_enabled) is not bool or type(self.web_postcard_generation_enabled) is not bool:
             raise ValueError('Commerce and generation flags must be boolean')
+        if type(self.web_postcard_upload_enabled) is not bool:
+            raise ValueError('Postcard upload flag must be boolean')
+        if self.web_postcard_upload_enabled and (
+                self.environment != 'test' or not all((self.web_commerce_enabled, self.web_postcard_generation_enabled,
+                                                       self.web_privacy_enabled, self.web_account_data_enabled))
+                or any(urlsplit(origin).hostname not in ('127.0.0.1', '::1') for origin in self.origins)):
+            raise ValueError('Postcard upload requires the complete loopback TEST scenario')
         if self.max_linking_enabled:
             from account_linking.settings import LinkingSettings
             LinkingSettings(secret=self.linking_secret)
@@ -86,4 +94,5 @@ class APISettings:
             web_privacy_enabled=os.getenv('WEB_PRIVACY_ENABLED', 'false') == 'true',
             web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true',
             web_commerce_enabled=os.getenv('WEB_COMMERCE_ENABLED', 'false') == 'true',
-            web_postcard_generation_enabled=os.getenv('WEB_POSTCARD_GENERATION_ENABLED', 'false') == 'true')
+            web_postcard_generation_enabled=os.getenv('WEB_POSTCARD_GENERATION_ENABLED', 'false') == 'true',
+            web_postcard_upload_enabled=os.getenv('WEB_POSTCARD_UPLOAD_ENABLED', 'false') == 'true')

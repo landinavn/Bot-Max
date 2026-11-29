@@ -40,6 +40,7 @@ class Catalogue(StrictSchema):
     mode: Literal['TEST'] = 'TEST'
     terms_accepted: bool
     generation_enabled: bool
+    editor_enabled: bool
 
 
 class CheckoutRequest(StrictSchema):
@@ -130,7 +131,8 @@ async def packages(request: Request):
     backend = request.app.state.commerce
     return {'items': [asdict(item) for item in PACKAGES.values()],
             'terms_accepted': await backend.consent.terms(authenticated),
-            'generation_enabled': request.app.state.settings.web_postcard_generation_enabled}
+            'generation_enabled': request.app.state.settings.web_postcard_generation_enabled,
+            'editor_enabled': request.app.state.settings.web_postcard_upload_enabled}
 
 
 @router.post('/checkout', response_model=CheckoutView)
@@ -196,13 +198,18 @@ async def create_draft(request: Request, body: DraftRequest):
 @generation.get('/{identifier}', response_model=DraftView)
 async def read_draft(request: Request, identifier: UUIDText):
     authenticated = await owner(request)
-    return draft_view(await request.app.state.commerce.store.read('postcard', authenticated, identifier))
+    row = await request.app.state.commerce.store.read('postcard', authenticated, identifier)
+    if row['editor']:
+        raise APIError(404, 'not_found')
+    return draft_view(row)
 
 
 async def _consent(request, identifier, action, *, change=False, withdrawal=False):
     authenticated = await owner(request, change=change)
     backend = request.app.state.commerce
     row = await backend.store.read('postcard', authenticated, identifier)
+    if row['editor']:
+        raise APIError(404, 'not_found')
 
     def execute(web_privacy, actor):
         if actor.subject.identifier != authenticated:
@@ -246,7 +253,10 @@ async def _execute_generation(request, identifier, *, allow_new):
             return (await current_account(request)).id == authenticated
         except InvalidSession:
             return False
-    result = await request.app.state.commerce.postcards.run(authenticated, identifier, recheck, allow_new=allow_new)
+    backend = request.app.state.commerce
+    if (await backend.store.read('postcard', authenticated, identifier))['editor']:
+        raise APIError(404, 'not_found')
+    result = await backend.postcards.run(authenticated, identifier, recheck, allow_new=allow_new)
     return draft_view(result)
 
 

@@ -27,6 +27,12 @@ class Boundary:
     """Bound body bytes before FastAPI JSON parsing, including chunked bodies."""
     def __init__(self,app,settings):
         self.app,self.settings=app,settings
+        if settings.web_postcard_upload_enabled:
+            from .commerce.upload_storage import MIMES, RAW_LIMIT, UPLOAD_PATH
+
+            self.upload = (UPLOAD_PATH, RAW_LIMIT, MIMES)
+        else:
+            self.upload = None
 
     async def __call__(self,scope,receive,send):
         if scope['type']!='http':
@@ -61,29 +67,38 @@ class Boundary:
             if sum(p.strip().split('=',1)[0]==name for p in cookie_parts)>1:
                 return await reject(400,'invalid_request')
         lengths=values(b'content-length')
-        if len(lengths)>1 or (lengths and (not lengths[0].isdigit() or len(lengths[0])>10)):
+        if len(lengths)>1 or (lengths and (not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0])>10)):
             return await reject(400,'invalid_request')
-        if lengths and int(lengths[0])>s.body_limit:
-            return await reject(413,'body_too_large')
-        chunks=[];size=0
-        while True:
-            message=await receive()
-            if message['type']=='http.disconnect':return
-            chunk=message.get('body',b'');size+=len(chunk)
-            if size>s.body_limit:return await reject(413,'body_too_large')
-            chunks.append(chunk)
-            if not message.get('more_body'):break
-        if scope['method']=='POST':
-            content_types=values(b'content-type')
-            if len(content_types)!=1 or content_types[0].split(';')[0].strip().lower()!='application/json':
-                return await reject(415,'json_required')
-        delivered=False
-        async def buffered():
-            nonlocal delivered
-            if not delivered:
-                delivered=True
-                return {'type':'http.request','body':b''.join(chunks),'more_body':False}
-            return await receive()
+        upload = self.upload and scope['method'] == 'POST' and self.upload[0].fullmatch(scope['path'])
+        maximum = self.upload[1] if upload else s.body_limit
+        if lengths and int(lengths[0]) > maximum:
+            return await reject(413, 'upload_too_large' if upload else 'body_too_large')
+        if upload:
+            # The route authenticates and checks consent before consuming any ASGI body events.
+            types = values(b'content-type')
+            if len(types) != 1 or types[0] not in self.upload[2] or values(b'content-encoding'):
+                return await reject(415, 'unsupported_image')
+            buffered = receive
+        else:
+            chunks=[];size=0
+            while True:
+                message=await receive()
+                if message['type']=='http.disconnect':return
+                chunk=message.get('body',b'');size+=len(chunk)
+                if size>s.body_limit:return await reject(413,'body_too_large')
+                chunks.append(chunk)
+                if not message.get('more_body'):break
+            if scope['method']=='POST':
+                content_types=values(b'content-type')
+                if len(content_types)!=1 or content_types[0].split(';')[0].strip().lower()!='application/json':
+                    return await reject(415,'json_required')
+            delivered=False
+            async def buffered():
+                nonlocal delivered
+                if not delivered:
+                    delivered=True
+                    return {'type':'http.request','body':b''.join(chunks),'more_body':False}
+                return await receive()
         try:
             await self.app(scope,buffered,safe_send)
         except Exception:
@@ -97,7 +112,7 @@ class Boundary:
 
 
 def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=None, clock=time.time,
-               privacy_backend=None, account_data_backend=None, commerce_backend=None):
+               privacy_backend=None, account_data_backend=None, commerce_backend=None, editor_backend=None):
     settings=settings or APISettings.from_env()
     if account_data_backend is not None:
         from .account_data.service import SyntheticAccountData
@@ -113,6 +128,14 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 or not settings.web_privacy_enabled or type(commerce_backend) is not SyntheticCommerce
                 or account_data_backend is not commerce_backend.data or privacy_backend is not commerce_backend.web_privacy):
             raise ValueError('Only explicitly enabled and co-located TEST commerce authorities may be injected.')
+    if settings.web_postcard_upload_enabled or editor_backend is not None:
+        from .commerce.editor import Editor
+        from .commerce.worker import PostcardWorker
+
+        if (not settings.web_postcard_upload_enabled or commerce_backend is None
+                or type(editor_backend) is not PostcardWorker or type(editor_backend.editor) is not Editor
+                or editor_backend.editor.postcards is not commerce_backend.postcards):
+            raise ValueError('An explicitly injected TEST postcard worker is required.')
     if sender is None:
         from auth.smtp import SMTPEmailSender, SMTPSettings
         sender=SMTPEmailSender(SMTPSettings.from_env())
@@ -187,6 +210,11 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
         app.include_router(commerce.router)
         if settings.web_postcard_generation_enabled:
             app.include_router(commerce.generation)
+    if editor_backend is not None:
+        from .routes import postcard_editor
+
+        app.state.postcard_worker = editor_backend
+        app.include_router(postcard_editor.router)
     def contract():
         if app.openapi_schema is not None:
             return app.openapi_schema

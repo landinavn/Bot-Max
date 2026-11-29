@@ -1,23 +1,20 @@
 """Recoverable two-stage TEST generation with the shared EntitlementService."""
 import asyncio
 import hashlib
-import os
-from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from accounts.storage import connect
 from entitlements.errors import InsufficientRights
 from entitlements.models import VerifiedOutcome
 from entitlements.repository import one
-from media_registry import registry_connection
 from private_media import MediaError
 from privacy.dispatch import State
 from privacy.errors import PrivacyAccessDenied
 from privacy.requirements import Stage
-from web_api.account_data.media import MIME
 from web_api.security import APIError
 from .render import PHOTOS, THEMES, WISHES
 from .store import index_order, owned, timestamp
+from .upload_storage import save_private
 
 _IRREVERSIBLE = frozenset({State.STARTED, State.SUBMITTED, State.UNCERTAIN, State.COMPLETED})
 MAX_DRAFTS = 42
@@ -48,9 +45,9 @@ class Postcards:
             await index_order(db, owner, identifier, 'web_postcards', 'Новогодняя открытка · ' + THEMES[theme], now)
             return await owned(db, 'postcard', owner, identifier)
 
-    async def latest(self, owner):
+    async def latest(self, owner, *, editor=False):
         async with connect(self.store.path, 3, readonly=True) as db:
-            return await one(db, 'SELECT * FROM web_postcards WHERE owner=? ORDER BY created DESC,rowid DESC LIMIT 1', (owner,))
+            return await one(db, 'SELECT * FROM web_postcards WHERE owner=? AND editor=? ORDER BY created DESC,rowid DESC LIMIT 1', (owner, editor))
 
     async def _set(self, row, state, *, reservation=None):
         async with self.store.write() as db:
@@ -146,25 +143,8 @@ class Postcards:
     def _save_file(self, row, data):
         if not isinstance(data, bytes) or not 0 < len(data) <= MAX_RESULT:
             raise ValueError('Unexpected TEST output.')
-        identifier = row['asset_id']
-        path = self.media.directory / identifier
-        data_hash = hashlib.sha256(data).hexdigest()
-        with NamedTemporaryFile(dir=self.media.directory, prefix='.result-', delete=True) as temp:
-            temp.write(data)
-            temp.flush()
-            os.fsync(temp.fileno())
-            os.chmod(temp.name, 0o400)
-            os.link(temp.name, path)
-        folder = os.open(self.media.directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
-        with registry_connection(self.media.registry.path, write=True) as db:
-            db.execute('INSERT INTO media_objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (
-                identifier, 'TEST-private', identifier, 'account', row['owner'], row['id'],
-                self._key(row, 'image'), data_hash, len(data), MIME['image'], 'ready', self.store.now(), 'order',
-            ))
+        save_private(self.media, row['asset_id'], row['owner'], row['id'],
+                     self._key(row, 'image'), data, self.store.now())
 
     async def _saved(self, row):
         # Before the work is published, the inventory contains its bound input; the file is
@@ -207,19 +187,19 @@ class Postcards:
                  timestamp(now), row['asset_id']))
             return await owned(db, 'postcard', row['owner'], row['id'])
 
-    async def run(self, owner, identifier, recheck, *, allow_new):
+    async def run(self, owner, identifier, recheck, *, allow_new, input_asset=None):
         # Local execution is limited to a single renderer. Durable barriers and idempotent
         # commands also fence a duplicated/restarted process; the slot is not a replay guard.
         row = await self.store.read('postcard', owner, identifier)
         if self._runner.locked():
-            if row['state'] == 'running':
+            if row['state'] == 'running' and not row['editor']:
                 return row
             if row['state'] != 'ready':
                 raise APIError(429, 'generation_busy')
         async with self._runner:
-            return await self._run(owner, identifier, recheck, allow_new=allow_new)
+            return await self._run(owner, identifier, recheck, allow_new=allow_new, input_asset=input_asset)
 
-    async def _run(self, owner, identifier, recheck, *, allow_new):
+    async def _run(self, owner, identifier, recheck, *, allow_new, input_asset):
         row = await self.store.read('postcard', owner, identifier)
         if row['state'] == 'ready':
             return row
@@ -256,7 +236,10 @@ class Postcards:
             if not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
                 return await self._hold(row)
             try:
-                corrected = await self.renderer.correct(row['wish'])
+                if not row['editor']:
+                    corrected = await self.renderer.correct(row['wish'])
+                else:
+                    corrected = await self.renderer.correct_editor(row['wish'])
             except Exception:
                 await privacy.backend.run(lambda: privacy.journal.finish(claim, State.UNCERTAIN))
                 return await self._hold(row)
@@ -272,7 +255,10 @@ class Postcards:
         if not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
             return await self._hold(row)
         try:
-            result = await self.renderer.generate(row['theme'], row['photo'], corrected)
+            if not row['editor']:
+                result = await self.renderer.generate(row['theme'], row['photo'], corrected)
+            else:
+                result = await self.renderer.generate_editor(row['theme'], input_asset, corrected)
             await asyncio.to_thread(self._save_file, row, result)
         except Exception:
             await privacy.backend.run(lambda: privacy.journal.finish(claim, State.UNCERTAIN))

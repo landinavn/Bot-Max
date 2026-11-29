@@ -70,7 +70,8 @@ class SyntheticMedia:
                 raise APIError(409, 'material_unavailable')
         path = self.directory / row['id']
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size != row['size']:
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != row['size']
+                or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077):
             raise APIError(409, 'material_unavailable')
         identity = version(info)
         if file_digest(path, identity) != row['sha256']:

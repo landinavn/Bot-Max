@@ -205,7 +205,9 @@ def inventory(path):
             works = db.execute('SELECT public_id,account_id,kind FROM account_data_works WHERE asset_id IS NOT NULL LIMIT 129').fetchall()
             inputs = []
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='web_postcards'").fetchone():
-                inputs = db.execute("SELECT material_id,owner,'image' FROM web_postcards LIMIT 129").fetchall()
+                columns = {column[1] for column in db.execute('PRAGMA table_info(web_postcards)')}
+                category = "CASE editor WHEN 1 THEN 'source_photo' ELSE 'image' END" if 'editor' in columns else "'image'"
+                inputs = db.execute(f"SELECT material_id,owner,{category} FROM web_postcards LIMIT 129").fetchall()
     except sqlite3.Error:
         raise RegistryUnavailable('TEST inventory store is unavailable.') from None
     return TestInventory(tuple(

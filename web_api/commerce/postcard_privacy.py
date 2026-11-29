@@ -1,5 +1,6 @@
 """Bind exact consent documents and a scoped challenge to a verified TEST draft."""
 
+from hashlib import sha256
 from uuid import UUID
 
 from privacy.dispatch import DispatchJournal, Operation
@@ -44,9 +45,11 @@ class PostcardPrivacy:
 
     def operation(self, row, lane):
         actor, scope = self.binding(row)
+        material = (row['photo_sha256'], sha256(row['wish'].encode()).hexdigest(),
+                    'TEST-postcard-editor-1') if row['editor'] else (row['photo'], row['wish'], 'TEST-postcard-privacy-1')
         return Operation.create('provider', f"web-postcard:{row['id']}:{lane}",
                                 actor.subject.identifier, scope.order_id, scope.material_id,
-                                row['theme'], row['photo'], row['wish'], 'TEST-postcard-privacy-1', lane)
+                                row['theme'], *material, lane)
 
     async def terms(self, owner):
         return await self.backend.run(lambda: self.service.has_permission(

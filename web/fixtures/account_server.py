@@ -64,7 +64,7 @@ class PaymentFixture(StrictSchema):
 
 
 async def make_preview(directory: Path, *, account_data_enabled=True, commerce_enabled=True, generation_enabled=True,
-                       clock=time.time):
+                       clock=time.time, upload_enabled=False):
     directory = directory.resolve(strict=True)
     if directory.is_relative_to(Path(__file__).resolve().parents[2]) or directory.stat().st_mode & 0o077:
         raise ValueError('Use a private local TEST directory outside the repository.')
@@ -112,16 +112,27 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         await commerce.store.install()
         await commerce.payment.resume()
 
+    worker = None
+    if upload_enabled:
+        if commerce is None or not generation_enabled:
+            raise ValueError('TEST upload needs Account Data and postcard generation.')
+        from web_api.commerce.editor import Editor
+        from web_api.commerce.worker import PostcardWorker
+
+        worker = PostcardWorker(Editor(commerce, directory), directory)
+
     mail = FakeEmailSender()
     settings = APISettings(database=path, secret=token_bytes(32), environment="test",
                            origin=TEST_ORIGIN, secure_cookies=False, max_linking_enabled=True,
                            linking_secret=token_bytes(32), web_privacy_enabled=True,
                            web_account_data_enabled=account_data_enabled,
                            web_commerce_enabled=commerce is not None,
-                           web_postcard_generation_enabled=commerce is not None and generation_enabled)
+                           web_postcard_generation_enabled=commerce is not None and generation_enabled,
+                           web_postcard_upload_enabled=upload_enabled)
     auth_settings = AuthSettings(secret=settings.secret, environment="test", resend_interval=5)
     app = create_app(settings, sender=mail, auth_settings=auth_settings,
-                     privacy_backend=privacy, account_data_backend=account_data, commerce_backend=commerce)
+                     privacy_backend=privacy, account_data_backend=account_data, commerce_backend=commerce,
+                     editor_backend=worker)
     app.state.auth = TestAuth(path, auth_settings, mail)
 
     def query(sql, args):
@@ -171,21 +182,27 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
     return app
 
 
-async def serve(directory):
-    app = await make_preview(directory)
-    await uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=4186, access_log=False,
-                                      proxy_headers=False)).serve()
+async def serve(directory, *, upload_enabled):
+    app = await make_preview(directory, upload_enabled=upload_enabled)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=4186, access_log=False,
+                                           proxy_headers=False))
+    if upload_enabled:
+        async with app.state.postcard_worker.running():
+            await server.serve()
+    else:
+        await server.serve()
 
 
 async def main():
     parser = argparse.ArgumentParser(description='Loopback-only Bot-Max TEST cabinet')
     parser.add_argument('--directory', type=Path, help='Existing private directory for restart tests')
+    parser.add_argument('--upload', action='store_true', help='Opt into the TEST photo editor and worker')
     args = parser.parse_args()
     if args.directory is not None:
-        await serve(args.directory)
+        await serve(args.directory, upload_enabled=args.upload)
     else:
         with TemporaryDirectory(prefix="botmax-account-test-") as directory:
-            await serve(Path(directory))
+            await serve(Path(directory), upload_enabled=args.upload)
 
 
 if __name__ == "__main__":

@@ -5,9 +5,10 @@ import { Notice, Status, WorkList } from "./panels.tsx";
 import type { Navigate } from "./preview.tsx";
 import { DataQuery } from "./query.tsx";
 import "./commerce.css";
+import { PostcardEditor } from "./postcard-editor.tsx";
 
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
-type Catalogue = { items: Offer[]; terms_accepted: boolean; generation_enabled: boolean };
+type Catalogue = { items: Offer[]; terms_accepted: boolean; generation_enabled: boolean; editor_enabled: boolean };
 type Checkout = { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null };
 type Draft = {
   id: string; theme: string; photo: string; wish: string; state: keyof typeof draftStates;
@@ -58,7 +59,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     ]);
     setCatalogue(offers);
     setCheckout(latest.checkout);
-    if (offers.generation_enabled) {
+    if (offers.generation_enabled && !offers.editor_enabled) {
       const data = await api.commerceGet<Options>("/postcards");
       setOptions(data);
       setDraft(data.latest);
@@ -81,6 +82,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
   }
 
   async function refreshOptions() {
+    if (catalogue?.editor_enabled) return;
     const data = await api.commerceGet<Options>("/postcards");
     setOptions(data);
   }
@@ -158,7 +160,8 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
           await refreshOptions(); setStep("studio");
         })}>Перейти к созданию</button>}
     </section>}
-    {step === "studio" && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}
+    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate} />}
+    {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}
       refreshOptions={refreshOptions} navigate={navigate} />}
   </div>;
 }

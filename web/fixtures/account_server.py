@@ -64,7 +64,8 @@ class PaymentFixture(StrictSchema):
 
 
 async def make_preview(directory: Path, *, account_data_enabled=True, commerce_enabled=True, generation_enabled=True,
-                       clock=time.time, upload_enabled=False, prodamus_mock=False, payment_transport=None):
+                       clock=time.time, upload_enabled=False, prodamus_mock=False, payment_transport=None,
+                       provider_mock=False, ai_transport=None, s3_fault=None):
     directory = directory.resolve(strict=True)
     if directory.is_relative_to(Path(__file__).resolve().parents[2]) or directory.stat().st_mode & 0o077:
         raise ValueError('Use a private local TEST directory outside the repository.')
@@ -72,6 +73,15 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
 
     if not prodamus_mock and any(os.path.lexists(directory / name) for name in (ANCHOR, DATABASE)):
         raise ValueError('This TEST directory requires the receipt authority; legacy fallback is prohibited.')
+    from web_api.commerce.private_adapter import MODE_MARKER
+
+    provider_marker = directory / MODE_MARKER
+    if (not provider_mock and (os.path.lexists(provider_marker) or os.path.lexists(directory / 'provider-media'))):
+        raise ValueError('This TEST directory requires its private provider adapter.')
+    if provider_mock and (not upload_enabled or not commerce_enabled or not generation_enabled or not account_data_enabled):
+        raise ValueError('Provider rehearsal requires the complete TEST editor.')
+    if not provider_mock and (ai_transport is not None or s3_fault is not None):
+        raise ValueError('TEST transports require the selected rehearsal.')
     path = directory / "accounts.sqlite3"
     key_path = directory / 'preview.key'
     existing = path.exists()
@@ -114,6 +124,13 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         fixtures = Path(__file__).resolve().parents[2] / 'tests' / 'fixtures' / 'web-account-media'
         commerce = SyntheticCommerce(account_data, privacy, commerce_key, SyntheticRenderer(fixtures), clock=clock)
         await commerce.store.install()
+        from accounts.storage import connect
+        from entitlements.repository import one
+        async with connect(path, 3, readonly=True) as db:
+            has_provider_drafts = await one(db, 'SELECT 1 FROM web_postcards WHERE private_provider=1 LIMIT 1')
+        if has_provider_drafts and (not provider_mock or not os.path.lexists(provider_marker)
+                or not (directory / 'provider-media').is_dir()):
+            raise ValueError('Existing private provider drafts require the original TEST storage authority.')
         if prodamus_mock:
             from payment_receipts.protocol import MockTransport
             from payment_receipts.registry import ReceiptRegistry
@@ -134,7 +151,30 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         from web_api.commerce.editor import Editor
         from web_api.commerce.worker import PostcardWorker
 
-        worker = PostcardWorker(Editor(commerce, directory), directory)
+        media = None
+        if provider_mock:
+            from web_api.commerce.private_adapter import PrivatePostcardMedia, SyntheticS3
+            from web_api.commerce.provider import MockOpenAI, fixture_openai
+            from web_api.commerce.upload_storage import regular, secure_directory
+
+            if not os.path.lexists(provider_marker):
+                if os.path.lexists(directory / 'provider-media'):
+                    raise ValueError('Provider TEST marker is unavailable.')
+                fd = os.open(provider_marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'wb') as file:
+                    file.write(b'BOTMAX-provider-test-1')
+                    file.flush()
+                    os.fsync(file.fileno())
+                SyntheticS3._sync(directory)
+            if not regular(provider_marker.lstat()) or provider_marker.read_bytes() != b'BOTMAX-provider-test-1':
+                raise ValueError('Invalid provider TEST marker.')
+            media_root = secure_directory(directory / 'provider-media')
+            media = PrivatePostcardMedia(media_root, account_data.media.lifecycle,
+                                        SyntheticS3(media_root / 'objects', s3_fault))
+            commerce.postcards.private_media = account_data.private_postcards = media
+            transport = ai_transport if ai_transport is not None else fixture_openai(fixtures / 'winter.webp')
+            commerce.postcards.editor_provider = MockOpenAI(transport, commerce.postcards.renderer.cpu)
+        worker = PostcardWorker(Editor(commerce, directory, private_media=media), directory)
 
     mail = FakeEmailSender()
     settings = APISettings(database=path, secret=token_bytes(32), environment="test",
@@ -143,7 +183,7 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
                            web_account_data_enabled=account_data_enabled,
                            web_commerce_enabled=commerce is not None,
                            web_postcard_generation_enabled=commerce is not None and generation_enabled,
-                           web_postcard_upload_enabled=upload_enabled,
+                           web_postcard_upload_enabled=upload_enabled, web_postcard_provider_mock=provider_mock,
                            web_prodamus_enabled=prodamus_mock, payment_receipt_enforcement=prodamus_mock)
     auth_settings = AuthSettings(secret=settings.secret, environment="test", resend_interval=5)
     app = create_app(settings, sender=mail, auth_settings=auth_settings,
@@ -198,8 +238,9 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
     return app
 
 
-async def serve(directory, *, upload_enabled, prodamus_mock):
-    app = await make_preview(directory, upload_enabled=upload_enabled, prodamus_mock=prodamus_mock)
+async def serve(directory, *, upload_enabled, prodamus_mock, provider_mock):
+    app = await make_preview(directory, upload_enabled=upload_enabled, prodamus_mock=prodamus_mock,
+                             provider_mock=provider_mock)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=4186, access_log=False,
                                            proxy_headers=False))
     if upload_enabled:
@@ -214,12 +255,13 @@ async def main():
     parser.add_argument('--directory', type=Path, help='Existing private directory for restart tests')
     parser.add_argument('--upload', action='store_true', help='Opt into the TEST photo editor and worker')
     parser.add_argument('--mock-prodamus', action='store_true', help='Use the isolated signed payment rehearsal')
+    parser.add_argument('--mock-provider', action='store_true', help='Use isolated mock AI and PrivateMedia with the TEST editor')
     args = parser.parse_args()
     if args.directory is not None:
-        await serve(args.directory, upload_enabled=args.upload, prodamus_mock=args.mock_prodamus)
+        await serve(args.directory, upload_enabled=args.upload, prodamus_mock=args.mock_prodamus, provider_mock=args.mock_provider)
     else:
         with TemporaryDirectory(prefix="botmax-account-test-") as directory:
-            await serve(Path(directory), upload_enabled=args.upload, prodamus_mock=args.mock_prodamus)
+            await serve(Path(directory), upload_enabled=args.upload, prodamus_mock=args.mock_prodamus, provider_mock=args.mock_provider)
 
 
 if __name__ == "__main__":

@@ -58,10 +58,10 @@ def read_checked(path, expected):
             raise OSError('TEST material changed')
 
 
-async def thread_call(function, *args):
+async def thread_call(function, *args, **kwargs):
     # A cancelled consumer must not close its file or release its CPU slot while
     # the underlying thread still owns the input.
-    work = asyncio.create_task(asyncio.to_thread(function, *args))
+    work = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:

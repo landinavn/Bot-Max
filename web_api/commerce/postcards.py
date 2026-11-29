@@ -13,8 +13,9 @@ from privacy.errors import PrivacyAccessDenied
 from privacy.requirements import Stage
 from web_api.security import APIError
 from .render import PHOTOS, THEMES, WISHES
+from .provider import EditorProvider, ProviderFailure
 from .store import index_order, owned, timestamp
-from .upload_storage import save_private
+from .upload_storage import save_private, thread_call
 
 _IRREVERSIBLE = frozenset({State.STARTED, State.SUBMITTED, State.UNCERTAIN, State.COMPLETED})
 MAX_DRAFTS = 42
@@ -25,6 +26,8 @@ class Postcards:
     def __init__(self, store, ledger, privacy, media, renderer):
         self.store, self.ledger, self.privacy, self.media, self.renderer = store, ledger, privacy, media, renderer
         self._runner = asyncio.Lock()
+        self.editor_provider: EditorProvider | None = None
+        self.private_media = None
 
     async def create(self, owner, command, theme, photo, wish):
         async with self.store.write() as db:
@@ -138,17 +141,22 @@ class Postcards:
 
     def _result_entry(self, row):
         return {'asset_id': row['asset_id'], 'public_id': row['work_id'], 'state': 'ready',
-                'kind': 'image', 'operation_id': self._key(row, 'image')}
+                'kind': 'image', 'order_id': row['id'], 'operation_id': self._key(row, 'image')}
 
     def _save_file(self, row, data):
         if not isinstance(data, bytes) or not 0 < len(data) <= MAX_RESULT:
             raise ValueError('Unexpected TEST output.')
-        save_private(self.media, row['asset_id'], row['owner'], row['id'],
-                     self._key(row, 'image'), data, self.store.now())
+        if row['private_provider']:
+            self.private_media.put(row['owner'], row['id'], self._key(row, 'image'), data)
+        else:
+            save_private(self.media, row['asset_id'], row['owner'], row['id'],
+                         self._key(row, 'image'), data, self.store.now())
 
     async def _saved(self, row):
         # Before the work is published, the inventory contains its bound input; the file is
         # checked here against the independent registry. Lifecycle is checked via that input.
+        if row['private_provider']:
+            return await self.private_media.saved_result(row['owner'], row['id'], self._key(row, 'image'))
         try:
             return await asyncio.to_thread(self.media._asset, row['owner'], row['id'], self._result_entry(row))
         except (APIError, MediaError, OSError):
@@ -171,21 +179,53 @@ class Postcards:
         reservation = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
         if reservation.state == 'released':
             return await self._set(row, 'unknown')
-        if reservation.state != 'committed' and not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
+        if not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
             return await self._hold(row)
         await self._change_credit(row, 'commit', 'commit', VerifiedOutcome('success', asset.sha256))
         if not await self.privacy.backend.run(lambda: journal.record_saved(image, asset.sha256, completed=True)):
             return await self._set(row, 'unknown')
 
-        async with self.store.write() as db:
-            now = self.store.now()
-            await db.execute("""UPDATE web_postcards SET state='ready',ready_at=COALESCE(ready_at,?)
-                WHERE owner=? AND id=?""", (now, row['owner'], row['id']))
-            await db.execute("""INSERT INTO account_data_works VALUES (?,?,?,?,? ,?,'ready','image',?,?)
-                ON CONFLICT(public_id) DO NOTHING""",
-                (row['work_id'], row['owner'], row['id'], now, 'postcards', 'Новогодняя открытка · ' + THEMES[row['theme']],
-                 timestamp(now), row['asset_id']))
-            return await owned(db, 'postcard', row['owner'], row['id'])
+        if not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
+            return await self._hold(row)
+
+        def publish():
+            context = self.privacy.context(row, Stage.BEFORE_PAID_OPERATION)
+            if (not self.privacy.gate.allows(context) or not self.media.lifecycle.processing_allowed_in_executor(
+                    context.actor, row['material_id'])):
+                return None
+            with self.store.write_in_privacy_executor() as db:
+                now = self.store.now()
+                identifier = asset.identifier if row['private_provider'] else row['asset_id']
+                db.execute("""UPDATE web_postcards SET state='ready',ready_at=COALESCE(ready_at,?),asset_id=?
+                    WHERE owner=? AND id=?""", (now, identifier, row['owner'], row['id']))
+                db.execute("""INSERT INTO account_data_works VALUES (?,?,?,?,?,?,'ready','image',?,?)
+                    ON CONFLICT(public_id) DO NOTHING""",
+                    (row['work_id'], row['owner'], row['id'], now, 'postcards', 'Новогодняя открытка · ' + THEMES[row['theme']],
+                     timestamp(now), identifier))
+                return dict(db.execute('SELECT * FROM web_postcards WHERE owner=? AND id=?',
+                                       (row['owner'], row['id'])).fetchone())
+
+        published = await self.store.after_privacy(self.privacy.backend, publish)
+        return published if published else await self._hold(row)
+
+    async def _authorize_dispatch(self, row, operation, stage, recheck, reservation_state):
+        lane = 'text' if stage is Stage.BEFORE_TEXT_PROVIDER else 'image'
+        if not row['private_provider'] or operation != self.privacy.operation(row, lane):
+            return False
+        current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
+        if current.state != reservation_state:
+            return False
+        if not await self.privacy.backend.run(lambda: self.privacy.journal.state(operation) is State.STARTED):
+            return False
+        return await self._allowed(row, stage, recheck)
+
+    async def _provider_failure(self, row, claim, error):
+        await self.privacy.backend.run(lambda: self.privacy.journal.finish(claim, State.UNCERTAIN))
+        if isinstance(error, ProviderFailure):
+            async with self.store.write() as db:
+                await db.execute('UPDATE web_postcard_jobs SET error=? WHERE draft_id=? AND owner=?',
+                                 (error.code, row['id'], row['owner']))
+        return await self._hold(row)
 
     async def run(self, owner, identifier, recheck, *, allow_new, input_asset=None):
         # Local execution is limited to a single renderer. Durable barriers and idempotent
@@ -238,11 +278,14 @@ class Postcards:
             try:
                 if not row['editor']:
                     corrected = await self.renderer.correct(row['wish'])
+                elif row['private_provider']:
+                    corrected = await self.editor_provider.correct_editor(
+                        row['wish'], operation=text,
+                        authorize=lambda: self._authorize_dispatch(row, text, Stage.BEFORE_TEXT_PROVIDER, recheck, 'reserved'))
                 else:
                     corrected = await self.renderer.correct_editor(row['wish'])
-            except Exception:
-                await privacy.backend.run(lambda: privacy.journal.finish(claim, State.UNCERTAIN))
-                return await self._hold(row)
+            except Exception as error:
+                return await self._provider_failure(row, claim, error)
             if not await self._record_text(row, text, corrected):
                 return await self._hold(row)
         else:
@@ -257,11 +300,24 @@ class Postcards:
         try:
             if not row['editor']:
                 result = await self.renderer.generate(row['theme'], row['photo'], corrected)
+            elif row['private_provider']:
+                result = await self.editor_provider.generate_editor(
+                    row['theme'], input_asset, corrected, operation=image,
+                    authorize=lambda: self._authorize_dispatch(row, image, Stage.BEFORE_PROVIDER, recheck, 'submitting'))
             else:
                 result = await self.renderer.generate_editor(row['theme'], input_asset, corrected)
-            await asyncio.to_thread(self._save_file, row, result)
-        except Exception:
-            await privacy.backend.run(lambda: privacy.journal.finish(claim, State.UNCERTAIN))
-            return await self._hold(row)
+            # A response received after a revoke is not published. Persist only under
+            # the stated authority. The dispatch marker still freezes its reservation.
+            if row['private_provider'] and not await self._allowed(row, Stage.BEFORE_PROVIDER, recheck):
+                return await self._provider_failure(row, claim, ProviderFailure('provider_blocked'))
+            await thread_call(self._save_file, row, result)
+        except MediaError as error:
+            # A PUT can have committed without returning its response. Recover
+            # against the same operation and verify the bytes before settlement.
+            if row['private_provider'] and (asset := await self._saved(row)):
+                return await self._settle(row, image, asset, recheck)
+            return await self._provider_failure(row, claim, error)
+        except Exception as error:
+            return await self._provider_failure(row, claim, error)
         asset = await self._saved(row)
         return await self._settle(row, image, asset, recheck) if asset else await self._hold(row)

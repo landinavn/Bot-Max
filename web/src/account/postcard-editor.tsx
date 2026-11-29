@@ -37,12 +37,21 @@ const photoErrors: Record<string, string> = {
   draft_locked: "Черновик уже передан на обработку.",
   draft_unavailable: "Черновик отменён или просрочен.",
   draft_changed: "Черновик изменился. Проверьте его перед запуском.",
-  invalid_wish: "Введите до 300 символов и 12 строк без управляющих символов.",
+  reconciliation_required: "Обработка остановлена. Можно проверить сохранённый результат.",
+  provider_blocked: "Доступ к обработке изменился. Результат требует сверки.",
+  provider_rejected: "Сервис отклонил запрос.",
+  provider_moderation: "Сервис отклонил содержание запроса.",
+  provider_configuration: "Сервис генерации временно недоступен.",
+  provider_rate_limit: "Сервис ограничил приём запросов.",
+  provider_timeout: "Сервис не вернул ответ вовремя.",
+  provider_unknown: "Не удалось подтвердить результат запроса.",
+  provider_invalid_response: "Сервис вернул неполный или повреждённый результат.",
+  invalid_wish: "Проверьте длину пожелания и уберите управляющие символы.",
 };
 
 type Draft = { id: string; theme: string; state: keyof typeof states; slot: string | null; expires_at: number;
   photo_ready: boolean; wish_ready: boolean; locked: boolean; work_id: string | null; error: string | null };
-type Options = { themes: Record<string, string>; latest: Draft | null; available: number };
+type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number };
 type Confirmation = { permission: Permission; allowed: boolean; last_action: Action | null;
   document: DocumentDetail | null; withdrawal_document: DocumentDetail | null };
 
@@ -126,7 +135,10 @@ export function PostcardEditor({ api, navigate }: { api: AccountApi; navigate: N
         <p>{data.themes[draft.theme]}</p>
         {draft.error && <p role="alert" className="account-error">{message(new ApiError(draft.error))}</p>}
         {["queued", "running"].includes(draft.state) && <p>Можно закрыть страницу и позднее открыть открытку в кабинете.</p>}
-        {draft.state === "unknown" && <p>Сохранён резерв. Статус можно проверить позже в редакторе и в заказах.</p>}
+        {draft.state === "unknown" && <button className="button secondary" disabled={!!busy}
+          onClick={() => run("Проверяем сохранённый результат…", async () => {
+            setDraft(await api.commercePost<Draft>(ownerPath + "/reconcile", {})); await load(false);
+          })}>Проверить сохранённый результат</button>}
         {draft.state === "ready" && draft.work_id && <>
           <DataQuery load={loadWork}>{work => <WorkList api={api} works={[work]} />}</DataQuery>
           <a className="text-link" href="/account/works" onClick={navigate("/account/works")}>Открыть «Мои работы»</a>
@@ -141,10 +153,64 @@ export function PostcardEditor({ api, navigate }: { api: AccountApi; navigate: N
           })} />}
         {draft.slot && !["ready", "cancelled", "expired"].includes(draft.state) &&
           <Editing key={draft.slot} api={api} draft={draft} setDraft={setDraft} available={data.available}
-            reloadRights={() => load(false)} />}
+            wishLimit={data.wish_limit} reloadRights={() => load(false)} />}
+        {draft.slot && <WithdrawalHistory key={draft.id + draft.slot + draft.state} api={api} route={ownerPath}
+          includeCurrent={draft.state === "ready" ? draft.slot : null} />}
       </>}
     </>}
   </section>;
+}
+
+function WithdrawalHistory({ api, route, includeCurrent }: { api: AccountApi; route: string; includeCurrent: string | null }) {
+  const [slots, setSlots] = useState<string[]>([]);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    api.commerceGet<{ slots: string[] }>(route + "/withdrawal-slots").then(result => {
+      if (live) setSlots(includeCurrent && !result.slots.includes(includeCurrent)
+        ? [...result.slots, includeCurrent] : result.slots);
+    }, failure => { if (live) setError(message(failure)); });
+    return () => { live = false; };
+  }, [api, route, includeCurrent]);
+  if (!slots.length) return error ? <p role="alert">{error}</p> : null;
+  return <details className="account-confirm">
+    <summary>Отзыв согласия для ранее загруженных фото</summary>
+    {slots.map((slot, index) => <Withdrawal key={slot} api={api} route={route + "/photo/" + slot} index={index + 1} />)}
+  </details>;
+}
+
+function Withdrawal({ api, route, index }: { api: AccountApi; route: string; index: number }) {
+  const [items, setItems] = useState<Confirmation[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const refresh = useCallback(async () => {
+    setItems((await api.commerceGet<{ items: Confirmation[] }>(route + "/withdrawals")).items);
+  }, [api, route]);
+  async function revoke(item: Confirmation) {
+    if (!item.withdrawal_document) return;
+    const { id, version, sha256 } = item.withdrawal_document;
+    setBusy(true);
+    setError("");
+    try {
+      const challenge = await api.commercePost<{ challenge: string }>(route + "/permissions/challenge", {
+        document: { id, version, sha256 }, permission: item.permission, action: "revoke",
+      });
+      await api.commercePost(route + "/permissions/withdraw", { challenge: challenge.challenge });
+      await refresh();
+    } catch (failure) { setError(message(failure)); }
+    finally { setBusy(false); }
+  }
+  return <details className="account-confirm" onToggle={event => {
+    if (event.currentTarget.open) void refresh().catch(failure => setError(message(failure)));
+  }}>
+    <summary>Фото {index}</summary>
+    {error && <p role="alert">{error}</p>}
+    {items.map(item => <div key={item.permission}>
+      <p>{labels[item.permission]} · {item.withdrawal_document?.version}</p>
+      <p>{item.withdrawal_document?.text}</p>
+      <button className="text-link" disabled={busy} onClick={() => void revoke(item)}>Отозвать</button>
+    </div>)}
+  </details>;
 }
 
 function Subject({ busy, confirm }: { busy: boolean; confirm: () => void }) {
@@ -165,8 +231,8 @@ function Subject({ busy, confirm }: { busy: boolean; confirm: () => void }) {
   </div>;
 }
 
-function Editing({ api, draft, setDraft, available, reloadRights }: {
-  api: AccountApi; draft: Draft; setDraft: (value: Draft) => void; available: number; reloadRights: () => Promise<void>;
+function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
+  api: AccountApi; draft: Draft; setDraft: (value: Draft) => void; available: number; wishLimit: number; reloadRights: () => Promise<void>;
 }) {
   const [perms, setPerms] = useState<Confirmation[]>();
   const [wish, setWish] = useState("");
@@ -313,9 +379,9 @@ function Editing({ api, draft, setDraft, available, reloadRights }: {
           <label className="account-field">Ваше пожелание
             <textarea rows={4} value={wish} onChange={event => setWish(event.target.value)} maxLength={600} disabled={!!busy} required />
           </label>
-          <small>{Array.from(wish).length} / 300</small>
+          <small>{Array.from(wish).length} / {wishLimit}</small>
           <button className="button secondary" disabled={!!busy || saved === wish || !wish.trim() ||
-            Array.from(wish).length > 300}>Сохранить пожелание</button>
+            Array.from(wish).length > wishLimit}>Сохранить пожелание</button>
         </form>
       </>}
       {(canEdit || draft.error === "insufficient_image_credits") && <button className="button" disabled={!!busy ||

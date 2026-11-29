@@ -145,6 +145,17 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 or type(editor_backend) is not PostcardWorker or type(editor_backend.editor) is not Editor
                 or editor_backend.editor.postcards is not commerce_backend.postcards):
             raise ValueError('An explicitly injected TEST postcard worker is required.')
+        postcards = commerce_backend.postcards
+        if settings.web_postcard_provider_mock:
+            from .commerce.provider import MockOpenAI
+            from .commerce.private_adapter import PrivatePostcardMedia
+
+            if (type(postcards.editor_provider) is not MockOpenAI or type(postcards.private_media) is not PrivatePostcardMedia
+                    or editor_backend.editor.private_media is not postcards.private_media
+                    or account_data_backend.private_postcards is not postcards.private_media):
+                raise ValueError('Explicitly linked TEST postcard provider and media adapters are required.')
+        elif postcards.editor_provider is not None or postcards.private_media is not None:
+            raise ValueError('Postcard provider fixture requires its explicit local setting.')
     if settings.web_prodamus_enabled or settings.payment_receipt_enforcement:
         from .commerce.prodamus_adapter import TestProdamusPayment
 

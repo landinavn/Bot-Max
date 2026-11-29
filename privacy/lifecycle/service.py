@@ -292,17 +292,16 @@ class LifecycleService:
         return await run_synthetic(lambda: self._witness.checkpoint(self._checkpoint))
 
     async def processing_allowed(self, actor, material_ref):
+        return await run_synthetic(self.processing_allowed_in_executor, actor, material_ref)
+
+    def processing_allowed_in_executor(self, actor, material_ref):
+        """Run an already-serialized check without entering the Privacy queue again."""
         subject = authenticated(actor)
         selection = Selection(Kind.INFORMATION, Scope.MATERIAL, material_ref)
-
-        def job():
-            # The witness evaluates holds and tombstones independently for each ref.
-            # A private stream only asks about its one confirmed owner/material binding.
-            view = self._recover(TestInventory(self._inventory.select(subject, selection)))
-            view.available.select(subject, selection)
-            return material_ref not in view.held
-
-        return await run_synthetic(job)
+        # The witness evaluates holds and tombstones independently for each ref.
+        view = self._recover(TestInventory(self._inventory.select(subject, selection)))
+        view.available.select(subject, selection)
+        return material_ref not in view.held
 
     def _recover(self, snapshot, db=None):
         source = self._repository.identity() if db is None else _source_registry(db)

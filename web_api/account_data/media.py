@@ -102,7 +102,7 @@ def bounds(size, headers):
     return None
 
 
-async def stream(asset, start, end, recheck):
+async def stream(asset, start, end, recheck, *, cleanup=None):
     # Cancellation, short read and revocation all leave a closed file.
     try:
         fd = os.open(asset.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -119,3 +119,6 @@ async def stream(asset, start, end, recheck):
                 left -= len(chunk)
     except OSError:
         return
+    finally:
+        if cleanup is not None:
+            await cleanup()

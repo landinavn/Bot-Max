@@ -1,7 +1,7 @@
 """A single local worker over durable SQLite commands and the existing ledger."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, AsyncExitStack
 import fcntl
 import os
 
@@ -11,10 +11,11 @@ from privacy.errors import PrivacyError
 from safe_logging import get_logger
 from web_api.security import APIError
 
-from .editor import binding, editor_row, source_entry
+from .editor import binding, editor_row
 from .upload_storage import regular
 
 POLL_SECONDS = 0.35
+RECOVERY_ATTEMPTS = 3
 
 
 class PostcardWorker:
@@ -36,15 +37,16 @@ class PostcardWorker:
         if not row['wish'] or not row['photo_sha256']:
             raise APIError(409, 'draft_incomplete')
         requirements = await editor.require(row)
-        await editor.media.asset(owner, source_entry(row))
+        async with editor.open_source(row):
+            pass
         frozen = binding(row, requirements)
         async with editor.store.write() as db:
             row = await editor_row(db, owner, identifier)
             editor.active(row)
-            if frozen != binding(row, await editor.require(row)):
+            if frozen != binding(row, requirements):
                 raise APIError(409, 'draft_changed')
-            await db.execute("""INSERT INTO web_postcard_jobs VALUES (?,?,?,?,'queued',NULL)
-                ON CONFLICT(draft_id) DO UPDATE SET state='queued',error=NULL
+            await db.execute("""INSERT INTO web_postcard_jobs (draft_id,owner,binding,queued,state,error) VALUES (?,?,?,?,'queued',NULL)
+                ON CONFLICT(draft_id) DO UPDATE SET state='queued',error=NULL,failures=0,retry_after=0
                 WHERE web_postcard_jobs.error='insufficient_image_credits'
                  AND web_postcard_jobs.owner=excluded.owner AND web_postcard_jobs.binding=excluded.binding""",
                 (identifier, owner, frozen, editor.store.now()))
@@ -60,6 +62,8 @@ class PostcardWorker:
                 raise ValueError('Invalid TEST worker lock.')
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.editor.images.remove_orphaned_temporary_files()
+            if self.editor.private_media is not None:
+                self.editor.private_media.clear_interrupted_buffers()
             task = asyncio.create_task(self.loop())
             yield
         finally:
@@ -85,15 +89,45 @@ class PostcardWorker:
 
     async def tick(self):
         editor = self.editor
+        now = editor.store.now()
         async with editor.store.write() as db:
-            job = await one(db, """SELECT * FROM web_postcard_jobs WHERE state IN ('queued','running')
-                ORDER BY state='running' DESC,queued,draft_id LIMIT 1""")
+            job = await one(db, """SELECT * FROM web_postcard_jobs
+                WHERE state IN ('queued','running') AND retry_after<=?
+                ORDER BY failures, queued, draft_id LIMIT 1""", (now,))
             if job is None:
                 return False
             await db.execute("UPDATE web_postcard_jobs SET state='running' WHERE draft_id=?", (job['draft_id'],))
+        try:
+            await self._attempt(job)
+        except APIError as error:
+            if error.code != 'generation_busy':
+                await self._retry_local(job)
+            else:
+                async with editor.store.write() as db:
+                    await db.execute('UPDATE web_postcard_jobs SET retry_after=? WHERE draft_id=?',
+                                     (now + 1, job['draft_id']))
+        except Exception:
+            await self._retry_local(job)
+        return True
+
+    async def _retry_local(self, job):
+        editor = self.editor
+        failures = job['failures'] + 1
+        async with editor.store.write() as db:
+            if failures < RECOVERY_ATTEMPTS:
+                await db.execute("""UPDATE web_postcard_jobs SET failures=?,retry_after=? WHERE draft_id=? AND state='running'""",
+                                 (failures, editor.store.now() + 2 ** (failures - 1), job['draft_id']))
+            else:
+                await db.execute("""UPDATE web_postcard_jobs SET failures=?,state='done',error='reconciliation_required'
+                    WHERE draft_id=? AND state='running'""", (failures, job['draft_id']))
+                await db.execute("""UPDATE web_postcards SET state='unknown' WHERE id=? AND owner=? AND state!='ready'""",
+                                 (job['draft_id'], job['owner']))
+
+    async def _attempt(self, job, *, allow_new=True):
+        editor = self.editor
         owner, identifier = job['owner'], job['draft_id']
         row = await editor.read(owner, identifier)
-        asset = None
+        asset, stored = None, None
 
         async def allowed():
             fresh = await editor.read(owner, identifier)
@@ -102,29 +136,38 @@ class PostcardWorker:
                     or binding(fresh, permissions) != job['binding'] or asset is None):
                 return False
             try:
-                return await editor.media.asset(owner, source_entry(fresh)) == asset
+                return await editor.check_source(fresh, asset, stored)
             except (APIError, PrivacyError):
                 return False
 
-        try:
-            asset = await editor.media.asset(owner, source_entry(row))
-        except (APIError, PrivacyError):
-            # The shared dispatcher still inspects started lanes. A missing input
-            # cannot turn a previous irreversible dispatch into a fresh attempt.
-            pass
-
         error = None
-        try:
-            await editor.postcards.run(owner, identifier, allowed, allow_new=True, input_asset=asset)
-        except APIError as exc:
-            if exc.code in ('insufficient_image_credits', 'generation_busy'):
+        async with AsyncExitStack() as resources:
+            try:
+                asset, stored = await resources.enter_async_context(editor.open_source(row, worker=True))
+            except (APIError, PrivacyError):
+                # A missing input does not remove a started operation's dispatch fence.
+                pass
+            try:
+                result = await editor.postcards.run(owner, identifier, allowed, allow_new=allow_new, input_asset=asset)
+            except APIError as exc:
                 if exc.code == 'generation_busy':
-                    await asyncio.sleep(POLL_SECONDS)
-                    return True
-                error = exc.code
-            else:
-                raise
+                    raise
+                if exc.code != 'insufficient_image_credits':
+                    raise
+                error, result = exc.code, None
         async with editor.store.write() as db:
-            await db.execute("UPDATE web_postcard_jobs SET state='done',error=? WHERE draft_id=?",
-                             (error, identifier))
-        return True
+            if result and result['state'] == 'ready':
+                await db.execute("UPDATE web_postcard_jobs SET state='done',error=NULL WHERE draft_id=?", (identifier,))
+            else:
+                await db.execute("UPDATE web_postcard_jobs SET state='done',error=COALESCE(?,error) WHERE draft_id=?",
+                                 (error, identifier))
+        return result or row
+
+    async def reconcile(self, owner, identifier):
+        row = await self.editor.read(owner, identifier)
+        async with connect(self.editor.store.path, 3, readonly=True) as db:
+            job = await one(db, """SELECT * FROM web_postcard_jobs
+                WHERE draft_id=? AND owner=? AND state='done'""", (identifier, owner))
+        if job and row['state'] == 'unknown':
+            return await self._attempt(job, allow_new=False)
+        return row

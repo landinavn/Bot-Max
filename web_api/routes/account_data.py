@@ -1,8 +1,10 @@
+from contextlib import AsyncExitStack
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from starlette.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from accounts.errors import AccountError
 from auth.errors import InvalidSession
@@ -78,30 +80,50 @@ async def work(request: Request, ref: UUID):
     416: {'model': ErrorResponse, 'description': 'Invalid or unsatisfiable range'},
 })
 async def content(request: Request, ref: UUID):
+    return await deliver(request, str(ref))
+
+
+@router.get('/works/{ref}/download', response_class=StreamingResponse, responses={
+    200: {'description': 'Authorized postcard download', 'content': {
+        'image/webp': {'schema': {'type': 'string', 'format': 'binary'}}}},
+})
+async def download(request: Request, ref: UUID):
+    return await deliver(request, str(ref), attachment=True)
+
+
+async def deliver(request, ref, *, attachment=False):
     backend, owner = await owned(request)
-    ref = str(ref)
-    asset = await backend.content(owner, ref)
-    selected = bounds(asset.size, request.headers)
-    if selected is None:
-        response = error_response(416, 'range_not_satisfiable')
-        response.headers['Content-Range'] = f'bytes */{asset.size}'
-        return response
-    start, end, status = selected
+    stack = AsyncExitStack()
+    try:
+        asset, identity = await stack.enter_async_context(backend.open_content(owner, ref))
+        if attachment and asset.kind != 'image':
+            raise APIError(404, 'not_found')
+        selected = bounds(asset.size, request.headers)
+        if selected is None:
+            await stack.aclose()
+            response = error_response(416, 'range_not_satisfiable')
+            response.headers['Content-Range'] = f'bytes */{asset.size}'
+            return response
+        start, end, status = selected
 
-    async def recheck():
-        try:
-            account = await current_account(request)
-            return account.id == owner and await backend.content(owner, ref) == asset
-        except (APIError, InvalidSession, AccountError, PrivacyError):
-            return False
+        async def recheck():
+            try:
+                account = await current_account(request)
+                return account.id == owner and await backend.content(owner, ref) == identity
+            except (APIError, InvalidSession, AccountError, PrivacyError):
+                return False
 
-    # Validate again before the headers, and at subsequent read boundaries.
-    if not await recheck():
-        raise APIError(409, 'material_unavailable')
-    headers = {'Accept-Ranges': 'bytes', 'Content-Length': str(end - start + 1),
-               'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin',
-               'Content-Security-Policy': "default-src 'none'"}
-    if status == 206:
-        headers['Content-Range'] = f'bytes {start}-{end}/{asset.size}'
-    return StreamingResponse(stream(asset, start, end, recheck), status_code=status,
-                             headers=headers, media_type=MIME[asset.kind])
+        if not await recheck():
+            raise APIError(409, 'material_unavailable')
+        headers = {'Accept-Ranges': 'bytes', 'Content-Length': str(end - start + 1),
+                   'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin',
+                   'Content-Security-Policy': "default-src 'none'"}
+        if status == 206:
+            headers['Content-Range'] = f'bytes {start}-{end}/{asset.size}'
+        if attachment:
+            headers['Content-Disposition'] = 'attachment; filename="postcard.webp"'
+        return StreamingResponse(stream(asset, start, end, recheck, cleanup=stack.aclose), status_code=status,
+                                 background=BackgroundTask(stack.aclose), headers=headers, media_type=MIME[asset.kind])
+    except BaseException:
+        await stack.aclose()
+        raise

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const base = "http://127.0.0.1:4173";
 const root = "/api/v1/commerce/editor";
+const provider = process.env.WEB_POSTCARD_PROVIDER_TEST === "1";
 const output = process.env.WEB_UPLOAD_SCREENSHOT_DIR ?? "test-results/upload";
 const images = ["postcard-tree.webp", "postcard-snow.webp"].map(name =>
   fileURLToPath(new URL("../../tests/fixtures/web-account-media/" + name, import.meta.url)));
@@ -27,7 +28,7 @@ async function login(page, email) {
 
 async function grants(page) {
   for (const name of ["Обработка данных для черновика", "Обработка фотографии", "Условия создания открытки"]) {
-    const row = page.locator("details").filter({ hasText: name });
+    const row = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: new RegExp("^" + name + " ·") }) }).first();
     await row.locator("summary").click();
     await button(row, "Подтвердить").click();
     await row.locator("summary").getByText(/подтверждено/).waitFor();
@@ -61,7 +62,7 @@ try {
       await page.getByText("Доступные генерации:").getByText("1", { exact: true }).waitFor();
       credit = 1;
     }
-    await page.getByLabel("Оформление").selectOption("lights");
+    await page.getByLabel("Оформление").selectOption(provider ? "winter" : "lights");
     await button(page, "Создать черновик").click();
     await page.getByLabel("Чья фотография").selectOption("child");
     await page.getByText(/Для чужих фотографий/).waitFor();
@@ -87,6 +88,15 @@ try {
       assert.equal(await preview.count(), 0);
       const oldPreview = await page.request.get(`${base}${root}/${old.id}/photo/${old.slot}/preview`);
       assert.equal(oldPreview.status(), 409);
+      if (provider) {
+        await page.getByText("Отзыв согласия для ранее загруженных фото").click();
+        const previous = page.getByText("Фото 1", { exact: true });
+        await previous.click();
+        const previousScope = page.locator("details").filter({ has: previous }).last();
+        const revoked = page.waitForResponse(response => response.url().endsWith("/withdraw") && response.ok());
+        await previousScope.getByRole("button", { name: "Отозвать", exact: true }).first().click();
+        await revoked;
+      }
       await grants(page);
       await input.setInputFiles(images[1]);
       await button(page, "Загрузить фото").click();
@@ -117,10 +127,18 @@ try {
     await next.getByText("Открытка готова", { exact: true }).waitFor();
     await next.getByText("Доступные генерации:").getByText(String(credit - 1), { exact: true }).waitFor();
     await next.getByRole("link", { name: "Открыть «Мои работы»" }).click();
-    await button(next, "Открыть работу «Новогодняя открытка · Тепло зимних огней»").click();
+    const theme = provider ? "Морозное утро" : "Тепло зимних огней";
+    await button(next, `Открыть работу «Новогодняя открытка · ${theme}»`).click();
     const work = next.locator("dialog img");
     await work.evaluate(photo => photo.decode());
-    assert.equal(await work.evaluate(photo => photo.naturalWidth), 720);
+    assert.equal(await work.evaluate(photo => photo.naturalWidth), provider ? 1024 : 720);
+    if (provider) {
+      const file = next.waitForEvent("download");
+      await next.getByRole("link", { name: "Скачать открытку" }).click();
+      const download = await file;
+      assert.equal(download.suggestedFilename(), "postcard.webp");
+      assert.equal(await download.failure(), null);
+    }
     await fit(next, width);
     if (width === 390) {
       await next.screenshot({ path: output + "/editor-result.png" });

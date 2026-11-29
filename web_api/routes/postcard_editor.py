@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Request
 from pydantic import Field
 from starlette.responses import StreamingResponse
+from starlette.background import BackgroundTask
+from contextlib import AsyncExitStack
 
 from accounts.errors import AccountError
 from auth.errors import InvalidSession
@@ -47,13 +49,20 @@ class Draft(StrictSchema):
     wish_ready: bool
     locked: bool
     work_id: UUIDText | None
-    error: Literal['insufficient_image_credits'] | None
+    error: Literal['insufficient_image_credits', 'reconciliation_required', 'provider_blocked',
+                   'provider_rejected', 'provider_configuration', 'provider_rate_limit',
+                   'provider_timeout', 'provider_unknown', 'provider_invalid_response', 'provider_moderation'] | None
+
+
+class WithdrawalSlots(StrictSchema):
+    slots: list[UUIDText]
 
 
 class Options(StrictSchema):
     themes: dict[Theme, str]
     available: int
     latest: Draft | None
+    wish_limit: Literal[200, 300]
 
 
 def worker(request):
@@ -74,7 +83,8 @@ async def options(request: Request):
     authenticated = await owner(request)
     editor = worker(request).editor
     row = await editor.postcards.latest(authenticated, editor=True)
-    return {'themes': THEMES, 'latest': await editor.status(row) if row else None,
+    themes = {'winter': THEMES['winter']} if editor.private_media else THEMES
+    return {'themes': themes, 'latest': await editor.status(row) if row else None, 'wish_limit': 200 if editor.private_media else 300,
             'available': await editor.finance.get_available(authenticated, 'image_credit', 'postcard')}
 
 
@@ -102,12 +112,10 @@ async def select_scope(request: Request, identifier: UUIDText, body: PhotoScope)
 async def scoped(request, identifier, slot, action, *, change=False, withdrawal=False):
     authenticated = await owner(request, change=change)
     editor = worker(request).editor
-    row = await editor.read(authenticated, identifier)
-    editor.check_slot(row, slot)
-
     def execute(_, actor):
         if actor.subject.identifier != authenticated:
             raise APIError(403, 'access_denied')
+        row = editor.scope_for_decision(authenticated, identifier, slot, withdrawal)
         return action(editor.privacy, row)
 
     # The challenge is bound to the exact server slot. Rotation cannot carry it forward.
@@ -117,6 +125,20 @@ async def scoped(request, identifier, slot, action, *, change=False, withdrawal=
 @router.get('/{identifier}/photo/{slot}/permissions', response_model=Permissions)
 async def permissions(request: Request, identifier: UUIDText, slot: UUIDText):
     return await scoped(request, identifier, slot, lambda service, row: {'items': service.permissions(row)})
+
+
+@router.get('/{identifier}/withdrawal-slots', response_model=WithdrawalSlots)
+async def withdrawal_slots(request: Request, identifier: UUIDText):
+    authenticated = await owner(request)
+    return {'slots': await worker(request).editor.withdrawal_slots(authenticated, identifier)}
+
+
+@router.get('/{identifier}/photo/{slot}/withdrawals', response_model=Permissions)
+async def withdrawals(request: Request, identifier: UUIDText, slot: UUIDText):
+    return await scoped(request, identifier, slot, lambda service, row: {'items': [
+        {**item, 'allowed': False, 'document': None} for item in service.permissions(row)
+        if item['withdrawal_document'] is not None
+    ]}, withdrawal=True)
 
 
 @router.post('/{identifier}/photo/{slot}/permissions/challenge', response_model=ScopedChallenge)
@@ -135,8 +157,12 @@ async def decision(request: Request, identifier: UUIDText, slot: UUIDText, body:
 
 @router.post('/{identifier}/photo/{slot}/permissions/withdraw', response_model=Permissions)
 async def withdraw(request: Request, identifier: UUIDText, slot: UUIDText, body: Consume):
-    return await scoped(request, identifier, slot, lambda service, row: {
-        'items': service.decide(row, body.challenge, withdrawal=True)}, change=True, withdrawal=True)
+    def apply(service, row):
+        items = service.decide(row, body.challenge, withdrawal=True)
+        if row['withdrawal_only']:
+            items = [{**item, 'allowed': False, 'document': None} for item in items]
+        return {'items': items}
+    return await scoped(request, identifier, slot, apply, change=True, withdrawal=True)
 
 
 @router.post('/{identifier}/photo/{slot}', response_model=Draft, openapi_extra={
@@ -161,17 +187,31 @@ async def preview(request: Request, identifier: UUIDText, slot: UUIDText):
     authenticated = await owner(request)
     editor = worker(request).editor
     recheck = session_check(request, authenticated)
-    asset = await editor.preview(authenticated, identifier, slot)
+    row = await editor.preview_row(authenticated, identifier, slot)
+    stack = AsyncExitStack()
+    try:
+        asset, stored = await stack.enter_async_context(editor.open_source(row))
+    except BaseException:
+        await stack.aclose()
+        raise
 
     async def allowed():
         try:
-            return await recheck() and await editor.preview(authenticated, identifier, slot) == asset
+            if not await recheck():
+                return False
+            row = await editor.preview_row(authenticated, identifier, slot)
+            return await editor.check_source(row, asset, stored, hash_bytes=False)
         except (APIError, PrivacyError, AccountError):
             return False
 
-    if not await allowed():
-        raise APIError(409, 'material_unavailable')
-    return StreamingResponse(stream(asset, 0, asset.size - 1, allowed), media_type='image/webp',
+    try:
+        if not await allowed():
+            raise APIError(409, 'material_unavailable')
+    except BaseException:
+        await stack.aclose()
+        raise
+    return StreamingResponse(stream(asset, 0, asset.size - 1, allowed, cleanup=stack.aclose),
+                             background=BackgroundTask(stack.aclose), media_type='image/webp',
                              headers={'Content-Length': str(asset.size), 'Cross-Origin-Resource-Policy': 'same-origin',
                                       'Referrer-Policy': 'no-referrer',
                                       'Content-Security-Policy': "default-src 'none'"})
@@ -198,6 +238,13 @@ async def start(request: Request, identifier: UUIDText, body: EmptyRequest):
     authenticated = await owner(request, change=True)
     engine = worker(request)
     return await engine.editor.status(await engine.submit(authenticated, identifier))
+
+
+@router.post('/{identifier}/reconcile', response_model=Draft)
+async def reconcile(request: Request, identifier: UUIDText, body: EmptyRequest):
+    authenticated = await owner(request, change=True)
+    engine = worker(request)
+    return await engine.editor.status(await engine.reconcile(authenticated, identifier))
 
 
 @router.post('/{identifier}/cancel', response_model=Draft)

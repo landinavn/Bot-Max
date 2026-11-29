@@ -55,8 +55,12 @@ function WorkMedia({ work }: { work: Work }) {
   if (!work.content_available || failed) return <Notice>Материал сейчас недоступен.</Notice>;
   const source = workContent(work.id);
   if (work.kind === "image") {
-    return <img src={source} alt={`Тестовая иллюстрация «${work.title}»`}
-      referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
+    return <>
+      <img src={source} alt={`Тестовая иллюстрация «${work.title}»`}
+        referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+      {work.type === "postcards" && <a className="text-link" href={source.replace(/\/content$/, "/download")}
+        download="postcard.webp">Скачать открытку</a>}
+    </>;
   }
   if (!play) return <button className="button secondary" onClick={() => setPlay(true)}>
     {work.kind === "audio" ? "Открыть аудиоплеер" : "Открыть видеоплеер"}

@@ -26,6 +26,9 @@ class APISettings:
     web_commerce_enabled: bool = False
     web_postcard_generation_enabled: bool = False
     web_postcard_upload_enabled: bool = False
+    web_postcard_provider_mock: bool = False
+    web_postcard_ai_enabled: bool = False
+    web_postcard_private_media_enabled: bool = False
     web_prodamus_enabled: bool = False
     payment_receipt_enforcement: bool = False
 
@@ -42,6 +45,11 @@ class APISettings:
             raise ValueError('Commerce and generation flags must be boolean')
         if type(self.web_postcard_upload_enabled) is not bool:
             raise ValueError('Postcard upload flag must be boolean')
+        if (type(self.web_postcard_provider_mock) is not bool
+                or self.web_postcard_provider_mock and not self.web_postcard_upload_enabled):
+            raise ValueError('Postcard provider rehearsal requires the loopback TEST editor')
+        if (self.web_postcard_ai_enabled is not False or self.web_postcard_private_media_enabled is not False):
+            raise ValueError('Live Web postcard adapters are gated for a separate release')
         if type(self.web_prodamus_enabled) is not bool or type(self.payment_receipt_enforcement) is not bool:
             raise ValueError('Invalid payment feature flags')
         if (self.web_prodamus_enabled or self.payment_receipt_enforcement) and (
@@ -106,5 +114,7 @@ class APISettings:
             web_commerce_enabled=os.getenv('WEB_COMMERCE_ENABLED', 'false') == 'true',
             web_postcard_generation_enabled=os.getenv('WEB_POSTCARD_GENERATION_ENABLED', 'false') == 'true',
             web_postcard_upload_enabled=os.getenv('WEB_POSTCARD_UPLOAD_ENABLED', 'false') == 'true',
+            web_postcard_ai_enabled=os.getenv('WEB_POSTCARD_AI_ENABLED', 'false') == 'true',
+            web_postcard_private_media_enabled=os.getenv('WEB_POSTCARD_PRIVATE_MEDIA_ENABLED', 'false') == 'true',
             web_prodamus_enabled=os.getenv('WEB_PRODAMUS_ENABLED', 'false') == 'true',
             payment_receipt_enforcement=os.getenv('PAYMENT_RECEIPT_ENFORCEMENT', 'false') == 'true')

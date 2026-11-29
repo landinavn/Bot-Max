@@ -19,12 +19,6 @@ ROOM_BOUNDARIES = (
     'No doors, doorways, arches, corridors or openings into adjoining rooms anywhere in frame. '
     'Keep the sunset window free of people, silhouettes and human reflections. '
 )
-AVATAR_WARDROBE = (
-    'She wears one light-colored festive dress. Keep the cut of the reference dress if visible '
-    'and preserve its color if already light. If the clothes are unclear, dark, or casual, use '
-    + IVORY_DRESS + '. '
-    + NO_CASUAL_CLOTHES
-)
 SCENE_WARDROBE = (
     'Copy the approved light-colored festive dress exactly in every scene. Match its exact color, cut, '
     'length, neckline, sleeves, fabric, and any visible details or accessories. '
@@ -32,21 +26,27 @@ SCENE_WARDROBE = (
     + NO_CASUAL_CLOTHES
 )
 AVATAR_PROMPT = (
-    'MANDATORY VISUAL STYLE: render a clearly stylized 3D cartoon character from an animated family film. '
-    'Redraw the entire person as a cartoon, including the face, skin, hair and hands. Use sculpted forms, '
-    'simplified cheeks and nose, illustrated eyes, sculpted hair locks and soft animated shading. Do not '
-    'transfer any photographic skin, hair texture or pixels from the original face. The reference photo supplies '
-    'her likeness and visible outfit details only. No photorealistic portrait, live-action look or photo filter. '
-    + SINGLE_CHARACTER
-    + 'Preserve her recognizable face, real age, '
-    'natural eye size, skin tone, exact hair color and hairstyle. Keep believable adult proportions, '
-    'with only a subtle slimming of her body silhouette relative to the original photo. '
-    'Do not widen her torso or limbs, round her face, exaggerate her figure, or make her younger. '
-    + AVATAR_WARDROBE
-    + 'Show her from head to knees, with the dress clearly visible and space around her. '
-    'Eye-level camera, natural perspective, relaxed closed lips, warm sunset light in a cozy apartment. '
+    'STYLE (ABSOLUTE PRIORITY)\n'
+    'Create a single still from a stylized 3D animated family film in the style of Pixar/Disney. '
+    'Build the woman as an original sculpted CGI character. Give her facial features clean sculpted forms, smooth '
+    'painted skin, expressive animated eyes, sculpted locks of hair and the soft shading of a cartoon. '
+    'Apply this rendering to her face, hands and clothing and to the entire room. '
+    'No photorealistic portrait, live-action look or photo filter.\n\n'
+    'LIKENESS\n'
+    'Draw the face from scratch in the cartoon style. Take the shape of her face, eyes, nose and mouth '
+    'from the supplied photo as a guide to her likeness. Preserve her visible age, complexion, exact '
+    'hair color, hairstyle, hair length and parting. Keep natural adult proportions with a subtle slimming of '
+    'the silhouette. Do not widen her torso or limbs or make her younger.\n\n'
+    'OUTFIT\n'
+    'Dress her in one light-colored festive dress. Keep the cut of the reference dress if visible, '
+    'and keep its color if it is already light. If the clothing is unclear, dark or casual, use '
+    + IVORY_DRESS + '. ' + NO_CASUAL_CLOTHES
+    + '\n\nCOMPOSITION\n'
+    'Exactly ONE visible person, the mother. Show her from head to knees at eye level, with space '
+    'around her and a small closed-lip smile. Set her in a cozy living room at sunset. '
+    'Keep the room empty of other people, portraits and reflected faces. '
     + ROOM_BOUNDARIES
-    + 'One frame, no collage, readable text, or watermarks. '
+    + 'One uninterrupted composition. No collage, readable text or watermarks. '
 )
 BIRTHDAY_DECOR = (
     'Cream-and-gold balloons stay by the window and warm fairy-light garlands stay along the sideboard. '

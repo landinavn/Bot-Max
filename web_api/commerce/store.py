@@ -1,9 +1,11 @@
 """Durable TEST workflow facts, independent of the entitlement accounting journal."""
+import asyncio
 from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import datetime, timezone
 import time
 import sqlite3
 
+from accounts.errors import AccountStoreBusy
 from accounts.storage import connect, transaction
 from web_api.account_data.repository import SNAPSHOT_VERSION, one
 from web_api.security import APIError
@@ -93,14 +95,26 @@ class Store:
     @contextmanager
     def write_in_privacy_executor(self):
         """Short local compare-and-set, serialized with synthetic consent decisions."""
-        try:
-            with closing(sqlite3.connect(self.path.as_uri()+'?mode=rw', uri=True, timeout=0)) as db, db:
-                db.row_factory = sqlite3.Row
-                db.execute('PRAGMA foreign_keys=ON')
-                db.execute('BEGIN IMMEDIATE')
-                yield db
-        except sqlite3.Error:
-            raise APIError(503, 'store_unavailable') from None
+        with closing(sqlite3.connect(self.path.as_uri()+'?mode=rw', uri=True, timeout=0)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('BEGIN IMMEDIATE')
+            yield db
+
+    async def after_privacy(self, backend, operation):
+        # Do not wait on a contended business database inside the Privacy
+        # executor. Each retry repeats the consent/lifecycle checks from scratch.
+        for delay in (0.015, 0.03, 0.06, 0.12, None):
+            try:
+                return await backend.run(operation)
+            except sqlite3.OperationalError as error:
+                if (getattr(error, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise APIError(503, 'store_unavailable') from None
+                if delay is None:
+                    raise AccountStoreBusy('TEST commerce write is busy') from None
+                await asyncio.sleep(delay)
+            except sqlite3.DatabaseError:
+                raise APIError(503, 'store_unavailable') from None
 
     async def install(self):
         async with self.write() as db:

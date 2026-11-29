@@ -150,7 +150,7 @@ class Editor:
                     return row
                 db.execute('INSERT INTO web_postcard_materials VALUES (?,?,?)', (slot, identifier, self.store.now()))
                 return dict(db.execute('SELECT * FROM web_postcards WHERE id=?', (identifier,)).fetchone())
-        return await self.privacy.backend.run(rotate)
+        return await self.store.after_privacy(self.privacy.backend, rotate)
 
     def scope_for_decision(self, owner, identifier, slot, withdrawal):
         from contextlib import closing
@@ -264,7 +264,7 @@ class Editor:
                     raise APIError(409, 'photo_slot_changed')
                 return dict(db.execute('SELECT * FROM web_postcards WHERE id=?', (identifier,)).fetchone())
 
-        return await self.privacy.backend.run(change)
+        return await self.store.after_privacy(self.privacy.backend, change)
 
     def _save_source(self, asset, row, raw):
         if row['private_provider']:

@@ -205,7 +205,7 @@ class Postcards:
                 return dict(db.execute('SELECT * FROM web_postcards WHERE owner=? AND id=?',
                                        (row['owner'], row['id'])).fetchone())
 
-        published = await self.privacy.backend.run(publish)
+        published = await self.store.after_privacy(self.privacy.backend, publish)
         return published if published else await self._hold(row)
 
     async def _authorize_dispatch(self, row, operation, stage, recheck, reservation_state):

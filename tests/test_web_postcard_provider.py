@@ -385,3 +385,33 @@ async def test_source_put_response_loss_can_verify_same_operation(tmp_path):
         assert (await upload(c, headers, draft, raw)).status_code == 200
         assert (await c.get(url(draft, '/preview'))).status_code == 200
         assert writes == ['after_put']
+
+
+async def test_busy_business_write_rechecks_after_local_contention(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+    from threading import Event
+
+    app = await make_preview(tmp_path, upload_enabled=True, provider_mock=True)
+    store = app.state.commerce.store
+    attempted_while_busy = Event()
+    real = store.write_in_privacy_executor
+
+    @contextmanager
+    def observe_busy():
+        try:
+            with real() as db:
+                yield db
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                attempted_while_busy.set()
+            raise
+
+    monkeypatch.setattr(store, 'write_in_privacy_executor', observe_busy)
+    async with client(app) as c:
+        _, headers = await login(c,app,'empty@example.test')
+        draft = await create(c,headers)
+        async with store.write():
+            pending = asyncio.create_task(declare(c,headers,draft))
+            assert await asyncio.to_thread(attempted_while_busy.wait,5)
+        assert (await pending)['slot'] is not None

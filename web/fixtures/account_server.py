@@ -64,10 +64,14 @@ class PaymentFixture(StrictSchema):
 
 
 async def make_preview(directory: Path, *, account_data_enabled=True, commerce_enabled=True, generation_enabled=True,
-                       clock=time.time, upload_enabled=False):
+                       clock=time.time, upload_enabled=False, prodamus_mock=False, payment_transport=None):
     directory = directory.resolve(strict=True)
     if directory.is_relative_to(Path(__file__).resolve().parents[2]) or directory.stat().st_mode & 0o077:
         raise ValueError('Use a private local TEST directory outside the repository.')
+    from payment_receipts.registry import ANCHOR, DATABASE
+
+    if not prodamus_mock and any(os.path.lexists(directory / name) for name in (ANCHOR, DATABASE)):
+        raise ValueError('This TEST directory requires the receipt authority; legacy fallback is prohibited.')
     path = directory / "accounts.sqlite3"
     key_path = directory / 'preview.key'
     existing = path.exists()
@@ -110,7 +114,18 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         fixtures = Path(__file__).resolve().parents[2] / 'tests' / 'fixtures' / 'web-account-media'
         commerce = SyntheticCommerce(account_data, privacy, commerce_key, SyntheticRenderer(fixtures), clock=clock)
         await commerce.store.install()
+        if prodamus_mock:
+            from payment_receipts.protocol import MockTransport
+            from payment_receipts.registry import ReceiptRegistry
+            from web_api.commerce.prodamus_adapter import TestProdamusPayment
+
+            await TestProdamusPayment.check_checkout_store(commerce.store)
+            authority = ReceiptRegistry.initialize(directory, clock=clock)
+            commerce.payment = TestProdamusPayment(commerce.store, commerce.data.ledger, commerce_key, authority,
+                                                   payment_transport if payment_transport is not None else MockTransport())
         await commerce.payment.resume()
+    if prodamus_mock and commerce is None:
+        raise ValueError('Prodamus rehearsal requires TEST Commerce and Account Data.')
 
     worker = None
     if upload_enabled:
@@ -128,7 +143,8 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
                            web_account_data_enabled=account_data_enabled,
                            web_commerce_enabled=commerce is not None,
                            web_postcard_generation_enabled=commerce is not None and generation_enabled,
-                           web_postcard_upload_enabled=upload_enabled)
+                           web_postcard_upload_enabled=upload_enabled,
+                           web_prodamus_enabled=prodamus_mock, payment_receipt_enforcement=prodamus_mock)
     auth_settings = AuthSettings(secret=settings.secret, environment="test", resend_interval=5)
     app = create_app(settings, sender=mail, auth_settings=auth_settings,
                      privacy_backend=privacy, account_data_backend=account_data, commerce_backend=commerce,
@@ -177,13 +193,13 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
             account = await current_account(request)
             mutation(request, request.cookies.get(settings.session_cookie))
             row = await commerce.payment.simulate(account.id, identifier, body.token, body.scenario)
-            return checkout_view(row, commerce.payment)
+            return await checkout_view(row, commerce.payment)
 
     return app
 
 
-async def serve(directory, *, upload_enabled):
-    app = await make_preview(directory, upload_enabled=upload_enabled)
+async def serve(directory, *, upload_enabled, prodamus_mock):
+    app = await make_preview(directory, upload_enabled=upload_enabled, prodamus_mock=prodamus_mock)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=4186, access_log=False,
                                            proxy_headers=False))
     if upload_enabled:
@@ -197,12 +213,13 @@ async def main():
     parser = argparse.ArgumentParser(description='Loopback-only Bot-Max TEST cabinet')
     parser.add_argument('--directory', type=Path, help='Existing private directory for restart tests')
     parser.add_argument('--upload', action='store_true', help='Opt into the TEST photo editor and worker')
+    parser.add_argument('--mock-prodamus', action='store_true', help='Use the isolated signed payment rehearsal')
     args = parser.parse_args()
     if args.directory is not None:
-        await serve(args.directory, upload_enabled=args.upload)
+        await serve(args.directory, upload_enabled=args.upload, prodamus_mock=args.mock_prodamus)
     else:
         with TemporaryDirectory(prefix="botmax-account-test-") as directory:
-            await serve(Path(directory), upload_enabled=args.upload)
+            await serve(Path(directory), upload_enabled=args.upload, prodamus_mock=args.mock_prodamus)
 
 
 if __name__ == "__main__":

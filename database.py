@@ -47,8 +47,8 @@ AD_SOURCE_LABELS = {
 }
 
 
-async def init_db() -> None:
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+async def init_db(*, database_path=None) -> None:
+    async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
         await db.execute("BEGIN IMMEDIATE")
         await db.execute("""CREATE TABLE IF NOT EXISTS service_notice_recipients (
             notice_key TEXT NOT NULL,
@@ -494,7 +494,7 @@ async def _reject_ded_payment(db,payment_id):
 
 async def add_credits(
     user_id: int, amount: int, *, payment_order_id: str | None = None,
-    provider_payment_id: str | None = None,
+    provider_payment_id: str | None = None, database_path=None, check_order=None,
 ) -> bool:
     """Начислить кредиты; оплаченный заказ фиксируется в той же транзакции.
 
@@ -503,7 +503,7 @@ async def add_credits(
     """
     if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
         raise ValueError("Количество кредитов должно быть положительным целым числом.")
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+    async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
         if payment_order_id is not None:
             if not provider_payment_id:
                 raise ValueError("Не указан номер платежа Prodamus.")
@@ -516,6 +516,8 @@ async def add_credits(
                 order = await cursor.fetchone()
             if order is None or order["user_id"] != user_id or order["credits"] != amount:
                 raise ValueError("Платёж не соответствует заказу.")
+            if check_order is not None:
+                check_order(dict(order))
             if order["status"] == "paid":
                 if order["provider_payment_id"] != provider_payment_id:
                     raise ValueError("Заказ уже оплачен другим платежом.")
@@ -1047,10 +1049,10 @@ async def get_audio_order(order_id: str) -> dict | None:
     return order
 
 
-async def mark_audio_paid(order_id: str, payment_id: str) -> bool:
+async def mark_audio_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+    async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
         await _reject_ded_payment(db,payment_id)
         db.row_factory = aiosqlite.Row
@@ -1058,6 +1060,8 @@ async def mark_audio_paid(order_id: str, payment_id: str) -> bool:
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Аудиозаказ не найден.')
+        if check_order is not None:
+            check_order(dict(order))
         if order['status'] == 'paid':
             if order['provider_payment_id'] != payment_id:
                 raise ValueError('Заказ уже оплачен другим платежом.')
@@ -1269,10 +1273,10 @@ async def update_musical_order(order_id: str, **fields):
         await db.commit()
 
 
-async def mark_musical_paid(order_id: str, payment_id: str) -> bool:
+async def mark_musical_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+    async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
         await _reject_ded_payment(db,payment_id)
         db.row_factory = aiosqlite.Row
@@ -1280,6 +1284,8 @@ async def mark_musical_paid(order_id: str, payment_id: str) -> bool:
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Музыкальный заказ не найден.')
+        if check_order is not None:
+            check_order(dict(order))
         if order['status'] == 'paid':
             if order['provider_payment_id'] != payment_id:
                 raise ValueError('Заказ уже оплачен другим платежом.')
@@ -1364,10 +1370,10 @@ async def update_cartoon_order(order_id: str, **fields):
         await db.commit()
 
 
-async def mark_cartoon_paid(order_id: str, payment_id: str) -> bool:
+async def mark_cartoon_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+    async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
         await _reject_ded_payment(db,payment_id)
         db.row_factory = aiosqlite.Row
@@ -1375,6 +1381,8 @@ async def mark_cartoon_paid(order_id: str, payment_id: str) -> bool:
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Мульт-заказ не найден.')
+        if check_order is not None:
+            check_order(dict(order))
         if order['status'] != 'pending':
             if order['provider_payment_id'] != payment_id:
                 raise ValueError('Заказ уже оплачен другим платежом.')
@@ -1539,10 +1547,10 @@ async def set_photo_payment_link(order_id: str, link: str):
         await db.commit()
 
 
-async def mark_photo_paid(order_id: str, payment_id: str) -> bool:
+async def mark_photo_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+    async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
         await _reject_ded_payment(db,payment_id)
         db.row_factory = aiosqlite.Row
@@ -1550,6 +1558,8 @@ async def mark_photo_paid(order_id: str, payment_id: str) -> bool:
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Фотозаказ не найден.')
+        if check_order is not None:
+            check_order(dict(order))
         if order['status'] == 'paid':
             if order['provider_payment_id'] != payment_id:
                 raise ValueError('Заказ уже оплачен другим платежом.')
@@ -2040,14 +2050,16 @@ async def update_animation_order(order_id,**fields):
         await db.commit()
 
 
-async def mark_animation_paid(order_id,payment_id):
+async def mark_animation_paid(order_id,payment_id, *, database_path=None, check_order=None):
     if not payment_id: raise ValueError('Не указан платёж.')
-    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
+    async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH,timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
         await _reject_ded_payment(db,payment_id);db.row_factory=aiosqlite.Row
         async with db.execute('SELECT * FROM animation_orders WHERE order_id=?',(order_id,)) as cursor:
             order=await cursor.fetchone()
         if not order or order['is_admin']: raise ValueError('Заказ не найден.')
+        if check_order is not None:
+            check_order(dict(order))
         if order['status']=='paid':
             if order['provider_payment_id']!=payment_id: raise ValueError('Другой платёж.')
             return False

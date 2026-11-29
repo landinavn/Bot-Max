@@ -192,12 +192,13 @@ async def claim(user_id,admin=None,*,payment_key=None):
     return row if row and await allowed(row,admin) else None
 
 
-async def mark_paid(key,payment_id):
-    async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
+async def mark_paid(key,payment_id,*,database_path=None,check_order=None):
+    async with aiosqlite.connect(database_path if database_path is not None else database.DATABASE_PATH,timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE');db.row_factory=aiosqlite.Row
         async with db.execute('SELECT * FROM ded_moroz_payments WHERE order_id=?',(key,)) as cur:row=await cur.fetchone()
         if not row:raise ValueError('Заказ Деда Мороза не найден.')
         row=dict(row);validate_order(row)
+        if check_order is not None:check_order(row)
         if row['status']=='paid':
             if row['provider_payment_id']!=payment_id:raise ValueError('Другой платёж для оплаченного заказа.')
             return False

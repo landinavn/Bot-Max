@@ -9,7 +9,8 @@ import { PostcardEditor } from "./postcard-editor.tsx";
 
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
 type Catalogue = { items: Offer[]; terms_accepted: boolean; generation_enabled: boolean; editor_enabled: boolean };
-type Checkout = { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null };
+type Checkout = { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null;
+  payment_flow: "simulator" | "prodamus_mock" };
 type Draft = {
   id: string; theme: string; photo: string; wish: string; state: keyof typeof draftStates;
   requires_new_draft: boolean; work_id: string | null;
@@ -24,6 +25,9 @@ const checkoutStates = {
   pending: "Ожидает подтверждения", confirmed: "Оплата подтверждена, проверяем начисление",
   paid: "Тестовая оплата подтверждена", declined: "Симулятор отклонил оплату",
   cancelled: "Оплата отменена", expired: "Срок тестовой оплаты истёк",
+  late_confirmed: "Позднее подтверждение получено. Права начислены",
+  link_unknown: "Статус платёжной ссылки неизвестен",
+  reconciliation_required: "Платёж требует сверки",
 };
 const draftStates = {
   draft: "Черновик", blocked: "Обработка остановлена", running: "Генерация выполняется",
@@ -51,6 +55,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(false);
+  const [returned, setReturned] = useState(false);
   const key = useRef(crypto.randomUUID());
 
   const load = useCallback(async () => {
@@ -59,6 +64,20 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     ]);
     setCatalogue(offers);
     setCheckout(latest.checkout);
+    const params = new URLSearchParams(location.search);
+    const id = params.get("checkout");
+    if (id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) &&
+        (params.get("return") === "success" || params.get("return") === "cancel")) {
+      // Returning from a provider page requests a read-only status.
+      setCheckout(null);
+      setStep("simulator");
+      try {
+        setCheckout(await api.commerceGet<Checkout>("/checkout/" + encodeURIComponent(id)));
+        setReturned(true);
+      } catch (failure) {
+        setError(errorMessage(failure));
+      }
+    }
     if (offers.generation_enabled && !offers.editor_enabled) {
       const data = await api.commerceGet<Options>("/postcards");
       setOptions(data);
@@ -133,6 +152,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       </>}
       <button className="button" disabled={!!busy || !catalogue.terms_accepted} onClick={() => run("Создаём тестовый заказ…", async () => {
         setCheckout(await api.commercePost<Checkout>("/checkout", { package: packageCode, idempotency_key: key.current }));
+        setReturned(false);
         key.current = crypto.randomUUID();
         setStep("simulator");
       })}>Оформить TEST</button>
@@ -144,7 +164,9 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       <h2>Тестовая оплата</h2>
       <p>{checkout.package.credits} ген. · <strong>{price(checkout.package.amount_kopecks)}</strong></p>
       <div><Status>{checkoutStates[checkout.state]}</Status></div>
-      {checkout.state === "pending" && checkout.simulator && <div className="account-actions">
+      {returned && <p>Статус проверяется по уведомлению об оплате. Возврат с формы сам по себе права не начисляет.</p>}
+      {checkout.state === "link_unknown" && <p>Сервер сохранит подтверждённую оплату, если уведомление поступит позднее.</p>}
+      {(checkout.state === "pending" || (checkout.payment_flow === "prodamus_mock" && checkout.state === "link_unknown")) && checkout.simulator && <div className="account-actions">
         {([["approve", "Подтвердить TEST-оплату"], ["cancel", "Отменить"], ["decline", "Смоделировать отказ"],
           ["expire", "Смоделировать истечение"], ["lost_response", "Смоделировать потерю ответа"]] as const).map(([scenario, label]) =>
           <button key={scenario} className={scenario === "approve" ? "button" : "button secondary"} disabled={!!busy}
@@ -155,7 +177,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       <button className="text-link" disabled={!!busy} onClick={() => run("Проверяем оплату…", async () => {
         setCheckout(await api.commercePost<Checkout>("/checkout/" + checkout.id + "/reconcile", {}));
       })}>Проверить статус оплаты</button>
-      {checkout.state === "paid" && catalogue?.generation_enabled &&
+      {(checkout.state === "paid" || checkout.state === "late_confirmed") && catalogue?.generation_enabled &&
         <button className="button" disabled={!!busy} onClick={() => run("Обновляем права…", async () => {
           await refreshOptions(); setStep("studio");
         })}>Перейти к созданию</button>}

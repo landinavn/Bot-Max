@@ -51,8 +51,9 @@ class CheckoutRequest(StrictSchema):
 class CheckoutView(StrictSchema):
     id: UUIDText
     package: Package
-    state: Literal['pending', 'confirmed', 'paid', 'declined', 'cancelled', 'expired']
+    state: Literal['pending', 'confirmed', 'paid', 'declined', 'cancelled', 'expired', 'link_unknown', 'late_confirmed', 'reconciliation_required']
     expires_at: int
+    payment_flow: Literal['simulator','prodamus_mock'] = 'simulator'
     simulator: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')] | None
 
 
@@ -109,14 +110,20 @@ async def owner(request, *, change=False):
     return account.id
 
 
-def checkout_view(row, payment):
-    state = row['state']
-    if state == 'pending' and payment.store.now() >= row['expires']:
-        state = 'expired'
+async def checkout_view(row, payment):
+    flow = 'simulator'
+    if (display := getattr(payment, 'display', None)) is not None:
+        flow = 'prodamus_mock'
+        state, simulator = await display(row)
+    else:
+        state = row['state']
+        if state == 'pending' and payment.store.now() >= row['expires']:
+            state = 'expired'
+        simulator = state in ('pending', 'confirmed', 'paid')
     return {'id': row['id'], 'state': state, 'expires_at': row['expires'],
             'package': {**{key: row[key] for key in ('credits', 'amount_kopecks', 'currency', 'version')},
                         'code': row['package']},
-            'simulator': payment.link_token(row) if state in ('pending', 'confirmed', 'paid') else None}
+            'payment_flow': flow, 'simulator': payment.link_token(row) if simulator else None}
 
 
 def draft_view(row):
@@ -142,7 +149,7 @@ async def checkout(request: Request, body: CheckoutRequest):
     if not await backend.consent.terms(authenticated):
         raise APIError(409, 'terms_required')
     row = await backend.payment.create(authenticated, body.package, body.idempotency_key)
-    return checkout_view(row, backend.payment)
+    return await checkout_view(row, backend.payment)
 
 
 @router.get('/checkout', response_model=LatestCheckout)
@@ -152,7 +159,7 @@ async def latest_checkout(request: Request):
     async with connect(backend.store.path, 3, readonly=True) as db:
         row = await one(db, 'SELECT * FROM web_checkouts WHERE owner=? ORDER BY created DESC,rowid DESC LIMIT 1',
                         (authenticated,))
-    return {'checkout': checkout_view(row, backend.payment) if row else None}
+    return {'checkout': await checkout_view(row, backend.payment) if row else None}
 
 
 @router.get('/checkout/{identifier}', response_model=CheckoutView)
@@ -160,14 +167,14 @@ async def read_checkout(request: Request, identifier: UUIDText):
     authenticated = await owner(request)
     backend = request.app.state.commerce
     row = await backend.store.read('checkout', authenticated, identifier)
-    return checkout_view(row, backend.payment)
+    return await checkout_view(row, backend.payment)
 
 
 @router.post('/checkout/{identifier}/reconcile', response_model=CheckoutView)
 async def reconcile_payment(request: Request, identifier: UUIDText, body: EmptyRequest):
     authenticated = await owner(request, change=True)
     payment = request.app.state.commerce.payment
-    return checkout_view(await payment.settle(authenticated, identifier), payment)
+    return await checkout_view(await payment.settle(authenticated, identifier), payment)
 
 
 @generation.get('', response_model=PostcardOptions)

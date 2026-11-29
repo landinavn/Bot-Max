@@ -87,7 +87,7 @@ from generation_fix_notice import (
     finish_recipient as finish_fix_notice_recipient,
 )
 from image_service import (
-    count_people_in_photo, create_cartoon_avatar_preview, CARTOON_IMAGE_PROMPTS,
+    count_people_in_photo, create_cartoon_avatar_preview, CARTOON_IMAGE_PROMPTS, CartoonAvatarStyleError,
     GenerationLimitError,
     ImageModerationError,
     GenerationNotConfigured,
@@ -3332,7 +3332,9 @@ def create_router(
             url = urls.get(str(attempt))
             if not url:
                 await _reply(event, f'🎨 Создаю мульт-аватар {attempt} из 2... Пожалуйста, подождите.')
-                url = await avatar_generator(photo_url, data['cartoon_mode'])
+                theme = data.get('cartoon_theme')
+                mode = theme if theme in MOTHER_THEMES else data['cartoon_mode']
+                url = await avatar_generator(photo_url, mode)
                 if not isinstance(url, str) or not url.startswith('https://'):
                     raise ValueError('Генератор не вернул HTTPS-ссылку аватара.')
                 if (await context.get_data()).get('cartoon_session_id') != session:
@@ -3369,6 +3371,10 @@ def create_router(
                 raise RuntimeError('MAX не подтвердил отправку аватара.')
             if (await context.get_data()).get('cartoon_session_id') == session:
                 await context.set_state(PosterStates.waiting_for_avatar_review)
+        except CartoonAvatarStyleError:
+            if (await context.get_data()).get('cartoon_session_id') == session:
+                await context.set_state(PosterStates.waiting_for_avatar_photo)
+                await _reply(event, 'Генератор сделал слишком реалистичный портрет. Отправьте исходное фото ещё раз, чтобы создать мульт-аватар.')
         except Exception:
             logger.exception('Ошибка генерации или отправки мульт-аватара:')
             if (await context.get_data()).get('cartoon_session_id') == session:

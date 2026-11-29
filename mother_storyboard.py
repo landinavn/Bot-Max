@@ -33,7 +33,9 @@ SCENE_WARDROBE = (
 )
 AVATAR_PROMPT = (
     'MANDATORY VISUAL STYLE: render a clearly stylized 3D cartoon character from an animated family film. '
-    'Use sculpted forms, simplified skin textures and soft animated shading. The reference photo supplies '
+    'Redraw the entire person as a cartoon, including the face, skin, hair and hands. Use sculpted forms, '
+    'simplified cheeks and nose, illustrated eyes, sculpted hair locks and soft animated shading. Do not '
+    'transfer any photographic skin, hair texture or pixels from the original face. The reference photo supplies '
     'her likeness and visible outfit details only. No photorealistic portrait, live-action look or photo filter. '
     + SINGLE_CHARACTER
     + 'Preserve her recognizable face, real age, '

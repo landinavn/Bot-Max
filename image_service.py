@@ -44,7 +44,7 @@ FACE_ORIENTATION_REQUIREMENT = (
     "FACE ORIENTATION: If the person in the reference photo is looking sideways or in profile, "
     "turn their head and face to look directly at the camera. The eyes must look straight ahead."
 )
-from mothers_day import CARD_PROMPT as MOTHER_CARD_PROMPT, BIRTHDAY_CARD_PROMPT
+from mothers_day import CARD_PROMPT as MOTHER_CARD_PROMPT, BIRTHDAY_CARD_PROMPT, MOTHER_THEMES
 
 POSTCARD_PROMPTS = {
     "mode_mother": MOTHER_CARD_PROMPT,
@@ -302,6 +302,10 @@ class ImageGenerationError(RuntimeError):
     """Ошибка загрузки исходного фото или API генерации."""
 
 
+class CartoonAvatarStyleError(ImageGenerationError):
+    """Полученное изображение недостаточно похоже на мультфильм."""
+
+
 class ImageModerationError(ImageGenerationError):
     """Сервис отклонил сцену; повторять тот же запрос автоматически не следует."""
 
@@ -437,6 +441,24 @@ def _validate_inputs(photo_url: str, sphere: str) -> None:
         raise ValueError("Описание мечты должно содержать от 1 до 200 символов.")
 
 
+async def _image_vision_answer(config: Config, image_url: str, instruction: str) -> str | None:
+    async with httpx.AsyncClient(
+        proxy=config.openai_proxy_url, timeout=60, trust_env=False, follow_redirects=False,
+    ) as http_client:
+        async with AsyncOpenAI(api_key=config.image_api_key, base_url=OPENAI_BASE_URL,
+                               http_client=http_client, max_retries=0) as client:
+            result = await client.chat.completions.create(model='gpt-4o-mini', temperature=0, max_tokens=10,
+                messages=[{'role': 'user', 'content': [
+                    {'type': 'text', 'text': instruction},
+                    {'type': 'image_url', 'image_url': {'url': image_url, 'detail': 'auto'}},
+                ]}])
+    if result.choices and result.choices[0].finish_reason == 'stop':
+        text = result.choices[0].message.content
+        if isinstance(text, str):
+            return text.strip()
+    return None
+
+
 async def count_people_in_photo(image_url: str) -> int:
     """Посчитать людей через vision gpt-4o-mini; неопределённый результат — 0."""
     try:
@@ -445,24 +467,34 @@ async def count_people_in_photo(image_url: str) -> int:
         if not config.image_api_key:
             logger.warning('Подсчёт людей недоступен: не задан IMAGE_API_KEY. Возвращаю 0.')
             return 0
-        async with httpx.AsyncClient(
-            proxy=config.openai_proxy_url, timeout=60, trust_env=False, follow_redirects=False,
-        ) as http_client:
-            async with AsyncOpenAI(api_key=config.image_api_key, base_url=OPENAI_BASE_URL,
-                                   http_client=http_client, max_retries=0) as client:
-                result = await client.chat.completions.create(model='gpt-4o-mini', temperature=0, max_tokens=10,
-                    messages=[{'role': 'user', 'content': [
-                        {'type': 'text', 'text': "Count the number of people in this image. Return ONLY the number, nothing else. If you can't count, return 0."},
-                        {'type': 'image_url', 'image_url': {'url': image_url, 'detail': 'auto'}},
-                    ]}])
-        if result.choices and result.choices[0].finish_reason == 'stop':
-            text = result.choices[0].message.content
-            if isinstance(text, str) and re.fullmatch(r'[0-9]+', text.strip()):
-                return int(text.strip())
+        answer = await _image_vision_answer(config, image_url,
+            "Count the number of people in this image. Return ONLY the number, nothing else. If you can't count, return 0.")
+        if answer and re.fullmatch(r'[0-9]+', answer):
+            return int(answer)
         logger.warning('OpenAI не вернул корректное число людей. Возвращаю 0.')
     except Exception as exc:
         logger.warning('Не удалось подсчитать людей (%s). Возвращаю 0.', type(exc).__name__)
     return 0
+
+
+async def _require_cartoon_avatar(config: Config, image_bytes: bytes) -> None:
+    _, mime_type = _photo_format(image_bytes)
+    encoded = base64.b64encode(image_bytes).decode('ascii')
+    instruction = (
+        'Look at the rendering of the main person, especially the face. Answer CARTOON only if she is '
+        'clearly a stylized 3D animated character, with sculpted cartoon features and simplified skin and hair. '
+        'Answer OTHER for a photograph, a retouched portrait, a photoreal 3D render, or a realistic face even '
+        'against a cartoon background. If unsure, answer OTHER. Return only CARTOON or OTHER.'
+    )
+    try:
+        answer = await _image_vision_answer(config, f'data:{mime_type};base64,{encoded}', instruction)
+    except (APIConnectionError, APIStatusError) as exc:
+        logger.warning('Проверка стиля мульт-аватара недоступна (%s).', type(exc).__name__)
+        raise ImageGenerationError('Не удалось проверить мультяшность аватара.') from None
+    if answer == 'OTHER':
+        raise CartoonAvatarStyleError('Получился слишком реалистичный аватар.')
+    if answer != 'CARTOON':
+        raise ImageGenerationError('Не удалось проверить мультяшность аватара.')
 
 
 @asynccontextmanager
@@ -692,7 +724,7 @@ async def _generate_and_store(
     photo_url: str, sphere: str, count: int = 1, *, prompt_override: str | None = None,
     postcard_text: str | None = None, postcard_mode: str | None = None, preview_watermark: bool = False,
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
-    image_size: str | None = None
+    image_size: str | None = None, require_cartoon_avatar: bool = False
 ) -> list[str]:
     _validate_inputs(photo_url, sphere if prompt_override is None else "Открытка")
     _photosession_style_references(style_reference_url, style_reference_urls)
@@ -718,6 +750,8 @@ async def _generate_and_store(
         images = await _generate_image_bytes(photo_url, sphere, config, count=count, **kwargs)
         result_urls = []
         for image_bytes in images:
+            if require_cartoon_avatar:
+                await _require_cartoon_avatar(config, image_bytes)
             if postcard_text is not None:
                 image_bytes = await asyncio.to_thread(add_text_to_image, image_bytes, postcard_text, mode=postcard_mode)
             if preview_watermark:
@@ -1377,6 +1411,7 @@ async def generate_cartoon_avatar(photo_url: str, mode: str) -> str:
     if mode not in CARTOON_AVATAR_THEMES and mode not in CARTOON_IMAGE_PROMPTS:
         raise ValueError('Неизвестный стиль мульт-аватара.')
     urls = await _generate_and_store(photo_url, 'Мульт-аватар', count=1,
+        require_cartoon_avatar=mode in MOTHER_THEMES,
         prompt_override=(CARTOON_IMAGE_PROMPTS[mode] if mode in CARTOON_IMAGE_PROMPTS else
                          CARTOON_AVATAR_PROMPT + ' ' + CARTOON_AVATAR_THEMES[mode]))
     if len(urls) != 1:

@@ -31,6 +31,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from config import Config
 from max_client import create_max_bot, log_max_error
+from mother_storyboard import AVATAR_PROMPT as MOTHER_AVATAR_PROMPT, BIRTHDAY_DECOR
 
 MAX_PHOTO_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1_000_000
@@ -1321,7 +1322,6 @@ CARTOON_IMAGE_BACKGROUNDS = {
     'theme_valentine': 'Floating red and pink hearts, rose petals, soft romantic pink lighting.',
     'theme_feb23': 'A gently waving St. George ribbon, a softly glowing red star, subtle falling snow, patriotic atmosphere.',
     'theme_mar8': 'Spring tulips and mimosa flowers, warm spring sunlight, gentle petals.',
-    'theme_mother': 'Warm golden hour lighting, gentle floating soft particles (like dandelion fluff), very cozy and tender atmosphere.',
     'theme_father': 'Warm workshop lighting, subtle tools in the background, strong and caring atmosphere.',
 }
 
@@ -1332,7 +1332,6 @@ CARTOON_CLOTHING = {
     'theme_valentine': 'CLOTHING: Romantic elegant outfit.',
     'theme_feb23': 'CLOTHING: Stylized military uniform or smart tactical shirt (no weapons, just clothing).',
     'theme_mar8': 'CLOTHING: Elegant spring dress.',
-    'theme_mother': 'CLOTHING: Cozy, warm, tender clothing.',
     'theme_father': 'CLOTHING: Casual smart clothes (polo or button-down shirt).',
 }
 CARTOON_CLOTHING_STYLE = (
@@ -1345,16 +1344,8 @@ CARTOON_IMAGE_PROMPTS = {
     for theme, background in CARTOON_IMAGE_BACKGROUNDS.items()
 }
 
-CARTOON_IMAGE_PROMPTS['theme_mother'] += (
-    ' EXACTLY ONE adult woman: the mother from the reference, alone. No children or other people. '
-    'One medium shot, relaxed closed mouth. Cozy apartment dining room, table, vase of flowers, '
-    'soft sunset lighting. This is the first frame of a continuous family movie; no collage or text.'
-)
-CARTOON_IMAGE_PROMPTS['theme_mother_bday'] = CARTOON_IMAGE_PROMPTS['theme_mother'] + (
-    ' Birthday celebration for the adult mother. Cream-and-gold balloons, flowers and warm fairy lights. '
-    'No children, extra people, readable text or age numbers. Preserve her age and identity.')
-CARTOON_IMAGE_BACKGROUNDS['theme_mother_bday'] = CARTOON_IMAGE_BACKGROUNDS['theme_mother']
-CARTOON_CLOTHING['theme_mother_bday'] = CARTOON_CLOTHING['theme_mother']
+CARTOON_IMAGE_PROMPTS['theme_mother'] = MOTHER_AVATAR_PROMPT + 'No birthday or Christmas decorations.'
+CARTOON_IMAGE_PROMPTS['theme_mother_bday'] = MOTHER_AVATAR_PROMPT + BIRTHDAY_DECOR + 'No Christmas decorations.'
 
 
 

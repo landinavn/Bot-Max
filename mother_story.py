@@ -12,6 +12,7 @@ import httpx
 from mother_storyboard import POLICY,SHOTS,BASE,SHOT_SECONDS,DURATION,image_prompt,video_prompt,storyboard
 import mother_story_legacy as legacy
 import mother_storyboard as current_board
+import mother_storyboard_legacy_identity as identity_board
 import mother_storyboard_legacy_v2 as previous_board
 
 
@@ -101,25 +102,28 @@ async def generate(data, reference_url, audio_url, *, checkpoint, progress):
     if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
         raise MediaServiceError('Для мультфильма установите ffmpeg и ffprobe.')
     story=data.get('cartoon_kling_story')
-    old=bool(story and story.get('source',[None])[0]==legacy.POLICY)
     birthday=data.get('cartoon_theme')=='theme_mother_bday'
-    # Existing alignment failures can safely receive the identity fix before ANY paid visual work.
-    previous_policies=(previous_board.POLICY,previous_board.BIRTHDAY_POLICY)
-    if (story and (story.get('source') or [None])[0] in previous_policies
-            and story.get('source',[None,None])[1:]==[reference_url]
+    current_policy,_,_=current_board.storyboard(birthday)
+    previous_policy=previous_board.storyboard(birthday)[0]
+    identity_policy=identity_board.storyboard(birthday)[0]
+    saved_policy=(story.get('source') or [None])[0] if story else None
+    # Before any visual requests, the same approved avatar can use the updated storyboard.
+    if (story and saved_policy in (previous_policy,identity_policy)
+            and story.get('source')==[saved_policy,reference_url]
             and data.get('chosen_avatar')==reference_url
             and data.get('cartoon_theme') in ('theme_mother','theme_mother_bday')
             and len(story.get('shots',[]))==6 and all(shot=={} for shot in story['shots'])
             and not story.get('result_url') and not data.get('video_merged_url')
             and not data.get('cartoon_kling_task_id') and not data.get('cartoon_kling_video_url')):
-        story['source']=[current_board.storyboard(birthday)[0],reference_url]
+        story['source']=[current_policy,reference_url]
         await checkpoint()
-    saved_policy=(story.get('source') or [None])[0] if story else None
-    board=previous_board if saved_policy in (previous_board.POLICY,previous_board.BIRTHDAY_POLICY) else current_board
-    identity_locked=not old and board is current_board
-    current_policy,current_shots,_=board.storyboard(birthday)
-    policy=legacy.POLICY if old else current_policy
-    shots=legacy.SHOTS if old else current_shots
+        saved_policy=current_policy
+    old=saved_policy==legacy.POLICY
+    board={previous_policy:previous_board,identity_policy:identity_board}.get(saved_policy,current_board)
+    identity_locked=not old and board is not previous_board
+    policy,shots,_=board.storyboard(birthday)
+    if old:
+        policy,shots=legacy.POLICY,legacy.SHOTS
     shot_seconds=5 if old else SHOT_SECONDS
     source=[policy,reference_url]
     if identity_locked and data.get('chosen_avatar') and data['chosen_avatar']!=reference_url:

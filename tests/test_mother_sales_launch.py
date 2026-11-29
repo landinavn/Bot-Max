@@ -63,19 +63,39 @@ async def test_previously_issued_invoices_keep_old_price(credit_db,payments,monk
     assert database.CARTOON_TARIFFS[tariff][0]!=price*100
 
 
-@pytest.mark.parametrize('admin,flow,excerpt',[(False,'cartoon',True),(True,'cartoon',False),(False,'gift',False),(False,'video',False)])
-async def test_only_minute_excerpt_is_shown_to_cartoon_clients_without_changing_approved_lyrics(credit_db,admin,flow,excerpt):
-    full=mothers_day.render_approved_song('Ольги',[])
+@pytest.mark.parametrize('birthday',[False,True])
+@pytest.mark.parametrize('admin,flow,excerpt',[(False,'cartoon',True),(True,'cartoon',True),(True,'product:cartoon',True),(False,'gift',False),(False,'video',False)])
+async def test_only_minute_excerpt_is_shown_for_cartoon_without_changing_approved_lyrics(credit_db,admin,flow,excerpt,birthday):
+    full=mothers_day.render_approved_song('Ольги',[],birthday=birthday)
     ctx=await ready_context()
     await ctx.update_data(song_review_lyrics=full,song_review_token='token',song_review_flow=flow,
-        song_review_label=mothers_day.TITLE,song_review_admin=admin,song_review_voice='female')
+        song_review_label=mothers_day.BIRTHDAY_TITLE if birthday else mothers_day.TITLE,
+        song_review_admin=admin,song_review_voice='female')
     e=message_event('');await song_review.show_text(e,ctx)
     text='\n'.join(c.args[0] for c in e.message.answer.await_args_list)
     assert 'Для Ольги эта песня — благодарность' in text and 'Для Елены' not in text
     assert ('Мы выросли' not in text)==excerpt
-    assert text.count('С Днём матери, мама родная!')==(1 if excerpt else 3)
+    chorus='С днём рождения, мама родная!' if birthday else 'С Днём матери, мама родная!'
+    assert text.count(chorus)==(1 if excerpt else 3)
     assert (await ctx.get_data())['song_review_lyrics']==full
     handlers.generate_song.assert_not_awaited()
+
+
+@pytest.mark.parametrize('admin',[False,True])
+@pytest.mark.parametrize('heading',['[Verse 1]','[Verse]'])
+async def test_editing_the_shown_excerpt_preserves_the_rest_of_the_song(credit_db,admin,heading):
+    original=mothers_day.render_approved_song('Ольги',[])
+    full=original.replace('[Verse 1]',heading)
+    excerpt=mothers_day.minute_excerpt(full).replace('мама родная','мама дорогая')
+    ctx=await ready_context()
+    await ctx.update_data(song_review_lyrics=full,song_review_token='token',song_review_flow='cartoon',
+        song_review_label=mothers_day.TITLE,song_review_admin=admin,song_review_no_preview=True,
+        song_review_voice='female',song_review_step='manual',song_review_tags='pop',song_review_title='Маме')
+    e=message_event(excerpt.replace('[Verse 1]','Куплет 1').replace('[Chorus]','Припев'))
+    await song_review.edit(e,ctx,AsyncMock())
+    assert (await ctx.get_data())['song_review_lyrics']==original.replace('мама родная','мама дорогая')
+    shown='\n'.join(c.args[0] for c in e.message.answer.await_args_list)
+    assert shown.count('мама дорогая')==1 and 'Мы выросли' not in shown
 
 
 async def test_example_is_before_description_and_campaign_start_opens_mother_directly(credit_db,media):

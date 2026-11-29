@@ -5926,7 +5926,10 @@ def create_router(
         if seed.get('song_review_format')=='fun' and (kind=='music' or (kind=='cartoon' and target in MOTHER_THEMES)):
             await context.update_data(card_song_precheckout=True,card_song_kind=kind,card_song_target=target,
                 song_setup_flow='video' if kind=='music' else 'cartoon',song_setup_voice=seed['song_review_voice'])
-            await _reply(event,'Для этого формата нужна полная песня. Покажу полный текст с вашими деталями для проверки — перед оплатой.')
+            if kind=='cartoon':
+                await _reply(event,'Перед оплатой покажу первый куплет и припев.')
+            else:
+                await _reply(event,'Для этого формата нужна полная песня. Покажу полный текст с вашими деталями для проверки — перед оплатой.')
             await song_review.prepare(event,context,flow='video' if kind=='music' else 'cartoon',details=seed['song_review_details'],
                 label=seed['song_review_label'] if kind=='music' else mother_title(target),audio_format='gift',style=seed.get('song_style'),writer=lyric_writer,admin=admin_user_id)
             return

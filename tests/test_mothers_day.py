@@ -109,20 +109,24 @@ def renderer(monkeypatch):
     return images,submit,poll
 
 
-async def test_six_different_ten_second_mother_shots_are_retained_and_reused(renderer):
-    images,submit,poll=renderer;data={};snapshots=[]
+@pytest.mark.parametrize('theme',['theme_mother','theme_mother_bday'])
+async def test_six_different_ten_second_mother_shots_are_retained_and_reused(renderer,theme):
+    images,submit,poll=renderer;snapshots=[]
+    master='https://cdn.example/approved-mom.png'
+    data={'cartoon_theme':theme,'chosen_avatar':master}
     async def checkpoint():snapshots.append(json.loads(json.dumps(data)))
-    result=await story.generate(data,'https://cdn.example/mom.png','https://cdn.example/song.mp3',checkpoint=checkpoint,progress=AsyncMock())
+    result=await story.generate(data,master,'https://cdn.example/song.mp3',checkpoint=checkpoint,progress=AsyncMock())
     assert result=='https://cdn.example/mother.mp4'
     assert images.await_count==submit.await_count==poll.await_count==6
     assert len({c.args[1] for c in images.await_args_list})==6
     assert all('Exactly ONE' in c.args[1] and '16:9' in c.args[1] for c in images.await_args_list)
-    assert all(c.args[0]=='https://cdn.example/mom.png' for c in images.await_args_list)
+    assert all(c.args[0]==master for c in images.await_args_list)
     assert all('style_reference_urls' not in c.kwargs and 'style_reference_url' not in c.kwargs for c in images.await_args_list)
+    assert [c.args[1] for c in submit.await_args_list]==[f'https://cdn.example/image-{i}.png' for i in range(6)]
     assert all(c.kwargs['duration']==10 for c in submit.await_args_list)
     assert all(x['task_id'].startswith('heygen-') and x['request_key'] for x in data['cartoon_kling_story']['shots'])
     assert any(s['cartoon_kling_story']['shots'][0].get('video_submitting') and not s['cartoon_kling_story']['shots'][0].get('task_id') for s in snapshots)
-    assert await story.generate(data,'https://cdn.example/mom.png','https://cdn.example/song.mp3',checkpoint=checkpoint,progress=AsyncMock())==result
+    assert await story.generate(data,master,'https://cdn.example/song.mp3',checkpoint=checkpoint,progress=AsyncMock())==result
     assert submit.await_count==images.await_count==6
 
 

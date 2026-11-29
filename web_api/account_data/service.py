@@ -1,4 +1,5 @@
 """Authorized projections over an explicitly provided synthetic snapshot."""
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 from accounts.models import account_id
@@ -25,6 +26,7 @@ class SyntheticAccountData:
             raise ValueError('Explicit TEST account data sources are required.')
         self.snapshot = Snapshot(path, secret)
         self.media = media
+        self.private_postcards = None
         self.ledger = EntitlementService(path)
         self.legacy = LegacyReader(path)
 
@@ -59,13 +61,20 @@ class SyntheticAccountData:
             if order['product'] != item['product'] or order['source'] == 'web_checkouts':
                 owned = False
             if owned and order['source'] == 'web_postcards':
-                binding = await one(db, '''SELECT work_id,asset_id,result_hash,result_size FROM web_postcards
+                binding = await one(db, '''SELECT * FROM web_postcards
                     WHERE owner=? AND id=? AND state='ready' ''', (owner, order['source_ref']))
                 owned = bool(binding and (binding['work_id'], binding['asset_id']) ==
                              (item['public_id'], item['asset_id']))
+                if owned and binding.get('private_provider'):
+                    payment = await one(db, """SELECT state FROM entitlement_reservations
+                        WHERE id=? AND account_id=? AND generation_ref=?""",
+                        (binding['reservation_id'], owner, f"web-postcard:{order['public_id']}:generation"))
+                    owned = payment == {'state': 'committed'}
                 if owned:
                     item = {**item, 'operation_id': f"web-postcard:{order['public_id']}:image",
-                            'result_hash': binding['result_hash'], 'result_size': binding['result_size']}
+                            'result_hash': binding['result_hash'], 'result_size': binding['result_size'],
+                            'private_provider': binding.get('private_provider', 0),
+                            'input_ref': binding['material_id']}
             complete = state in ('ready', 'delivered') or (order['source'] == 'payment_orders' and state == 'paid')
             verified.append((item, (owned, complete)))
         return verified
@@ -88,7 +97,7 @@ class SyntheticAccountData:
         available = state == 'ready' and complete
         if available:
             try:
-                await self.media.asset(owner, item)
+                await self.media_metadata(owner, item)
             except APIError as error:
                 if error.code != 'material_unavailable':
                     raise
@@ -99,11 +108,39 @@ class SyntheticAccountData:
                         title=item['title'], kind=item['kind'], state=state,
                         created_at=item['created_at'], content_available=available)
 
+    async def media_metadata(self, owner, item):
+        if item.get('private_provider'):
+            if self.private_postcards is None:
+                raise APIError(409, 'material_unavailable')
+            from privacy.models import Actor
+            from privacy.errors import PrivacyError
+            try:
+                if not await self.media.lifecycle.processing_allowed(Actor.from_web(owner), item['input_ref']):
+                    raise APIError(409, 'material_unavailable')
+            except PrivacyError:
+                raise APIError(409, 'material_unavailable') from None
+            return await self.private_postcards.metadata(owner, item)
+        return await self.media.asset(owner, item)
+
     async def content(self, owner, ref):
         item, proof = await self._owned_work(owner, ref)
         if not proof[1]:
             raise APIError(409, 'material_unavailable')
-        return await self.media.asset(owner, item)
+        return await self.media_metadata(owner, item)
+
+    @asynccontextmanager
+    async def open_content(self, owner, ref):
+        item, proof = await self._owned_work(owner, ref)
+        if not proof[1]:
+            raise APIError(409, 'material_unavailable')
+        identity = await self.media_metadata(owner, item)
+        if item.get('private_provider'):
+            async with self.private_postcards.open_asset(owner, item) as (asset, stored):
+                if stored != identity:
+                    raise APIError(409, 'material_unavailable')
+                yield asset, stored
+        else:
+            yield identity, identity
 
     async def entitlements(self, owner):
         async with self.snapshot.read(account_id(owner)) as (db, _):

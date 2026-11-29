@@ -190,7 +190,8 @@ async def test_musical_final_day_preview_and_confirm_share_the_video_and_send_on
     event.bot.send_message.assert_not_awaited()
     preview,confirmation=event.message.answer.await_args_list
     text,=preview.args
-    assert 'до 23:59 по Москве' in text and 'с песней позже' in text
+    assert 'до 23:59 по Москве' in text
+    assert 'Все открытки можно оплатить сегодня со скидкой, а создать позже' in text
     video,keyboard=preview.kwargs['attachments']
     assert video.type.value=='video'
     assert [(row[0].text,row[0].payload) for row in keyboard.payload.buttons]==[

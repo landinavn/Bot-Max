@@ -7,9 +7,9 @@ import { routes } from "./src/site.ts";
 export default defineConfig(({ command, mode, isPreview }) => {
   const fixtureProxy = { target: "http://127.0.0.1:4186", changeOrigin: false };
   const accountTest = command === "serve" && !isPreview && mode === "account-test";
-  const prerendered = new Set(routes.map(route => route.path).filter(path => path !== "/"));
+  const prerendered = new Set(routes.map(route => route.path));
   return {
-    appType: isPreview ? "mpa" : "spa",
+    appType: isPreview ? "custom" : "spa",
     plugins: [{
       name: "serve-prerendered-route",
       configurePreviewServer(server) {
@@ -17,8 +17,9 @@ export default defineConfig(({ command, mode, isPreview }) => {
         // static server's directory-index behaviour for the known prerenders.
         server.middlewares.use((request, _response, next) => {
           const [pathname, query] = (request.url ?? "").split(/\?(.*)/s);
-          if ((request.method === "GET" || request.method === "HEAD") && prerendered.has(pathname)) {
-            request.url = pathname + "/" + (query === undefined ? "" : "?" + query);
+          const route = pathname.endsWith("/") ? pathname.slice(0, -1) || "/" : pathname;
+          if ((request.method === "GET" || request.method === "HEAD") && prerendered.has(route)) {
+            request.url = (route === "/" ? "" : route) + "/index.html" + (query === undefined ? "" : "?" + query);
           }
           next();
         });

@@ -180,6 +180,7 @@ async def test_musical_card_is_static_h264_with_full_aac_song_and_cleans_files(s
     probe = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(result)]))
     video, sound = probe['streams']
     assert video['codec_name'] == 'h264' and video['pix_fmt'] == 'yuv420p'
+    assert video['avg_frame_rate'] == '25/1'
     assert (video['width'],video['height']) == (64,66)
     assert sound['codec_name'] == 'aac'
     assert abs(float(sound['duration'])-duration) < 0.1

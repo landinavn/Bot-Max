@@ -32,7 +32,7 @@ from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard, home_button
 
 from config import Config, DEFAULT_BOT_LINK, validate_bot_link
-from mothers_day import (TITLE as MOTHER_TITLE, DETAILS_PROMPT as MOTHER_DETAILS_PROMPT,
+from mothers_day import (TITLE as MOTHER_TITLE, MUSIC_TITLE as MOTHER_MUSIC_TITLE, DETAILS_PROMPT as MOTHER_DETAILS_PROMPT,
     CARTOON_DESCRIPTION as MOTHER_CARTOON_DESCRIPTION, BIRTHDAY_TITLE, BIRTHDAY_CARTOON_DESCRIPTION,
     MOTHER_LABELS, MOTHER_THEMES, MOTHER_MODES, MOTHER_SCENARIOS, mother_suffix, mother_title,
     mother_description, mother_event)
@@ -3946,7 +3946,8 @@ def create_router(
     def video_style_keyboard(screen):
         buttons = []
         for label, payload in CATEGORY_MENUS[screen][2]:
-            if payload=='mode_mother':continue
+            if payload == 'mode_mother':
+                label = '🤱 ' + MOTHER_MUSIC_TITLE
             target = ('back_to_main' if payload == 'back_to_main' else
                       'video_style:cat_cards' if payload == 'back_to_cards' else 'video_style:' + payload)
             buttons.append((label, target))
@@ -4118,6 +4119,9 @@ def create_router(
             return
         await event.ack(notification='Выбираю стиль…')
         if target in POSTCARD_PROMPTS:
+            user_id = event.get_ids()[1]
+            if target == 'mode_mother' and user_id is not None:
+                await increment_counter('click_mother_music_menu', user_id=user_id)
             await start_card_song_review(event, context, 'music', target)
         else:
             await context.clear()

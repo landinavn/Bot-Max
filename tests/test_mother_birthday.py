@@ -2,6 +2,7 @@
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit,parse_qsl
 
@@ -17,6 +18,7 @@ import mother_story as story
 import mother_storyboard as board
 import mother_stats
 from config import Config
+from musical_orders import PaidMusicalWorker
 from prodamus import parse_form_fields
 from test_handlers import callback_event,message_event,ready_context,dispatch_callback,call_handler,event_replies
 from test_prodamus import payments,payment_config
@@ -51,8 +53,18 @@ async def test_product_review_invoice_and_paid_resume(credit_db,payments,monkeyp
         d=await ctx.get_data();token=d['song_setup_token']
         await dispatch_callback(router,callback_event('song_setup:genre:pop:'+token),ctx)
     else:
-        await ctx.update_data(cartoon_flow='short' if entry=='cartoon' else None,video_flow=entry=='music',video_product='direct',video_amount_kopecks=29900)
+        if entry=='music':
+            menu=callback_event('cat_video')
+            await dispatch_callback(router,menu,ctx)
+            rows=menu.send.await_args.kwargs['attachments'][0].payload.buttons
+            label='🤱 День мамы' if occasion=='mother' else mother.BIRTHDAY_TITLE
+            assert (label,'video_style:mode_'+occasion) in [(button.text,button.payload) for row in rows for button in row]
+        else:
+            await ctx.update_data(cartoon_flow='short')
         await dispatch_callback(router,callback_event(('theme_' if entry=='cartoon' else 'video_style:mode_')+occasion),ctx)
+        if entry=='music' and occasion=='mother':
+            counters=await database.get_all_counters(admin_id=999)
+            assert counters['click_mother_music_menu']==1 and not counters.get('click_mother_music')
         token=(await ctx.get_data())['song_setup_token']
     await dispatch_callback(router,callback_event('song_setup:voice:female:'+token),ctx)
     e=message_event('Ольга; спасибо за заботу')
@@ -77,6 +89,22 @@ async def test_product_review_invoice_and_paid_resume(credit_db,payments,monkeyp
         await database.mark_musical_paid(order['order_id'],'paid-'+occasion)
         await dispatch_callback(router,callback_event('music_resume:'+order['order_id']),ctx)
         assert await ctx.get_state()==handlers.PosterStates.waiting_for_photo
+        if occasion=='mother':
+            key=order['order_id']
+            await database.set_musical_inputs(key,456,'https://cdn.example/card.jpg','https://cdn.example/song.mp3')
+            render=AsyncMock(return_value='https://cdn.example/final.mp4')
+            bot=SimpleNamespace(send_message=AsyncMock(return_value=object()))
+            worker=PaidMusicalWorker(bot,renderer=render,uploader=AsyncMock(return_value=object()),admin_user_id=999)
+            await worker.process(key)
+            await worker.process(key)
+            render.assert_awaited_once()
+            assert (await database.get_musical_order(key))['delivered']==1
+            stats=message_event('/stats')
+            stats.get_ids=lambda:(123,999)
+            await call_handler(router,'stats',stats)
+            report='\n'.join(call.args[0] for call in stats.message.answer.await_args_list)
+            assert ('Музыкальная открытка «День мамы» — нажатий 1, переходов к оформлению 1, '
+                    'готово 1, оплат 1 на 299 ₽') in report
     else:
         order=await database.get_cartoon_order(d['cartoon_order_id'])
         assert order['amount_kopecks']==59000 and order['tariff']==occasion and order['theme']=='theme_'+occasion

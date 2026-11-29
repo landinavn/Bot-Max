@@ -4480,13 +4480,14 @@ async def test_video_menu_first_and_matches_existing_style_labels(credit_db, exa
         event = callback_event(payload)
         await dispatch_callback(router, event, context)
         rows = event.send.await_args.kwargs['attachments'][0].payload.buttons
-        expected_labels=[label for label, mode in handlers.CATEGORY_MENUS[screen][2] if mode!='mode_mother']
+        expected_labels=['🤱 День мамы' if mode=='mode_mother' else label
+                         for label, mode in handlers.CATEGORY_MENUS[screen][2]]
         if screen=='cat_cards':expected_labels.insert(1,handlers.BIRTHDAY_TITLE)
         assert [button.text for row in rows for button in row] == expected_labels
         if screen=='cat_cards':
             for target in ('video_style:sub_bday','video_style:mode_mother_bday'):
                 assert len(next(row for row in rows if any(button.payload==target for button in row)))==1
-            assert all(button.payload!='video_style:mode_mother' for row in rows for button in row)
+            assert sum(button.payload=='video_style:mode_mother' for row in rows for button in row)==1
         assert all(button.payload.startswith('video_style:') or button.payload == 'back_to_main' for row in rows for button in row)
     await dispatch_callback(router, callback_event('video_style:cat_cards'), context)
     assert (await context.get_data())['video_amount_kopecks'] == 29900

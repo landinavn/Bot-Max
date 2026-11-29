@@ -886,6 +886,7 @@ def test_text_color_and_outline_follow_background_in_text_area(monkeypatch, mode
 
 
 def test_emoji_drawing_error_retries_from_clean_original(monkeypatch, caplog):
+    monkeypatch.setattr(service, "EMOJI_FONT_PATH", Path("missing-color-font.ttf"))
     source = Image.new("RGB", (400, 600), "#dce4f5")
     buffer = BytesIO()
     source.save(buffer, format="PNG")
@@ -906,6 +907,7 @@ def test_emoji_drawing_error_retries_from_clean_original(monkeypatch, caplog):
 
 
 def test_missing_emoji_glyph_is_removed_instead_of_drawing_a_box(monkeypatch):
+    monkeypatch.setattr(service, "EMOJI_FONT_PATH", Path("missing-color-font.ttf"))
     source = Image.new("RGB", (400, 600), "white")
     buffer = BytesIO()
     source.save(buffer, format="PNG")
@@ -919,6 +921,7 @@ def test_missing_emoji_glyph_is_removed_instead_of_drawing_a_box(monkeypatch):
 
 
 def test_supported_heart_emoji_is_preserved(monkeypatch):
+    monkeypatch.setattr(service, "EMOJI_FONT_PATH", Path("missing-color-font.ttf"))
     source = Image.new("RGB", (400, 600), "white")
     buffer = BytesIO()
     source.save(buffer, format="PNG")
@@ -933,6 +936,7 @@ def test_supported_heart_emoji_is_preserved(monkeypatch):
 
 
 def test_emoji_only_fallback_returns_image_without_overlay(monkeypatch):
+    monkeypatch.setattr(service, "EMOJI_FONT_PATH", Path("missing-color-font.ttf"))
     source = Image.new("RGB", (400, 600), "#345678")
     buffer = BytesIO()
     source.save(buffer, format="PNG")
@@ -946,6 +950,39 @@ def test_emoji_only_fallback_returns_image_without_overlay(monkeypatch):
 
 def test_fallback_removes_joined_emoji_flags_and_keycaps_but_keeps_digits():
     assert service._EMOJI_RE.sub("", "Аня 👨‍👩‍👧‍👦 🇷🇺 1️⃣ 2027 ❤️") == "Аня    2027 "
+
+
+@pytest.mark.parametrize("mode", ["mode_ny", "mode_modern_card"])
+@pytest.mark.parametrize("background,text_color", [
+    ("#456789", (255, 255, 255)), ("#f4ead5", (44, 62, 80)),
+])
+def test_postcard_emoji_keep_colors_on_a_separate_layer(mode, background, text_color):
+    from PIL import ImageChops
+
+    source = Image.new("RGB", (512, 768), background)
+    buffer = BytesIO()
+    source.save(buffer, format="PNG")
+    result = Image.open(BytesIO(service.add_text_to_image(
+        buffer.getvalue(), "Люблю тебя ❤️💙\nС праздником! 🎉", mode=mode,
+    )))
+    box = ImageChops.difference(result, source).getbbox()
+    assert box is not None
+    region = result.crop(box)
+    colors = {color for _, color in region.getcolors(maxcolors=region.width * region.height)}
+    assert text_color in colors
+    assert any(r > 180 and g < 75 and b < 100 for r, g, b in colors)
+    assert any(b > 180 and r < 70 and 80 < g < 180 for r, g, b in colors)
+    if mode == "mode_modern_card":
+        assert box[2] < source.width * 0.43
+    else:
+        assert box[1] >= source.height * 0.78 and box[3] <= source.height * 0.99
+
+
+def test_color_emoji_are_single_slots_for_flags_skin_tones_and_keycaps():
+    text, slots = service._color_emoji_slots("Аня 🇷🇺 🧑🏽‍🎨 1️⃣ 2027")
+    assert len(slots) == 3
+    assert "".join("□" if ch in slots else ch for ch in text) == "Аня □ □ □ 2027"
+    assert all(glyph.mode == "RGBA" and glyph.getbbox() for glyph in slots.values())
 
 
 def test_unrelated_render_error_is_not_swallowed(monkeypatch):

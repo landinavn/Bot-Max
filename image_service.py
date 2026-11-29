@@ -39,6 +39,7 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 logger = logging.getLogger(__name__)
 
 FONT_PATH = Path(__file__).resolve().parent / "font.ttf"
+EMOJI_FONT_PATH = Path(__file__).resolve().parent / "NotoColorEmoji.ttf"
 MAX_THEME_INFO_LENGTH = 500
 FACE_ORIENTATION_REQUIREMENT = (
     "FACE ORIENTATION: If the person in the reference photo is looking sideways or in profile, "
@@ -163,13 +164,14 @@ def validate_card_text(text: str) -> None:
         raise ValueError(f"Текст открытки должен содержать от 1 до {MAX_CARD_TEXT_LENGTH} символов.")
 
 
-def _wrap_card_text(text: str, draw, font, max_width: float) -> str:
+def _wrap_card_text(text: str, draw, font, max_width: float, *, spaces=None) -> str:
     lines = []
     for paragraph in text.split("\n"):
         line = ""
         for word in paragraph.split(" "):
             candidate = line + " " + word if line else word
-            if line and draw.textlength(candidate, font=font) > max_width:
+            measured = candidate.translate(spaces) if spaces else candidate
+            if line and draw.textlength(measured, font=font) > max_width:
                 lines.append(line)
                 line = word
             else:
@@ -178,13 +180,85 @@ def _wrap_card_text(text: str, draw, font, max_width: float) -> str:
     return "\n".join(lines)
 
 
-_EMOJI_RE = re.compile(
-    r"[0-9#*]\ufe0f?\u20e3|[\U0001F000-\U0001FAFF\u2600-\u27BF"
+_EMOJI_BASE = (
+    r"[\U0001F000-\U0001FAFF\u2600-\u27BF"
     r"\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u2199\u21A9\u21AA"
     r"\u231A\u231B\u2328\u23CF\u23E9-\u23F3\u23F8-\u23FA\u24C2"
     r"\u25AA\u25AB\u25B6\u25C0\u25FB-\u25FE\u2934\u2935\u2B05-\u2B07"
-    r"\u2B1B\u2B1C\u2B50\u2B55\u3030\u303D\u3297\u3299\u200D\uFE0E\uFE0F\u20E3]"
+    r"\u2B1B\u2B1C\u2B50\u2B55\u3030\u303D\u3297\u3299]"
 )
+_EMOJI_COMPONENT = _EMOJI_BASE + r"[\uFE0E\uFE0F]?[\U0001F3FB-\U0001F3FF]?"
+_COLOR_EMOJI_RE = re.compile(
+    r"[0-9#*]\ufe0f?\u20e3|[\U0001F1E6-\U0001F1FF]{2}|"
+    + _EMOJI_COMPONENT + r"(?:\u200D" + _EMOJI_COMPONENT + r")*"
+    + r"(?:[\U000E0020-\U000E007E]+\U000E007F)?"
+)
+_EMOJI_RE = re.compile(
+    r"[0-9#*]\ufe0f?\u20e3|" + _EMOJI_BASE + r"|[\u200D\uFE0E\uFE0F\u20E3\U000E0020-\U000E007F]"
+)
+
+
+def _color_emoji_slots(text):
+    if not _COLOR_EMOJI_RE.search(text):
+        return text, {}
+    try:
+        # Noto Color Emoji ships a single bitmap strike. Scale the RGBA glyphs for layout.
+        font = ImageFont.truetype(str(EMOJI_FONT_PATH), 109)
+    except OSError:
+        return text, {}
+    slots = {}
+    glyphs = {}
+    slot = 0xF0000
+    max_advance = font.getlength("🙂") * 1.5
+
+    def replace(match):
+        nonlocal slot
+        emoji = match[0]
+        if "\ufe0e" in emoji:
+            return emoji
+        if emoji not in glyphs:
+            left, top, right, bottom = font.getbbox(emoji)
+            glyph = None
+            if right > left and bottom > top and font.getlength(emoji) <= max_advance:
+                raster = Image.new("RGBA", (right - left, bottom - top))
+                ImageDraw.Draw(raster).text((-left, -top), emoji, font=font, embedded_color=True)
+                if box := raster.getbbox():
+                    glyph = raster.crop(box)
+            glyphs[emoji] = glyph
+        if glyphs[emoji] is None:
+            return ""
+        while chr(slot) in text:
+            slot += 1
+        key = chr(slot)
+        slot += 1
+        slots[key] = glyphs[emoji]
+        return key
+
+    return _COLOR_EMOJI_RE.sub(replace, text), slots
+
+
+def _color_emoji_layout(wrapped, draw, font, slots, spaces, spacing, stroke, align):
+    lines = wrapped.split("\n")
+    display = [line.translate(spaces) for line in lines]
+    widths = [draw.textlength(line, font=font) for line in display]
+    line_step = sum(font.getmetrics()) + spacing
+    icon_size = max(1, round(font.size * 0.94))
+    offset_y = (font.getbbox("A", anchor="ls")[1] - icon_size) / 2
+    widest = max(widths)
+    boxes, text_runs, icons = [], [], []
+    for row, (line, visible, width) in enumerate(zip(lines, display, widths)):
+        x = (widest - width) / 2 if align == "center" else 0
+        baseline = row * line_step
+        boxes.append(draw.textbbox((x, baseline), visible, font=font, anchor="ls", stroke_width=stroke))
+        text_runs.append((x, baseline, visible))
+        for index, char in enumerate(line):
+            if char in slots:
+                icon_x = x + draw.textlength(visible[:index], font=font) + (font.size - icon_size) / 2
+                icon_y = baseline + offset_y
+                icons.append((icon_x, icon_y, slots[char], icon_size))
+                boxes.append((icon_x, icon_y, icon_x + icon_size, icon_y + icon_size))
+    return (min(box[0] for box in boxes), min(box[1] for box in boxes),
+            max(box[2] for box in boxes), max(box[3] for box in boxes)), text_runs, icons
 
 
 def add_text_to_image(image_bytes: bytes, text: str, mode: str | None = None) -> bytes:
@@ -204,6 +278,7 @@ def add_text_to_image(image_bytes: bytes, text: str, mode: str | None = None) ->
 def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
     with Image.open(BytesIO(image_bytes)) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
+    text, emoji_slots = _color_emoji_slots(text)
     if not text.strip():
         buffer = BytesIO()
         image.save(buffer, format="PNG")
@@ -231,32 +306,45 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
                 # FreeType часто рисует пустой квадрат вместо исключения.
                 raise UnicodeError("Шрифт не поддерживает эмодзи.")
     fitted = None
+    spaces = {ord(key): "\u2003" for key in emoji_slots}
     while low <= high:
         size = (low + high) // 2
         font = _postcard_font(size)
         stroke = max(1, size // 25)
         spacing = max(1, size // (3 if modern else 5))
-        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke)
-        box = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing,
-                                      stroke_width=stroke, align=align)
+        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke, spaces=spaces)
+        if emoji_slots:
+            box, text_runs, icons = _color_emoji_layout(wrapped, draw, font, emoji_slots, spaces, spacing, stroke, align)
+        else:
+            box = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing,
+                                          stroke_width=stroke, align=align)
+            text_runs, icons = (), ()
         if box[2] - box[0] <= max_width and box[3] - box[1] <= max_height:
-            fitted = (font, stroke, spacing, wrapped, box)
+            fitted = (font, stroke, spacing, wrapped, box, text_runs, icons)
             low = size + 1
         else:
             high = size - 1
     if fitted is None:
         raise ImageGenerationError("Размер открытки слишком мал для поздравления.")
-    font, stroke, spacing, wrapped, (left, top, right, bottom) = fitted
+    font, stroke, spacing, wrapped, (left, top, right, bottom), text_runs, icons = fitted
     x = width * 0.05 - left if modern else (width - (right - left)) / 2 - left
     y = height * (0.5 if modern else 0.89) - (bottom - top) / 2 - top
     region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
               if modern else (0, int(height * 0.78), width, height))
     brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
     light_background = brightness >= 150
-    draw.multiline_text((round(x), round(y)), wrapped, font=font,
-                       fill="#2C3E50" if light_background else "#FFFFFF", align=align,
-                       spacing=spacing, stroke_width=stroke,
-                       stroke_fill="white" if light_background else "black")
+    text_style = dict(font=font, fill="#2C3E50" if light_background else "#FFFFFF",
+                      stroke_width=stroke, stroke_fill="white" if light_background else "black")
+    if emoji_slots:
+        for line_x, baseline, line in text_runs:
+            draw.text((round(x + line_x), round(y + baseline)), line, anchor="ls", **text_style)
+        for icon_x, icon_y, glyph, size in icons:
+            icon = ImageOps.contain(glyph, (size, size), Image.Resampling.LANCZOS)
+            position = (round(x + icon_x + (size - icon.width) / 2),
+                        round(y + icon_y + (size - icon.height) / 2))
+            image.paste(icon, position, icon)
+    else:
+        draw.multiline_text((round(x), round(y)), wrapped, align=align, spacing=spacing, **text_style)
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()

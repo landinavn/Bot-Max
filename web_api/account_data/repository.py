@@ -113,6 +113,16 @@ async def order_status(db, entry, native_owner):
                 return 'cancelled', True
             return {'pending': 'awaiting_payment', 'confirmed': 'needs_review', 'paid': 'paid',
                     'declined': 'cancelled', 'cancelled': 'cancelled', 'expired': 'cancelled'}[state], True
+        if record.get('editor'):
+            if record['cancelled'] or (state == 'draft' and record['expires'] <=
+                                       (await one(db, 'SELECT unixepoch() AS now'))['now']):
+                return 'cancelled', True
+            job = await one(db, 'SELECT state,error FROM web_postcard_jobs WHERE draft_id=? AND owner=?',
+                            (record['id'], record['owner']))
+            if job and job['error']:
+                return 'needs_review', True
+            if job and job['state'] in ('queued', 'running'):
+                return job['state'], True
         return {'draft': 'queued', 'running': 'running', 'blocked': 'needs_review',
                 'unknown': 'needs_review', 'ready': 'ready'}[state], True
     if entry['product'] not in SOURCE_PRODUCTS.get(table, ()):

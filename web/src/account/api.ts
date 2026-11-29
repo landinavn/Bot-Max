@@ -131,29 +131,29 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
     csrf = undefined;
     accountId = undefined;
   }
+  async function ensureAccount(signal: AbortSignal, expectedAccount: string | undefined) {
+    const owner = await sameOrigin<Account>(prefix + "/me", signal);
+    if (!expectedAccount || owner.id !== expectedAccount || accountId !== expectedAccount) {
+      if (!signal.aborted) onAccountChanged();
+      throw new ApiError("stale_session");
+    }
+  }
   async function request<T>(path: string, body?: object, protectedRequest = true): Promise<T> {
     const signal = session.signal;
     const expectedAccount = accountId;
-    async function ensureAccount() {
-      const owner = await sameOrigin<Account>(prefix + "/me", signal);
-      if (!expectedAccount || owner.id !== expectedAccount || accountId !== expectedAccount) {
-        if (!signal.aborted) onAccountChanged();
-        throw new ApiError("stale_session");
-      }
-    }
     try {
-      if (protectedRequest) await ensureAccount();
+      if (protectedRequest) await ensureAccount(signal, expectedAccount);
       let token = csrf;
       if (body !== undefined && !token) {
         token = (await sameOrigin<{ csrf_token: string }>(prefix + "/auth/csrf", signal)).csrf_token;
         if (!/^[a-f0-9]{64}$/.test(token) || signal.aborted) throw new ApiError("unavailable");
         csrf = token;
-        if (protectedRequest) await ensureAccount();
+        if (protectedRequest) await ensureAccount(signal, expectedAccount);
       }
       const result = await sameOrigin<T>(path, signal, body, token);
       if (protectedRequest && path !== prefix + "/me" &&
           (body === undefined || path.startsWith(prefix + "/commerce/") || path.startsWith("/__account-test/payments/"))) {
-        await ensureAccount();
+        await ensureAccount(signal, expectedAccount);
       }
       if (signal.aborted) throw new ApiError("unavailable");
       return result;
@@ -162,6 +162,58 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
         if (error.code === "csrf_denied" || error.code === "preauth_required") csrf = undefined;
         if (error.status === 401 && protectedRequest) onExpired();
       }
+      throw error;
+    }
+  }
+  async function privatePhoto<T>(
+    id: string, slot: string, local: AbortSignal,
+    upload?: { file: File; progress: (percent: number) => void },
+  ): Promise<T | Blob> {
+    const signal = AbortSignal.any([session.signal, local]);
+    const expectedAccount = accountId;
+    const path = prefix + "/commerce/editor/" + encodeURIComponent(id) + "/photo/" + encodeURIComponent(slot);
+    try {
+      await ensureAccount(signal, expectedAccount);
+      let result: T | Blob;
+      if (upload) {
+        const token = (await sameOrigin<{ csrf_token: string }>(prefix + "/auth/csrf", signal)).csrf_token;
+        if (!/^[a-f0-9]{64}$/.test(token)) throw new ApiError("unavailable");
+        await ensureAccount(signal, expectedAccount);
+        result = await new Promise<T>((resolve, reject) => {
+          if (signal.aborted) { reject(new ApiError("upload_interrupted")); return; }
+          const xhr = new XMLHttpRequest();
+          const abort = () => xhr.abort();
+          signal.addEventListener("abort", abort, { once: true });
+          xhr.addEventListener("loadend", () => signal.removeEventListener("abort", abort), { once: true });
+          xhr.open("POST", path);
+          xhr.timeout = 45000;
+          xhr.responseType = "json";
+          xhr.setRequestHeader("Content-Type", upload.file.type || "application/octet-stream");
+          xhr.setRequestHeader("X-CSRF-Token", token);
+          xhr.upload.onprogress = event => {
+            if (event.lengthComputable && !signal.aborted) upload.progress(Math.round(event.loaded / event.total * 100));
+          };
+          xhr.onload = () => xhr.status >= 200 && xhr.status < 300
+            ? resolve(xhr.response as T)
+            : reject(new ApiError(xhr.status === 401 ? "unauthenticated" : xhr.response?.error?.code ?? "unavailable", xhr.status));
+          xhr.onabort = () => reject(new ApiError("upload_interrupted"));
+          xhr.ontimeout = () => reject(new ApiError("upload_timed_out"));
+          xhr.onerror = () => reject(new ApiError("unavailable"));
+          xhr.send(upload.file);
+        });
+      } else {
+        const response = await fetch(path + "/preview", { credentials: "same-origin", cache: "no-store",
+          redirect: "error", signal });
+        if (!response.ok || response.headers.get("content-type") !== "image/webp") {
+          throw new ApiError(response.status === 401 ? "unauthenticated" : "material_unavailable", response.status);
+        }
+        result = await response.blob();
+      }
+      await ensureAccount(signal, expectedAccount);
+      if (signal.aborted) throw new ApiError("upload_interrupted");
+      return result;
+    } catch (error) {
+      if (!signal.aborted && error instanceof ApiError && error.status === 401) onExpired();
       throw error;
     }
   }
@@ -176,6 +228,10 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
   }
   return {
     clear, me,
+    editorUpload: <T,>(id: string, slot: string, file: File, signal: AbortSignal, progress: (percent: number) => void) =>
+      privatePhoto<T>(id, slot, signal, { file, progress }) as Promise<T>,
+    editorPreview: (id: string, slot: string, signal: AbortSignal) =>
+      privatePhoto<never>(id, slot, signal) as Promise<Blob>,
     commerceGet: <T,>(path: string) => get<T>("/commerce" + path),
     commercePost: <T,>(path: string, body: object) => post<T>("/commerce" + path, body),
     fixturePayment: <T,>(id: string, token: string, scenario: string) =>

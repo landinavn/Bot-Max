@@ -87,7 +87,7 @@ from generation_fix_notice import (
     finish_recipient as finish_fix_notice_recipient,
 )
 from image_service import (
-    count_people_in_photo, create_cartoon_avatar_preview, CARTOON_IMAGE_PROMPTS, CartoonAvatarStyleError,
+    count_people_in_photo, create_cartoon_avatar_preview, CARTOON_IMAGE_PROMPTS,
     GenerationLimitError,
     ImageModerationError,
     GenerationNotConfigured,
@@ -3371,10 +3371,6 @@ def create_router(
                 raise RuntimeError('MAX не подтвердил отправку аватара.')
             if (await context.get_data()).get('cartoon_session_id') == session:
                 await context.set_state(PosterStates.waiting_for_avatar_review)
-        except CartoonAvatarStyleError:
-            if (await context.get_data()).get('cartoon_session_id') == session:
-                await context.set_state(PosterStates.waiting_for_avatar_photo)
-                await _reply(event, 'Генератор сделал слишком реалистичный портрет. Отправьте исходное фото ещё раз, чтобы создать мульт-аватар.')
         except Exception:
             logger.exception('Ошибка генерации или отправки мульт-аватара:')
             if (await context.get_data()).get('cartoon_session_id') == session:

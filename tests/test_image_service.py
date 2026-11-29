@@ -1064,7 +1064,7 @@ async def test_cartoon_avatar_uses_one_image_shared_openai_pipeline_and_identity
     assert 'NOT a real photograph' in prompt
     assert service.FACE_ORIENTATION_REQUIREMENT in prompt
     assert service.CARTOON_AVATAR_THEMES[mode] in prompt
-    assert 'postcard_text' not in kwargs and kwargs['require_cartoon_avatar'] is False
+    assert 'postcard_text' not in kwargs
 
 
 async def test_cartoon_avatar_invalid_style_never_calls_openai(monkeypatch):
@@ -1187,39 +1187,30 @@ async def test_mother_avatar_uses_cartoon_style_light_dress_and_natural_proporti
     monkeypatch.setattr(service,'_generate_and_store',generate)
     assert await service.generate_cartoon_avatar(PHOTO_URL,theme)=='https://cdn.example/clean-avatar.png'
     prompt=generate.await_args.kwargs['prompt_override']
-    assert prompt.startswith('MANDATORY VISUAL STYLE: render a clearly stylized 3D cartoon character')
+    assert prompt.startswith('STYLE (ABSOLUTE PRIORITY)')
+    assert 'stylized 3D animated family film in the style of Pixar/Disney' in prompt
     assert 'No photorealistic portrait, live-action look or photo filter' in prompt
     assert 'Exactly ONE visible person' in prompt
     assert 'subtle slimming' in prompt and 'Do not widen her torso' in prompt
     assert 'Keep the cut of the reference dress' in prompt and 'light-colored festive dress' in prompt
     assert 'No jeans, denim, trousers' in prompt and 'IGNORE the clothing' not in prompt
     assert ('balloons' in prompt)==(theme=='theme_mother_bday')
-    assert generate.await_args.kwargs['require_cartoon_avatar'] is True
 
 
 @pytest.mark.parametrize('theme', ['theme_mother', 'theme_mother_bday'])
-@pytest.mark.parametrize('answer,error', [
-    ('CARTOON', None),
-    ('OTHER', service.CartoonAvatarStyleError),
-    ('unexpected', service.ImageGenerationError),
-])
-async def test_mother_avatar_checks_generated_image_before_upload(config, storage, api, theme, answer, error):
-    import json
-
+async def test_mother_avatar_sends_style_with_the_single_image_request(config, storage, api, theme):
     register_generation(api)
-    api.post('https://api.openai.com/v1/chat/completions', payload=correction_response(answer))
-    if error is None:
-        assert PUBLIC_URL.fullmatch(await service.generate_cartoon_avatar(PHOTO_URL, theme))
-        assert storage.uploaded_images == [PNG]
-    else:
-        with pytest.raises(error):
-            await service.generate_cartoon_avatar(PHOTO_URL, theme)
-        storage.put_object.assert_not_called()
-    generation, verification = post_requests(api)
+    assert PUBLIC_URL.fullmatch(await service.generate_cartoon_avatar(PHOTO_URL, theme))
+    generation, = post_requests(api)
     assert str(generation.url) == IMAGE_EDIT_URL
-    content = json.loads(verification.content)['messages'][0]['content']
-    assert 'photoreal 3D render' in content[0]['text']
-    assert content[1]['image_url']['url'] == f'data:image/png;base64,{ENCODED_PNG}'
+    fields = await multipart_fields(generation)
+    prompt = fields['prompt'].get_content()
+    assert 'stylized 3D animated family film in the style of Pixar/Disney' in prompt
+    assert 'Draw the face from scratch in the cartoon style' in prompt
+    assert 'light-colored festive dress' in prompt
+    assert fields['image'].get_payload(decode=True) == PNG
+    assert 'image[]' not in fields
+    assert storage.uploaded_images == [PNG]
 
 
 async def test_cartoon_preview_publishes_separate_watermarked_image_without_overwriting_original(monkeypatch,tmp_path):

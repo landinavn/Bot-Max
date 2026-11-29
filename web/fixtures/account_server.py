@@ -24,16 +24,16 @@ from web_api.privacy_backend import SyntheticWebPrivacy, WebPilotRepository
 from web_api.routes.auth import preauth
 from web_api.schemas import StrictSchema
 from web_api.security import APIError
+from .account_sources import EMAILS, MAX_ACTOR, initialize_sources, prepare_legacy_auth_db
 
 
 TEST_ORIGIN = "http://127.0.0.1:4173"
-PROFILES = {"studio@example.test": "studio", "empty@example.test": "empty"}
-MAX_ACTOR = 8201
+
 
 
 class TestAuth(AuthService):
     async def request_email_code(self, email, *, source, browser_context=None):
-        if email not in PROFILES:
+        if email not in EMAILS:
             raise APIError(422, "invalid_request")
         return await super().request_email_code(email, source=source, browser_context=browser_context)
 
@@ -47,12 +47,12 @@ class MaxFixture(StrictSchema):
     code: str
 
 
-async def make_preview(directory: Path):
+async def make_preview(directory: Path, *, account_data_enabled=True):
     path = directory / "accounts.sqlite3"
     with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE users(user_id INTEGER PRIMARY KEY)")
-        db.execute("INSERT INTO users VALUES (?)", (MAX_ACTOR,))
+        prepare_legacy_auth_db(db)
     await migrate(path)
+    account_data = await initialize_sources(path, directory) if account_data_enabled else None
     repository = WebPilotRepository.initialize(directory / "privacy.sqlite3")
     documents = DocumentRegistry(repository)
     for permission in Permission:
@@ -67,10 +67,11 @@ async def make_preview(directory: Path):
     mail = FakeEmailSender()
     settings = APISettings(database=path, secret=token_bytes(32), environment="test",
                            origin=TEST_ORIGIN, secure_cookies=False, max_linking_enabled=True,
-                           linking_secret=token_bytes(32), web_privacy_enabled=True)
+                           linking_secret=token_bytes(32), web_privacy_enabled=True,
+                           web_account_data_enabled=account_data_enabled)
     auth_settings = AuthSettings(secret=settings.secret, environment="test", resend_interval=5)
     app = create_app(settings, sender=mail, auth_settings=auth_settings,
-                     privacy_backend=SyntheticWebPrivacy(repository))
+                     privacy_backend=SyntheticWebPrivacy(repository), account_data_backend=account_data)
     app.state.auth = TestAuth(path, auth_settings, mail)
 
     def query(sql, args):
@@ -92,15 +93,6 @@ async def make_preview(directory: Path):
                 if message.challenge_id == row[0]:
                     return {"code": re.search(r"Ваш код для входа: ([0-9]{6})", message.body)[1]}
         raise APIError(404, "access_denied")
-
-    @app.get("/__account-test/profile", include_in_schema=False)
-    async def profile(request: Request):
-        account = await current_account(request)
-        row = query("SELECT provider_subject FROM account_identities WHERE account_id=? AND provider='email'",
-                    (account.id,))
-        if row is None or row[0] not in PROFILES:
-            raise APIError(404, "access_denied")
-        return {"profile": PROFILES[row[0]]}
 
     @app.post("/__account-test/max", include_in_schema=False)
     async def fixture_max(body: MaxFixture, request: Request):

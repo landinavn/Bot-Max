@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "./api.ts";
 import type { AccountApi } from "./api.ts";
 import { legalTitles } from "../site.ts";
-import { orderStates, requestLabels, workStates, workTypes } from "./fixtures.ts";
-import type { FixtureData, Order, RequestFixture, Work } from "./fixtures.ts";
+import { requestLabels } from "./fixtures.ts";
+import type { RequestFixture } from "./fixtures.ts";
+import { orderStates, rightSources, unitLabels, workContent, workStates, workTypes } from "./data.ts";
+import type { Entitlements, Order, Product, Right, Work } from "./data.ts";
+import { DataQuery } from "./query.tsx";
 import type { Navigate } from "./preview.tsx";
 
 export function Notice({ children }: { children: React.ReactNode }) {
@@ -21,23 +24,55 @@ export function SectionTitle({ title, link, label, navigate }: { title: string; 
 }
 
 function WorkTile({ work, onOpen }: { work: Work; onOpen: (work: Work) => void }) {
+  const [broken, setBroken] = useState(false);
   return <article className="account-work">
-    {work.cover
-      ? <img className="account-work-cover" src={work.cover} alt="" width="480" height="300" loading="lazy" />
+    {work.kind === "image" && work.content_available && !broken
+      ? <img className="account-work-cover" src={workContent(work.id)} alt="" width="480" height="300" loading="lazy"
+          referrerPolicy="no-referrer" onError={() => setBroken(true)} />
       : <div className="account-work-cover account-work-placeholder" aria-hidden="true">✧</div>}
     <div className="account-work-copy">
       <small>{workTypes[work.type]}</small>
       <h3>{work.title}</h3>
       <Status>{workStates[work.state]}</Status>
-      {work.state === "ready" &&
-        <button className="text-link" onClick={() => onOpen(work)} aria-label={`Открыть работу «${work.title}»`}>Открыть</button>}
+      <button className="text-link" onClick={() => onOpen(work)} aria-label={`Открыть работу «${work.title}»`}>Открыть</button>
     </div>
   </article>;
 }
 
-function WorkDialog({ work, close }: { work: Work; close: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+function WorkMedia({ work }: { work: Work }) {
   const [play, setPlay] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const player = useRef<HTMLMediaElement | null>(null);
+  useEffect(() => {
+    const active = player.current;
+    return () => {
+      if (!active) return;
+      active.pause();
+      active.removeAttribute("src");
+      active.load();
+    };
+  }, [play]);
+  if (!work.content_available || failed) return <Notice>Материал сейчас недоступен.</Notice>;
+  const source = workContent(work.id);
+  if (work.kind === "image") {
+    return <img src={source} alt={`Тестовая иллюстрация «${work.title}»`}
+      referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
+  }
+  if (!play) return <button className="button secondary" onClick={() => setPlay(true)}>
+    {work.kind === "audio" ? "Открыть аудиоплеер" : "Открыть видеоплеер"}
+  </button>;
+  const properties = {
+    ref: (node: HTMLMediaElement | null) => { if (node) player.current = node; },
+    controls: true, preload: "none", src: source, onError: () => setFailed(true),
+  };
+  return work.kind === "audio"
+    ? <audio {...properties} aria-label="Тестовое аудио" />
+    : <video {...properties} aria-label="Тестовое видео" />;
+}
+
+function WorkDialog({ api, preview, close }: { api: AccountApi; preview: Work; close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const load = useCallback(() => api.work(preview.id), [api, preview.id]);
   useEffect(() => {
     const prev = document.activeElement;
     const element = dialog.current;
@@ -49,61 +84,118 @@ function WorkDialog({ work, close }: { work: Work; close: () => void }) {
   }, []);
   return <dialog className="account-dialog" ref={dialog} onClose={close} aria-labelledby="work-title">
     <div className="account-section-title">
-      <h2 id="work-title">{work.title}</h2>
+      <h2 id="work-title">{preview.title}</h2>
       <button type="button" onClick={close} className="text-link">Закрыть просмотр</button>
     </div>
-    <p>Синтетический пример из тестового кабинета.</p>
-    {(work.kind === "image" || !play) && work.cover && <img src={work.cover} alt={`Тестовая иллюстрация «${work.title}»`} />}
-    {work.source && !play && <button className="button secondary" onClick={() => setPlay(true)}>
-      {work.kind === "audio" ? "Открыть аудиоплеер" : "Открыть видеоплеер"}
-    </button>}
-    {play && work.source && (work.kind === "audio"
-      ? <audio aria-label="Тестовое аудио" controls preload="none" src={work.source} />
-      : <video aria-label="Тестовое видео" controls preload="none" src={work.source} poster={work.cover} />)}
+    <DataQuery load={load}>{work => <WorkMedia work={work} />}</DataQuery>
   </dialog>;
 }
 
-export function WorkList({ works, showFilter = false }: { works: readonly Work[]; showFilter?: boolean }) {
-  const [filter, setFilter] = useState("all");
+export function WorkList({ api, works, filtered = false }: { api: AccountApi; works: readonly Work[]; filtered?: boolean }) {
   const [open, setOpen] = useState<Work>();
-  const visible = works.filter(work => filter === "all" || work.type === filter);
   return <>
-    {showFilter && <label className="account-field account-filter">Тип работы
-      <select value={filter} onChange={event => setFilter(event.target.value)}>
-        <option value="all">Все работы</option>
-        {Object.entries(workTypes).map(([key, name]) => <option value={key} key={key}>{name}</option>)}
-      </select>
-    </label>}
-    {visible.length > 0 ? <div className="account-work-grid">
-      {visible.map(work => <WorkTile key={work.id} work={work} onOpen={setOpen} />)}
-    </div> : <Notice>{works.length === 0 ? "В галерее пока нет работ." : "Работ этого типа пока нет."}</Notice>}
-    {open && <WorkDialog work={open} close={() => setOpen(undefined)} />}
+    {works.length > 0 ? <div className="account-work-grid">
+      {works.map(work => <WorkTile key={work.id} work={work} onOpen={setOpen} />)}
+    </div> : <Notice>{filtered ? "Работ этого типа пока нет." : "В галерее пока нет работ."}</Notice>}
+    {open && <WorkDialog api={api} preview={open} close={() => setOpen(undefined)} />}
   </>;
 }
 
-export function OrderList({ orders }: { orders: readonly Order[] }) {
+const orderDetails: Record<Order["state"], string> = {
+  awaiting_payment: "Оплата пока не подтверждена.", paid: "Оплата подтверждена.",
+  queued: "Заказ ожидает начала обработки.", running: "Обработка началась.",
+  ready: "Результат подготовлен.", delivered: "Доставка подтверждена.",
+  needs_review: "Состояние заказа требует ручной сверки.", cancelled: "Заказ отменён.",
+};
+
+function OrderItem({ api, order }: { api: AccountApi; order: Order }) {
+  const [expanded, setExpanded] = useState(false);
+  const load = useCallback(() => api.order(order.id), [api, order.id]);
+  const date = order.created_at ? new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", timeZone: "UTC" })
+    .format(new Date(order.created_at)) : "";
+  return <details className="account-order" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary><span><strong>{order.title}</strong><small>{date}</small></span><Status>{orderStates[order.state]}</Status></summary>
+    {expanded && <div><DataQuery load={load}>{details =>
+      <p>{workTypes[details.product]} · {orderDetails[details.state]}</p>}</DataQuery></div>}
+  </details>;
+}
+
+export function OrderList({ api, orders }: { api: AccountApi; orders: readonly Order[] }) {
   if (!orders.length) return <Notice>В кабинете пока нет заказов.</Notice>;
   return <div className="account-orders">
-    {orders.map(order =>
-      <details key={order.id} className="account-order">
-        <summary><span><strong>{order.title}</strong><small>{order.id} · {order.date}</small></span><Status>{orderStates[order.state]}</Status></summary>
-        <div><p>{workTypes[order.product]} · {order.detail}</p></div>
-      </details>
+    {orders.map(order => <OrderItem key={order.id} api={api} order={order} />)}
+  </div>;
+}
+
+function RightsGrid({ rights }: { rights: Right[] }) {
+  if (!rights.length) return <Notice>Права на генерации пока отсутствуют.</Notice>;
+  return <div className="account-grants">
+    {rights.map((right, index) =>
+      <article key={index} className="account-card account-grant">
+        <p>{rightSources[right.source]}</p>
+        <strong>{right.available ?? "—"}</strong>
+        <h3>{unitLabels[right.unit]}</h3>
+        <small>{right.products.map(product => workTypes[product]).join(" · ")}</small>
+        {!!right.reserved && <small>Резерв: {right.reserved}</small>}
+        {right.state === "needs_review" && <small>Требуется сверка. Доступный остаток не подтверждён.</small>}
+        {right.state === "reference_only" && <small>Справочно для MAX</small>}
+      </article>
     )}
   </div>;
 }
 
-export function Grants({ grants }: { grants: FixtureData["grants"] }) {
-  if (grants === null) return <Notice>Данные о правах недоступны.</Notice>;
-  return <div className="account-grants">
-    {grants.map(grant =>
-      <article key={grant.kind} className="account-card account-grant">
-        <p>{grant.label}</p>
-        <strong>{grant.quantity}</strong>
-        <h3>{grant.unit}</h3>
-        <small>{grant.note}</small>
-      </article>
-    )}
+export function Grants({ entitlements, showMax = false }: { entitlements: Entitlements; showMax?: boolean }) {
+  const { rights, max_reference: max } = entitlements;
+  return <>
+    <RightsGrid rights={rights} />
+    {showMax && max && <section className="account-stack" aria-label="Справка по правам MAX">
+      <h2>MAX · справочно</h2>
+      <Notice>Права MAX показаны отдельно. Бесплатное право {max.trial_granted ? "выдавалось" : "не выдавалось"}.</Notice>
+      <RightsGrid rights={max.rights} />
+    </section>}
+  </>;
+}
+
+function Pager({ back, next }: { back?: () => void; next?: () => void }) {
+  if (!back && !next) return null;
+  return <div className="account-actions">
+    {back && <button type="button" className="button secondary" onClick={back}>Предыдущая страница</button>}
+    {next && <button type="button" className="button secondary" onClick={next}>Следующая страница</button>}
+  </div>;
+}
+
+export function OrdersPanel({ api }: { api: AccountApi }) {
+  const [pages, setPages] = useState<string[]>([]);
+  const cursor = pages.at(-1);
+  const load = useCallback(() => api.orders(cursor), [api, cursor]);
+  return <DataQuery load={load}>{page => <div className="account-stack">
+    <OrderList api={api} orders={page.items} />
+    <Pager back={cursor ? () => setPages(pages.slice(0, -1)) : undefined}
+      next={page.next_cursor ? () => setPages([...pages, page.next_cursor!]) : undefined} />
+  </div>}</DataQuery>;
+}
+
+export function WorksPanel({ api }: { api: AccountApi }) {
+  const [pages, setPages] = useState<string[]>([]);
+  const [product, setProduct] = useState<Product>();
+  const cursor = pages.at(-1);
+  const load = useCallback(() => api.works(cursor, product), [api, cursor, product]);
+  return <div className="account-stack">
+    <Notice>В галерее видны работы с подтверждённой связью с заказом. У части прежних работ такой связи нет.</Notice>
+    <label className="account-field account-filter">Тип работы
+      <select value={product ?? ""} onChange={event => {
+        setProduct(event.target.value as Product || undefined);
+        setPages([]);
+      }}>
+        <option value="">Все работы</option>
+        {Object.entries(workTypes).map(([key, name]) => <option value={key} key={key}>{name}</option>)}
+      </select>
+    </label>
+    <DataQuery load={load}>{page => <>
+      <WorkList api={api} works={page.items} filtered={Boolean(product)} />
+      <Pager back={cursor ? () => setPages(pages.slice(0, -1)) : undefined}
+        next={page.next_cursor ? () => setPages([...pages, page.next_cursor!]) : undefined} />
+    </>}</DataQuery>
   </div>;
 }
 
@@ -112,8 +204,8 @@ const requestStates = {
   retained_exception: "Есть основание для сохранения", external_pending: "Ожидает внешней проверки",
 } as const;
 
-export function DataRequests({ api, works, ordersCount, requests, add }: {
-  api: AccountApi; works: readonly Work[]; ordersCount: number;
+export function DataRequests({ api, works, requests, add }: {
+  api: AccountApi; works: readonly Work[];
   requests: readonly RequestFixture[]; add: (request: RequestFixture) => void;
 }) {
   const [kind, setKind] = useState<RequestFixture["kind"]>("information");
@@ -138,7 +230,7 @@ export function DataRequests({ api, works, ordersCount, requests, add }: {
       <summary>Какие сведения есть в этом TEST-кабинете</summary>
       <ul>
         <li>Тестовая учётная запись Web и её настройки разрешений.</li>
-        <li>Работы и заказы в фикстуре — {works.length} и {ordersCount}.</li>
+        <li>Сведения о подтверждённых работах и заказах из TEST-сервера.</li>
         <li>История тестовых запросов в этой вкладке.</li>
       </ul>
     </details>

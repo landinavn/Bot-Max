@@ -25,7 +25,9 @@ async function nav(label) {
   if (await getButton("Меню кабинета").isVisible()) await getButton("Меню кабинета").click();
   await page.getByRole("navigation", { name: "Личный кабинет" }).getByRole("link", { name: label, exact: true }).click();
 }
-async function signIn(email, { wrongCode = false } = {}) {
+async function signIn(email, { wrongCode = false } = {}, pageForLogin = page) {
+  const page = pageForLogin;
+  const getButton = name => page.getByRole("button", { name, exact: true });
   await page.getByLabel("Тестовый email").selectOption(email);
   await getButton("Получить код").click();
   await page.getByLabel("Шестизначный код").waitFor();
@@ -34,12 +36,12 @@ async function signIn(email, { wrongCode = false } = {}) {
     const correct = await page.locator("#test-code-output").textContent();
     await page.getByLabel("Шестизначный код").fill(correct === "654321" ? "123456" : "654321");
     await getButton("Войти").click();
-    await text("Код неверный или больше не действует.");
+    await page.getByText("Код неверный или больше не действует.").waitFor();
   }
   await getButton("Вставить код").click();
   await getButton("Войти").click();
   await page.getByRole("heading", { name: "Личный кабинет", exact: true }).waitFor();
-  await text("Ваши подарки и творческие работы");
+  await page.getByText("Ваши подарки и творческие работы").waitFor();
 }
 async function actionFor(name, action) {
   await getButton("Документ · " + name).click();
@@ -75,6 +77,7 @@ try {
 
   await nav("Мои работы");
   await page.getByLabel("Тип работы").selectOption("songs");
+  await getButton("Открыть работу «Мелодия для близких»").waitFor();
   assert.equal(await page.locator(".account-work").count(), 1);
   await getButton("Открыть работу «Мелодия для близких»").click();
   assert.equal(await page.locator("audio[src]").count(), 0);
@@ -98,14 +101,17 @@ try {
   await page.keyboard.press("Escape");
 
   await nav("Мои заказы");
-  assert.equal(await page.locator(".account-order").count(), 8);
+  await page.locator(".account-order").first().waitFor();
+  assert.equal(await page.locator(".account-order").count(), 10);
   for (const state of ["Ожидает оплаты", "Оплачен", "Ожидает генерации", "Выполняется", "Готов", "Доставлен", "Требует сверки", "Отменён"]) {
-    assert.equal(await page.getByText(state, { exact: true }).count(), 1);
+    assert.ok(await page.getByText(state, { exact: true }).count() > 0);
   }
-  await page.getByText(/TEST-105/).click();
+  await page.locator(".account-order summary").getByText("Бумажная история").click();
   await text("требует ручной сверки");
   await nav("Баланс и права");
-  assert.equal(await page.locator(".account-grant").count(), 3);
+  await page.locator(".account-grant").first().waitFor();
+  assert.equal(await page.locator(".account-grant").count(), 4);
+  await text("Доступный остаток не подтверждён.");
 
   await nav("Привязка MAX");
   await getButton("Получить код привязки").click();
@@ -118,6 +124,8 @@ try {
   await getButton("Подтвердить в TEST MAX").click();
   await getButton("Подтвердить в Web").click();
   await text("Профиль MAX связан");
+  await nav("Баланс и права");
+  await page.getByRole("region", { name: "Справка по правам MAX" }).getByText("Происхождение остатка неизвестно").waitFor();
 
   await nav("Конфиденциальность");
   const marketing = "Рекламные уведомления", analytics = "Аналитика браузера";
@@ -185,11 +193,11 @@ try {
   const record = request => { if (request.method() === "POST") writes.push(request.url()); };
   page.on("request", record);
   await page.getByLabel("Что вы хотите запросить?").selectOption("work");
-  await page.getByLabel("Работа", { exact: true }).selectOption("work-1");
+  await page.getByLabel("Работа", { exact: true }).selectOption({ label: "Тёплые слова" });
   assert.equal(await getButton("Добавить тестовый запрос").isDisabled(), true);
   await page.getByLabel("Подтверждаю тестовое действие").check();
   await getButton("Добавить тестовый запрос").click();
-  await text("Тестовый запрос TEST-DATA-03 добавлен.");
+  await text("Тестовый запрос TEST-DATA-01 добавлен.");
   await getButton("Посмотреть справку о запросах данных").click();
   await page.waitForFunction(() => [...document.querySelectorAll('[role="status"]')].length >= 2);
   assert.deepEqual(writes, [], "the request form cannot call a real mutation");
@@ -226,15 +234,59 @@ try {
     }
   }
 
-  await nav("Настройки");
-  await getButton("Выйти из аккаунта").click();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByLabel("Тип работы").selectOption("songs");
+  await getButton("Открыть работу «Мелодия для близких»").click();
+  await getButton("Открыть аудиоплеер").click();
+  const playing = page.locator("audio");
+  await playing.evaluate(audio => audio.play());
+  const originalAudio = await playing.getAttribute("src");
+  assert.match(originalAudio, /^\/api\/v1\/account\/works\/[a-f0-9-]+\/content$/);
+  assert.equal((await page.request.get(base + originalAudio, { headers: { Range: "bytes=0-7" } })).status(), 206);
+  assert.notEqual((await page.request.get(base + "/fixtures/media-private/test-tone.mp3")).headers()["content-type"], "audio/mpeg");
+
+  const delayedTab = await context.newPage();
+  let releaseResponse, capturedResponse;
+  const release = new Promise(resolve => { releaseResponse = resolve; });
+  const captured = new Promise(resolve => { capturedResponse = resolve; });
+  await delayedTab.route("**/api/v1/account/works", async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    assert.ok((await response.json()).items.some(work => work.title === "Тёплые слова"));
+    capturedResponse();
+    await release;
+    await route.fulfill({ response }).catch(() => {});
+  }, { times: 1 });
+  await delayedTab.goto(base + "/account/works");
+  await captured;
+  const otherTab = await context.newPage();
+  await otherTab.goto(base + "/account/settings");
+  await otherTab.getByRole("button", { name: "Выйти из аккаунта" }).click();
+  await otherTab.getByRole("heading", { name: "Войти в личный кабинет" }).waitFor();
   await page.getByRole("heading", { name: "Войти в личный кабинет" }).waitFor();
+  assert.equal(await page.locator("audio[src], video[src], img[src*='/account/works/']").count(), 0);
   assert.equal(await context.cookies().then(cookies => cookies.some(cookie => cookie.name === "wish_dev_session")), false);
+  await signIn("guest@example.test", {}, otherTab);
+  await otherTab.getByText("Гостевая открытка").first().waitFor();
+  releaseResponse();
+  await delayedTab.getByRole("heading", { name: "Войти в личный кабинет" }).waitFor();
+  assert.equal(await delayedTab.getByText("Тёплые слова", { exact: true }).count(), 0);
+  assert.equal((await otherTab.request.get(base + originalAudio)).status(), 404);
+  await delayedTab.close();
+  await otherTab.getByRole("navigation", { name: "Личный кабинет" })
+    .getByRole("link", { name: "Настройки", exact: true }).click();
+  await otherTab.getByRole("button", { name: "Выйти из аккаунта" }).click();
+  await otherTab.getByRole("heading", { name: "Войти в личный кабинет" }).waitFor();
+  await otherTab.close();
+
   await signIn("empty@example.test");
   await text("В галерее пока нет работ.");
+  await deny("**/api/v1/account/entitlements", "account_data_unavailable", 503);
   await nav("Баланс и права");
-  await text("Данные о правах недоступны.");
+  await text("Данные кабинета недоступны.");
   assert.equal(await page.locator(".account-grant").count(), 0);
+  await getButton("Повторить загрузку").click();
+  await text("Права на генерации пока отсутствуют.");
   await nav("Мои данные");
   await text("Запросов пока нет.");
   await nav("Привязка MAX");
@@ -249,7 +301,7 @@ try {
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
   assert.deepEqual(exceptions, []);
   assert.deepEqual(external, []);
-  console.log("PASS: email OTP, cookie/CSRF, session isolation, two-sided MAX, eight Privacy routes, dry-run UI, media, legal noindex and 1440/768/390 layouts.");
+  console.log("PASS: account-data routes, protected media, multi-tab isolation, OTP, MAX, Privacy, legal noindex and 1440/768/390 layouts.");
 } finally {
   await browser.close();
 }

@@ -345,7 +345,7 @@ test("static build excludes account TEST content, endpoints and legal links", ()
   const app = fs.readdirSync("dist/assets").filter(name => name.endsWith(".js"));
   for (const file of app) {
     const text = fs.readFileSync(path.join("dist/assets", file), "utf8");
-    assert.doesNotMatch(text, /__account-test|example\.test|\/fixtures\/media|TEST-DATA-|Подтвердить в TEST MAX/);
+    assert.doesNotMatch(text, /__account-test|example\.test|\/fixtures\/media|TEST-DATA-|Гостевая открытка|guest\.test|Подтвердить в TEST MAX/);
   }
   assert.equal(fs.existsSync("dist/fixtures"), false);
 });

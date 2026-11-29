@@ -46,6 +46,14 @@ export interface History { events: Receipt[]; next_before: string | null }
 export interface DeletionInfo { available: false; message: string }
 
 const messages: Record<string, string> = {
+  terms_required: "Сначала подтвердите условия тестовой покупки.",
+  trial_unavailable: "Для этого аккаунта пробное право недоступно.",
+  insufficient_image_credits: "Нет доступных генераций. Выберите пакет или проверьте пробное право.",
+  generation_busy: "Тестовый генератор занят. Повторите запрос чуть позже.",
+  checkout_expired: "Срок тестовой оплаты истёк. Создайте новый заказ.",
+  payment_response_unknown: "Ответ симулятора потерян. Проверьте статус этого заказа.",
+  payment_conflict: "Заказ уже обработан или условия оплаты изменились. Проверьте его статус.",
+  idempotency_conflict: "Этот запрос уже связан с другим выбором. Обновите страницу.",
   unauthenticated: "Сессия закончилась. Войдите снова.",
   stale_session: "Аккаунт изменился. Войдите снова.",
   invalid_code: "Код неверный или больше не действует.",
@@ -143,7 +151,10 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
         if (protectedRequest) await ensureAccount();
       }
       const result = await sameOrigin<T>(path, signal, body, token);
-      if (protectedRequest && body === undefined && path !== prefix + "/me") await ensureAccount();
+      if (protectedRequest && path !== prefix + "/me" &&
+          (body === undefined || path.startsWith(prefix + "/commerce/") || path.startsWith("/__account-test/payments/"))) {
+        await ensureAccount();
+      }
       if (signal.aborted) throw new ApiError("unavailable");
       return result;
     } catch (error) {
@@ -165,6 +176,10 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
   }
   return {
     clear, me,
+    commerceGet: <T,>(path: string) => get<T>("/commerce" + path),
+    commercePost: <T,>(path: string, body: object) => post<T>("/commerce" + path, body),
+    fixturePayment: <T,>(id: string, token: string, scenario: string) =>
+      request<T>("/__account-test/payments/" + encodeURIComponent(id), { token, scenario }),
     requestCode: (email: string) => request<EmailChallenge>(prefix + "/auth/email/request", { email }, false),
     async verify(challenge_id: string, code: string) {
       const signal = session.signal;

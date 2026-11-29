@@ -23,6 +23,8 @@ class APISettings:
     linking_secret: bytes | None = field(default=None,repr=False)
     web_privacy_enabled: bool = False
     web_account_data_enabled: bool = False
+    web_commerce_enabled: bool = False
+    web_postcard_generation_enabled: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
@@ -33,6 +35,8 @@ class APISettings:
             raise ValueError('Web Privacy flag must be boolean')
         if type(self.web_account_data_enabled) is not bool:
             raise ValueError('Account data flag must be boolean')
+        if type(self.web_commerce_enabled) is not bool or type(self.web_postcard_generation_enabled) is not bool:
+            raise ValueError('Commerce and generation flags must be boolean')
         if self.max_linking_enabled:
             from account_linking.settings import LinkingSettings
             LinkingSettings(secret=self.linking_secret)
@@ -80,4 +84,6 @@ class APISettings:
             max_linking_enabled=os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true',
             linking_secret=os.environ['ACCOUNT_LINKING_SECRET'].encode() if os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true' else None,
             web_privacy_enabled=os.getenv('WEB_PRIVACY_ENABLED', 'false') == 'true',
-            web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true')
+            web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true',
+            web_commerce_enabled=os.getenv('WEB_COMMERCE_ENABLED', 'false') == 'true',
+            web_postcard_generation_enabled=os.getenv('WEB_POSTCARD_GENERATION_ENABLED', 'false') == 'true')

@@ -97,7 +97,7 @@ class Boundary:
 
 
 def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=None, clock=time.time,
-               privacy_backend=None, account_data_backend=None):
+               privacy_backend=None, account_data_backend=None, commerce_backend=None):
     settings=settings or APISettings.from_env()
     if account_data_backend is not None:
         from .account_data.service import SyntheticAccountData
@@ -106,6 +106,13 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 or type(account_data_backend) is not SyntheticAccountData
                 or settings.database != account_data_backend.snapshot.path):
             raise ValueError('Only an explicitly enabled TEST account data backend may be injected.')
+    if commerce_backend is not None:
+        from .commerce.service import SyntheticCommerce
+
+        if (settings.environment != 'test' or not settings.web_commerce_enabled
+                or not settings.web_privacy_enabled or type(commerce_backend) is not SyntheticCommerce
+                or account_data_backend is not commerce_backend.data or privacy_backend is not commerce_backend.web_privacy):
+            raise ValueError('Only explicitly enabled and co-located TEST commerce authorities may be injected.')
     if sender is None:
         from auth.smtp import SMTPEmailSender, SMTPSettings
         sender=SMTPEmailSender(SMTPSettings.from_env())
@@ -173,6 +180,13 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
         app.state.account_data = account_data_backend
         app.include_router(account_data.router)
+    if commerce_backend is not None:
+        from .routes import commerce
+
+        app.state.commerce = commerce_backend
+        app.include_router(commerce.router)
+        if settings.web_postcard_generation_enabled:
+            app.include_router(commerce.generation)
     def contract():
         if app.openapi_schema is not None:
             return app.openapi_schema
@@ -187,9 +201,9 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 if method=='post':
                     operation.setdefault('parameters',[]).append({'name':'Origin','in':'header','required':True,
                         'schema':{'type':'string'},'description':'Exact configured origin; absent Origin is rejected.'})
-                    session=path.endswith('/logout') or path.endswith('/logout-all') or path.startswith('/api/v1/account/')
+                    session=path.endswith('/logout') or path.endswith('/logout-all') or path.startswith(('/api/v1/account/', '/api/v1/commerce/'))
                     operation['security']=[{'sessionCookie' if session else 'preauthCookie':[], 'csrfHeader':[]}]
-                elif path=='/api/v1/me' or path.startswith('/api/v1/account/'):
+                elif path=='/api/v1/me' or path.startswith(('/api/v1/account/', '/api/v1/commerce/')):
                     operation['security']=[{'sessionCookie':[]}]
         app.openapi_schema=schema
         return schema

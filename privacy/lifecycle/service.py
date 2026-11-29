@@ -37,12 +37,13 @@ _RESULTS = {
 
 class LifecycleService:
     def __init__(self, repository, witness, expected_checkpoint, inventory, *,
-                 operators=(), policy=PROPOSED, clock=None):
+                 operators=(), policy=PROPOSED, clock=None, inventory_provider=None):
         if (type(repository) is not SyntheticLifecycleRepository
                 or type(witness) is not SyntheticWitnessRepository
                 or repository.path.parent == witness.path.parent
                 or not isinstance(expected_checkpoint, Checkpoint)
                 or type(inventory) is not TestInventory
+                or (inventory_provider is not None and not callable(inventory_provider))
                 or (policy is not None and not isinstance(policy, Policy))
                 or not isinstance(operators, tuple)
                 or any(not isinstance(operator, Operator) for operator in operators)
@@ -51,10 +52,20 @@ class LifecycleService:
         self._repository = repository
         self._witness = witness
         self._checkpoint = expected_checkpoint
-        self._inventory = inventory
+        self._base_inventory = inventory
+        self._inventory_provider = inventory_provider
         self._operators = frozenset(operators)
         self._policy = policy
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    @property
+    def _inventory(self):
+        if self._inventory_provider is None:
+            return self._base_inventory
+        inventory = self._inventory_provider()
+        if type(inventory) is not TestInventory:
+            raise RegistryUnavailable('TEST inventory is unavailable.')
+        return inventory
 
     async def submit(self, actor, selection, command_key):
         subject = authenticated(actor)
@@ -285,7 +296,9 @@ class LifecycleService:
         selection = Selection(Kind.INFORMATION, Scope.MATERIAL, material_ref)
 
         def job():
-            view = self._recover(self._inventory)
+            # The witness evaluates holds and tombstones independently for each ref.
+            # A private stream only asks about its one confirmed owner/material binding.
+            view = self._recover(TestInventory(self._inventory.select(subject, selection)))
             view.available.select(subject, selection)
             return material_ref not in view.held
 

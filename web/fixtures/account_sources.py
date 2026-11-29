@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
+import json
 from pathlib import Path
 from secrets import token_bytes
 import shutil
@@ -17,9 +18,10 @@ from media_registry import registry_connection
 from privacy.lifecycle.inventory import TestInventory
 from privacy.lifecycle.models import Category, Material, Operator, Role, Store
 from privacy.lifecycle.policies import PROPOSED, PolicyStatus
-from privacy.lifecycle.repository import SyntheticLifecycleRepository, SyntheticWitnessRepository
+from privacy.lifecycle.repository import Checkpoint, SyntheticLifecycleRepository, SyntheticWitnessRepository
 from privacy.lifecycle.service import LifecycleService
 from privacy.models import Actor
+from privacy.errors import RegistryUnavailable
 from web_api.account_data.media import MIME, SyntheticMedia
 from web_api.account_data.repository import SNAPSHOT_VERSION
 from web_api.account_data.service import SyntheticAccountData
@@ -75,7 +77,6 @@ class Seed:
     def __init__(self, db, media, registry, subjects):
         self.db, self.media, self.registry = db, media, registry
         self.subjects = subjects
-        self.materials = []
         self.positions = {'studio': 0, 'guest': 0}
         for table, columns in _SOURCE_COLUMNS.items():
             db.execute(f'''CREATE TABLE {table} (
@@ -117,8 +118,6 @@ class Seed:
                                    digest.hexdigest(), path.stat().st_size, MIME[kind], 'ready', 1, 'order'))
         self.db.execute('INSERT INTO account_data_works VALUES (?,?,?,?,?,?,?,?,?,?)',
                         (public, owner, order, self.positions[profile], product, title, state, kind, STAMP, asset))
-        if asset:
-            self.materials.append(Material(public, Actor.from_web(owner).subject, Category(kind), Store.PRIVATE_MEDIA))
 
 
 def populate(seed):
@@ -193,10 +192,37 @@ async def initialize_sources(path, directory):
     primary, independent = directory / 'lifecycle', directory / 'independent'
     primary.mkdir(mode=0o700)
     independent.mkdir(mode=0o700)
-    lifecycle_repo = SyntheticLifecycleRepository.initialize(primary / 'lifecycle.sqlite3')
+    SyntheticLifecycleRepository.initialize(primary / 'lifecycle.sqlite3')
     witness = SyntheticWitnessRepository.initialize(independent / 'witness.sqlite3')
+    checkpoint = witness.checkpoint()
+    (independent / 'checkpoint.json').write_text(json.dumps([checkpoint.identity, checkpoint.sequence]))
+    return open_sources(path, directory)
+
+
+def inventory(path):
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            works = db.execute('SELECT public_id,account_id,kind FROM account_data_works WHERE asset_id IS NOT NULL LIMIT 129').fetchall()
+            inputs = []
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='web_postcards'").fetchone():
+                inputs = db.execute("SELECT material_id,owner,'image' FROM web_postcards LIMIT 129").fetchall()
+    except sqlite3.Error:
+        raise RegistryUnavailable('TEST inventory store is unavailable.') from None
+    return TestInventory(tuple(
+        Material(ref, Actor.from_web(owner).subject, Category(kind), Store.PRIVATE_MEDIA)
+        for ref, owner, kind in (*works, *inputs)
+    ))
+
+
+def open_sources(path, directory):
+    primary, independent = directory / 'lifecycle', directory / 'independent'
+    checkpoint = Checkpoint(*json.loads((independent / 'checkpoint.json').read_text()))
+    lifecycle_repo = SyntheticLifecycleRepository(primary / 'lifecycle.sqlite3')
+    witness = SyntheticWitnessRepository(independent / 'witness.sqlite3')
+    witness.checkpoint(checkpoint)
     active = replace(PROPOSED, version='TEST-account-data', status=PolicyStatus.ACTIVE, environment='TEST')
-    lifecycle = LifecycleService(lifecycle_repo, witness, witness.checkpoint(),
-                                 TestInventory(tuple(seed.materials)), policy=active,
-                                 operators=tuple(Operator(str(uuid4()), role) for role in Role))
-    return SyntheticAccountData(path, token_bytes(32), SyntheticMedia(media, registry_path, lifecycle))
+    lifecycle = LifecycleService(lifecycle_repo, witness, checkpoint, TestInventory(()), policy=active,
+                                 operators=tuple(Operator(str(uuid4()), role) for role in Role),
+                                 inventory_provider=lambda: inventory(path))
+    return SyntheticAccountData(path, token_bytes(32),
+                                SyntheticMedia(directory / 'private', directory / 'media.sqlite3', lifecycle))

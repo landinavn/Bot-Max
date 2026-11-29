@@ -252,7 +252,7 @@ async def test_media_stream_stops_at_next_chunk_after_revocation(tmp_path):
     path = tmp_path / 'synthetic.bin'
     path.write_bytes(b'x' * (2 * CHUNK + 1))
     info = path.stat()
-    asset = Asset(path, 'audio', info.st_size, version(info))
+    asset = Asset(path, 'audio', info.st_size, version(info), 'TEST')
     allowed = True
 
     async def authorized():

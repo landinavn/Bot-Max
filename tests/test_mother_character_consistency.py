@@ -42,7 +42,7 @@ def test_new_prompts_preserve_master_style_and_do_not_impose_grandmother_traits(
         for prompt in (frame_prompt,motion_prompt):
             assert 'APPROVED character master' in prompt and 'ONLY visual identity authority' in prompt
             assert 'cream cardigan' not in prompt and 'pearl earrings' not in prompt and 'grey or natural hair' not in prompt
-            assert 'exact hair color' in prompt and 'realism and facial proportions' in prompt
+            assert 'exact hair color' in prompt and 'level of cartoon stylization exactly' in prompt
             assert 'Exactly ONE visible person' in prompt and 'No guests, children, background figures' in prompt
             assert 'Never enlarge her body' in prompt and 'no more than 60% of frame height' in prompt
             assert 'light-colored festive dress' in prompt and 'No jeans, denim, trousers' in prompt

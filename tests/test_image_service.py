@@ -1182,11 +1182,13 @@ async def test_cartoon_themes_use_exact_identity_and_background(monkeypatch,them
 
 
 @pytest.mark.parametrize('theme', ['theme_mother', 'theme_mother_bday'])
-async def test_mother_avatar_uses_light_dress_and_natural_proportions(monkeypatch, theme):
+async def test_mother_avatar_uses_cartoon_style_light_dress_and_natural_proportions(monkeypatch, theme):
     generate=AsyncMock(return_value=['https://cdn.example/clean-avatar.png'])
     monkeypatch.setattr(service,'_generate_and_store',generate)
     assert await service.generate_cartoon_avatar(PHOTO_URL,theme)=='https://cdn.example/clean-avatar.png'
     prompt=generate.await_args.kwargs['prompt_override']
+    assert prompt.startswith('MANDATORY VISUAL STYLE: render a clearly stylized 3D cartoon character')
+    assert 'No photorealistic portrait, live-action look or photo filter' in prompt
     assert 'Exactly ONE visible person' in prompt
     assert 'subtle slimming' in prompt and 'Do not widen her torso' in prompt
     assert 'Keep the cut of the reference dress' in prompt and 'light-colored festive dress' in prompt

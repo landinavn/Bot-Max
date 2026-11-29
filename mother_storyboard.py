@@ -32,8 +32,11 @@ SCENE_WARDROBE = (
     + NO_CASUAL_CLOTHES
 )
 AVATAR_PROMPT = (
-    SINGLE_CHARACTER
-    + 'Create a softly stylized 3D animated portrait. Preserve her recognizable face, real age, '
+    'MANDATORY VISUAL STYLE: render a clearly stylized 3D cartoon character from an animated family film. '
+    'Use sculpted forms, simplified skin textures and soft animated shading. The reference photo supplies '
+    'her likeness and visible outfit details only. No photorealistic portrait, live-action look or photo filter. '
+    + SINGLE_CHARACTER
+    + 'Preserve her recognizable face, real age, '
     'natural eye size, skin tone, exact hair color and hairstyle. Keep believable adult proportions, '
     'with only a subtle slimming of her body silhouette relative to the original photo. '
     'Do not widen her torso or limbs, round her face, exaggerate her figure, or make her younger. '
@@ -50,7 +53,7 @@ BIRTHDAY_DECOR = (
 
 FRAME_IDENTITY = (
     'The supplied image is the APPROVED character master and the ONLY visual identity authority. '
-    'Match its exact style, realism and facial proportions. Copy her face shape, eyes, nose, lips, '
+    'Match its rendering style and level of cartoon stylization exactly. Copy her face shape, eyes, nose, lips, '
     'skin tone and visible age. Preserve her exact hair color, length, hairline, part and hairstyle. '
     'Lighting changes must never change the apparent color of her hair or dress. '
     'Use a natural, subtly streamlined silhouette relative to the source. If the approved figure is '
@@ -60,7 +63,7 @@ FRAME_IDENTITY = (
 )
 VIDEO_IDENTITY = (
     'The supplied first frame was built from the APPROVED character master and is the ONLY visual '
-    'identity authority for this shot. Match its exact style, realism and facial proportions. '
+    'identity authority for this shot. Match its rendering style and level of cartoon stylization exactly. '
     'Keep her face shape, eyes, nose, lips, skin tone, visible age, exact hair color, hairline, '
     'part, length and hairstyle identical from the first frame to the last. '
     'Never enlarge her body, warp her face or change the color, cut, neckline, sleeves or fabric '

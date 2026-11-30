@@ -1,3 +1,6 @@
+/* Keep the top menu in flow while editing, reading or using keyboard focus. */
+body:has(.account-preview, .account-login, .account-legal, .private-page) .header { position: relative; }
+
 .account-preview, .account-login, .account-legal {
   --account-surface: #fffdf9;
   --account-border: #e8d8d2;
@@ -77,7 +80,7 @@
 .account-banner span { color: #664455; }
 .account-sidebar {
   position: sticky;
-  top: 100px;
+  top: 16px;
   min-width: 0;
   padding: 13px;
   border: 1px solid var(--account-border);
@@ -150,9 +153,10 @@
 .account-preview p.account-error, .account-login p.account-error { background: #fae4e0; color: #7a2437; }
 .account-confirm { display: grid; justify-items: start; gap: 10px; border-left: 3px solid var(--gold); padding: 8px 11px; min-width: 0; background: #fcf3ec; width: 100%; }
 .account-link-code { display: block; font-family: ui-monospace, monospace; font-size: clamp(.91rem, 2vw, 1.14rem); font-weight: 700; overflow-wrap: anywhere; }
-.account-preferences { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.account-pref { display: grid; gap: 8px; align-content: start; }
-.account-pref h2 { font-size: clamp(1.25rem, 2.2vw, 1.82rem); }
+.account-preferences { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.account-pref { display: grid; gap: 5px 12px; align-content: start; padding: 10px 12px; }
+.account-pref h2 { font-family: inherit; font-weight: 650; font-size: 1rem; line-height: 1.35; }
+.account-pref .text-link { min-height: 44px; }
 .account-doc { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; padding: 14px; background: #fcf3ef; border-radius: 10px; }
 .account-line { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 9px 14px; padding-block: 8px; border-top: 1px solid var(--account-border); }
 .account-definition { margin: 0; }

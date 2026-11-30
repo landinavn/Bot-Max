@@ -161,6 +161,35 @@ async def test_catalogue_and_checkout_require_session_origin_csrf_and_exact_inpu
         error(await c.post(ROOT + '/checkout', headers=headers, json={**body, 'package': 'three'}), 409, 'idempotency_conflict')
 
 
+async def test_concurrent_checkout_waits_for_the_first_link_attempt(app, monkeypatch):
+    async with client(app) as c:
+        _, headers = await login(c, app, 'empty@example.test')
+        await positive_terms(c, headers)
+        entered, release = asyncio.Event(), asyncio.Event()
+        requests = []
+
+        async def respond(url):
+            requests.append(url)
+            entered.set()
+            await release.wait()
+            return 200, 'https://fixture.payform.invalid/payment/double-click'
+
+        monkeypatch.setattr(app.state.payment_scope.web.transport, 'respond', respond)
+        key = str(uuid4())
+        first = asyncio.create_task(package(c, headers, key=key))
+        await asyncio.wait_for(entered.wait(), 3)
+        second = asyncio.create_task(package(c, headers, key=key))
+        try:
+            done, _ = await asyncio.wait({second}, timeout=.25)
+            assert not done
+        finally:
+            release.set()
+            a, b = await asyncio.gather(first, second)
+        assert a == b and a['state'] == 'pending'
+        assert a['payment_url'].endswith('/double-click')
+        assert len(requests) == 1
+
+
 async def test_payment_signature_receipt_binding_replay_and_checkout_ownership(app):
     async with client(app) as c, client(app) as x:
         owner, headers = await login(c, app, 'empty@example.test')

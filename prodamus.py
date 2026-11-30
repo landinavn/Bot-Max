@@ -163,6 +163,78 @@ def _kopecks(value) -> int:
         raise ValueError("Некорректная сумма.") from exc
 
 
+def validate_saved_payment(data: dict, order: dict, form_host: str) -> None:
+    """Validate the payment against an already resolved MAX order."""
+    order_id = order["order_id"]
+    if str(data.get("currency", "rub")).lower() != "rub":
+        raise ValueError("Валюта не соответствует заказу.")
+    if _kopecks(data.get("sum", data.get("amount"))) != order["amount_kopecks"]:
+        raise ValueError("Сумма не соответствует заказу.")
+    if "domain" in data:
+        incoming_domain = str(data["domain"]).removeprefix("https://").rstrip("/").lower()
+        if incoming_domain != form_host:
+            raise ValueError("Платёжная форма не соответствует заказу.")
+    products = data.get("products")
+    if not isinstance(products, list) or len(products) != 1 or not isinstance(products[0], dict):
+        raise ValueError("Некорректный состав заказа.")
+    product = products[0]
+    if (
+        unescape(str(product.get("name", ""))) != order["product_name"]
+        or _kopecks(product.get("price")) != order["amount_kopecks"]
+        or str(product.get("quantity")) not in ("1", "1.0", "1.00")
+    ):
+        raise ValueError("Товар не соответствует заказу.")
+    if "_param_user_id" in data and str(data["_param_user_id"]) != str(order["user_id"]):
+        raise ValueError("Пользователь не соответствует заказу.")
+    if "_param_credits" in data and str(data["_param_credits"]) != str(order["credits"]):
+        raise ValueError("Пакет не соответствует заказу.")
+    package_id = order["package_id"] or f"package_{order['credits']}"
+    if "_param_package_id" in data and data["_param_package_id"] != package_id:
+        raise ValueError("Идентификатор пакета не соответствует заказу.")
+    if "customer_extra" in data:
+        _validate_customer_metadata(data, order, package_id)
+    # Сумма уже сверена с сохранённым заказом выше: смена прайса не должна
+    # блокировать оплату ссылки, выданной до изменения цены.
+    checked = friday.base_order(order)
+    checked.pop('sale_campaign', None)
+    if checked.get('order_type') == 'ded_moroz':
+        from ded_moroz_sales import validate_order
+        validate_order(checked)
+    elif checked.get('order_type') == 'animation':
+        if (checked['is_admin'] or ANIMATION_TARIFFS.get(checked['tariff']) !=
+                (checked['amount_kopecks'], checked['quantity'], checked['product_name'])):
+            raise ValueError('Неизвестный тариф оживления фото.')
+    elif checked.get('order_type') == 'audio':
+        expected_package = 'audio_gift_first' if checked['amount_kopecks']==39200 else 'audio_'+checked['audio_format']
+        if not valid_audio_tariff(checked) or checked['package_id']!=expected_package:
+            raise ValueError('Неизвестный аудиотариф.')
+    elif checked.get('order_type') == 'photo':
+        if repeat_order_value(checked,'photo',photo_tariff_value(checked)) != (checked['amount_kopecks'], checked['product_name']):
+            raise ValueError('Неизвестный фототариф.')
+    elif checked.get('order_type') == 'cartoon':
+        # Сумма уже сверена с сохранённым заказом: ранее выданные счета
+        # остаются действительными после изменения прайса.
+        tariff = cartoon_tariff_value(checked)
+        # Сохраняем совместимость с уже выданными счетами короткого формата.
+        names = {tariff[1]} if tariff else set()
+        if checked['tariff'] == 'short':
+            names.add('Мульт-открытка (10-15 сек)')
+        if checked.get('promo_token'):
+            if repeat_order_value(checked,'cartoon',tariff)!=(checked['amount_kopecks'],checked['product_name']):
+                raise ValueError('Некорректная скидка мульт-тарифа.')
+        elif checked['product_name'] not in names or order_id.startswith('promo_'):
+            raise ValueError('Неизвестный мульт-тариф.')
+    elif checked.get('order_type') == 'musical':
+        if repeat_order_value(checked,'music_card',MUSICAL_TARIFFS.get(checked['tariff'])) != (checked['amount_kopecks'], checked['product_name']):
+            raise ValueError('Неизвестный музыкальный тариф.')
+    elif (checked.get('package_id') or '').startswith('promo1111_'):
+        from promo1111 import validate_order
+        validate_order(checked)
+    elif (checked["credits"] not in PACKAGES or PACKAGES[checked["credits"]][1] != checked["product_name"]
+          or (order.get("sale_campaign") and checked["amount_kopecks"] != PACKAGES[checked["credits"]][0])):
+        raise ValueError("Неизвестный пакет.")
+
+
 class ProdamusPayments:
     def __init__(self, config: Config):
         if not config.prodamus_domain or not config.prodamus_secret_key:
@@ -447,72 +519,6 @@ class ProdamusPayments:
         if len(orders) != 1:
             raise ValueError("Заказ не найден или его тип неоднозначен.")
         order = orders[0]
-        if str(data.get("currency", "rub")).lower() != "rub":
-            raise ValueError("Валюта не соответствует заказу.")
-        if _kopecks(data.get("sum", data.get("amount"))) != order["amount_kopecks"]:
-            raise ValueError("Сумма не соответствует заказу.")
-        if "domain" in data:
-            incoming_domain = str(data["domain"]).removeprefix("https://").rstrip("/").lower()
-            if incoming_domain != urlsplit(self.domain).hostname:
-                raise ValueError("Платёжная форма не соответствует заказу.")
-        products = data.get("products")
-        if not isinstance(products, list) or len(products) != 1 or not isinstance(products[0], dict):
-            raise ValueError("Некорректный состав заказа.")
-        product = products[0]
-        if (
-            unescape(str(product.get("name", ""))) != order["product_name"]
-            or _kopecks(product.get("price")) != order["amount_kopecks"]
-            or str(product.get("quantity")) not in ("1", "1.0", "1.00")
-        ):
-            raise ValueError("Товар не соответствует заказу.")
-        if "_param_user_id" in data and str(data["_param_user_id"]) != str(order["user_id"]):
-            raise ValueError("Пользователь не соответствует заказу.")
-        if "_param_credits" in data and str(data["_param_credits"]) != str(order["credits"]):
-            raise ValueError("Пакет не соответствует заказу.")
-        package_id = order["package_id"] or f"package_{order['credits']}"
-        if "_param_package_id" in data and data["_param_package_id"] != package_id:
-            raise ValueError("Идентификатор пакета не соответствует заказу.")
-        if "customer_extra" in data:
-            _validate_customer_metadata(data, order, package_id)
-        # Сумма уже сверена с сохранённым заказом выше: смена прайса не должна
-        # блокировать оплату ссылки, выданной до изменения цены.
-        checked = friday.base_order(order)
-        checked.pop('sale_campaign', None)
-        if checked.get('order_type') == 'ded_moroz':
-            from ded_moroz_sales import validate_order
-            validate_order(checked)
-        elif checked.get('order_type') == 'animation':
-            if (checked['is_admin'] or ANIMATION_TARIFFS.get(checked['tariff']) !=
-                    (checked['amount_kopecks'], checked['quantity'], checked['product_name'])):
-                raise ValueError('Неизвестный тариф оживления фото.')
-        elif checked.get('order_type') == 'audio':
-            expected_package = 'audio_gift_first' if checked['amount_kopecks']==39200 else 'audio_'+checked['audio_format']
-            if not valid_audio_tariff(checked) or checked['package_id']!=expected_package:
-                raise ValueError('Неизвестный аудиотариф.')
-        elif checked.get('order_type') == 'photo':
-            if repeat_order_value(checked,'photo',photo_tariff_value(checked)) != (checked['amount_kopecks'], checked['product_name']):
-                raise ValueError('Неизвестный фототариф.')
-        elif checked.get('order_type') == 'cartoon':
-            # Сумма уже сверена с сохранённым заказом: ранее выданные счета
-            # остаются действительными после изменения прайса.
-            tariff = cartoon_tariff_value(checked)
-            # Сохраняем совместимость с уже выданными счетами короткого формата.
-            names = {tariff[1]} if tariff else set()
-            if checked['tariff'] == 'short':
-                names.add('Мульт-открытка (10-15 сек)')
-            if checked.get('promo_token'):
-                if repeat_order_value(checked,'cartoon',tariff)!=(checked['amount_kopecks'],checked['product_name']):
-                    raise ValueError('Некорректная скидка мульт-тарифа.')
-            elif checked['product_name'] not in names or order_id.startswith('promo_'):
-                raise ValueError('Неизвестный мульт-тариф.')
-        elif checked.get('order_type') == 'musical':
-            if repeat_order_value(checked,'music_card',MUSICAL_TARIFFS.get(checked['tariff'])) != (checked['amount_kopecks'], checked['product_name']):
-                raise ValueError('Неизвестный музыкальный тариф.')
-        elif (checked.get('package_id') or '').startswith('promo1111_'):
-            from promo1111 import validate_order
-            validate_order(checked)
-        elif (checked["credits"] not in PACKAGES or PACKAGES[checked["credits"]][1] != checked["product_name"]
-              or (order.get("sale_campaign") and checked["amount_kopecks"] != PACKAGES[checked["credits"]][0])):
-            raise ValueError("Неизвестный пакет.")
+        validate_saved_payment(data, order, urlsplit(self.domain).hostname)
         return order, payment_id
 

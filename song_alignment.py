@@ -1,4 +1,5 @@
 """Locate the first approved sung words; instrumental music is NOT treated as silence."""
+from safe_logging import get_logger
 import math
 import re
 from pathlib import Path
@@ -78,6 +79,8 @@ def transcript_words(items):
 
 
 async def detect_song_start(audio:Path,lyrics:str,workdir:Path, *, on_transcribed=None):
+    from private_media import mutation_policy
+    mutation_policy()
     from media_service import run_media_process
     import shutil
     line,expected=first_lyric(lyrics)
@@ -182,7 +185,7 @@ async def resolve_song_start(story, audio, lyrics, audio_url, workdir, checkpoin
         except Exception as exc:
             story['alignment_submitting'] = None
             story['alignment_error'] = {'source': source, 'type': type(exc).__name__}
-            logging.getLogger(__name__).warning(
+            get_logger(__name__).warning(
                 'Song alignment failed: attempt=%s error_type=%s status=%s',
                 story['alignment_attempts'], type(exc).__name__, getattr(exc, 'status_code', None))
             await asyncio.shield(checkpoint())

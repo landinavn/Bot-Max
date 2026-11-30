@@ -20,7 +20,7 @@ import mother_stats
 from config import Config
 from musical_orders import PaidMusicalWorker
 from prodamus import parse_form_fields
-from test_handlers import callback_event,message_event,ready_context,dispatch_callback,call_handler,event_replies
+from test_handlers import callback_event,cartoon_photo,message_event,ready_context,dispatch_callback,call_handler,event_replies
 from test_prodamus import payments,payment_config
 from test_mothers_day import renderer
 
@@ -112,6 +112,21 @@ async def test_product_review_invoice_and_paid_resume(credit_db,payments,monkeyp
         await database.mark_cartoon_paid(order['order_id'],'paid-'+occasion)
         await dispatch_callback(router,callback_event('cartoon_resume:'+order['order_id']),ctx)
         assert await ctx.get_state()==handlers.PosterStates.waiting_for_avatar_photo
+        avatar_ref = 'private-media:v1:' + 'a' * 32
+        preview_ref = 'private-media:v1:' + 'b' * 32
+        picture.return_value = avatar_ref
+        monkeypatch.setattr(handlers,'count_people_in_photo',AsyncMock(return_value=1))
+        preview = AsyncMock(return_value=preview_ref)
+        upload = AsyncMock(return_value=object())
+        monkeypatch.setattr(handlers,'create_cartoon_avatar_preview',preview)
+        monkeypatch.setattr(handlers,'upload_image_for_max',upload)
+        photo = cartoon_photo()
+        await call_handler(router,'collect_cartoon_photo',photo,ctx)
+        assert await ctx.get_state()==handlers.PosterStates.waiting_for_avatar_review
+        assert picture.await_args.args[1] == 'theme_'+occasion
+        preview.assert_awaited_once_with(avatar_ref)
+        upload.assert_awaited_once_with(photo.bot,preview_ref)
+        assert (await ctx.get_data())['original_image_url'] == avatar_ref
     writer.assert_awaited_once()
 
 

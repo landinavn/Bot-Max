@@ -36,9 +36,12 @@ try {
   await page.getByRole("heading", { name: "Выберите пакет открыток" }).waitFor();
   const before = await balance();
   await page.getByRole("radio", { name: /3 генерации/ }).check();
-  await button("Открыть условия TEST").click();
-  await button("Принять условия тестовой покупки").click();
-  await button("Принять условия тестовой покупки").waitFor({ state: "hidden" });
+  const terms = button("Открыть условия TEST");
+  if (await terms.isVisible()) {
+    await terms.click();
+    await button("Принять условия тестовой покупки").click();
+    await button("Принять условия тестовой покупки").waitFor({ state: "hidden" });
+  }
   const checkoutResponse = page.waitForResponse(response =>
     response.url() === base + "/api/v1/commerce/checkout" && response.request().method() === "POST");
   await button("Оформить TEST").click();

@@ -1,0 +1,207 @@
+"""Authorized projections over an explicitly provided synthetic snapshot."""
+from contextlib import asynccontextmanager
+from uuid import UUID
+
+from accounts.models import account_id
+from entitlements.errors import LegacySchemaError, UnverifiedLink
+from entitlements.legacy_reader import LegacyReader
+from entitlements.service import EntitlementService
+from web_api.security import APIError
+from .media import SyntheticMedia
+from .models import EntitlementView, MaxReference, OrderView, Overview, RightView, WorkView
+from .repository import Snapshot, one, order_status, rows
+
+PRODUCTS = {
+    'postcard': 'postcards', 'vision_board': 'vision-board', 'photosession': 'photosessions',
+    'animation': 'animation', 'song_short': 'songs', 'song_full': 'songs',
+    'musical_direct': 'musical-postcards', 'musical_upsell': 'musical-postcards',
+    'mother': 'cartoons', 'mother_bday': 'cartoons', 'cartoon_short': 'cartoons', 'cartoon_long': 'cartoons',
+    'ded_single': 'ded-moroz', 'ded_family': 'ded-moroz',
+}
+
+
+class SyntheticAccountData:
+    def __init__(self, path, secret, media):
+        if path.name != 'accounts.sqlite3' or type(media) is not SyntheticMedia:
+            raise ValueError('Explicit TEST account data sources are required.')
+        self.snapshot = Snapshot(path, secret)
+        self.media = media
+        self.private_postcards = None
+        self.payment = None
+        self.ledger = EntitlementService(path)
+        self.legacy = LegacyReader(path)
+
+    async def orders(self, owner, limit, cursor):
+        async with self.snapshot.read(account_id(owner)) as (db, native):
+            items, next_cursor = await self.snapshot.page(db, owner, 'orders', limit, cursor)
+            return [await self._order(db, item, native) for item in items], next_cursor
+
+    async def order(self, owner, ref):
+        async with self.snapshot.read(account_id(owner)) as (db, native):
+            item = await self.snapshot.item(db, owner, 'orders', ref)
+            return await self._order(db, item, native, strict=True)
+
+    async def _order(self, db, item, native, *, strict=False):
+        if item['source'] == 'web_payment_orders':
+            checkout = await self.payment.read(item['account_id'], item['public_id'])
+            state = await self.payment.display(checkout)
+            state = {'pending': 'awaiting_payment', 'paid': 'paid', 'expired': 'cancelled'}.get(state, 'needs_review')
+            verified = True
+        else:
+            state, verified = await order_status(db, item, native)
+        if strict and not verified:
+            raise APIError(409, 'ownership_unverified')
+        return OrderView(id=UUID(item['public_id']), product=item['product'], title=item['title'],
+                         state=state, created_at=item['created_at'])
+
+    async def works(self, owner, limit, cursor, product=None):
+        async with self.snapshot.read(account_id(owner)) as (db, native):
+            items, next_cursor = await self.snapshot.page(db, owner, 'works', limit, cursor, product=product)
+            verified = await self._verified_works(db, owner, native, items)
+        return [await self._work(owner, item, owned) for item, owned in verified], next_cursor
+
+    async def _verified_works(self, db, owner, native, items):
+        verified = []
+        for item in items:
+            order = await self.snapshot.item(db, owner, 'orders', item['order_id'])
+            state, owned = await order_status(db, order, native)
+            if order['product'] != item['product'] or order['source'] == 'web_payment_orders':
+                owned = False
+            if owned and order['source'] == 'web_postcards':
+                binding = await one(db, '''SELECT * FROM web_postcards
+                    WHERE owner=? AND id=? AND state='ready' ''', (owner, order['source_ref']))
+                owned = bool(binding and (binding['work_id'], binding['asset_id']) ==
+                             (item['public_id'], item['asset_id']))
+                if owned and binding.get('private_provider'):
+                    payment = await one(db, """SELECT state FROM entitlement_reservations
+                        WHERE id=? AND account_id=? AND generation_ref=?""",
+                        (binding['reservation_id'], owner, f"web-postcard:{order['public_id']}:generation"))
+                    owned = payment == {'state': 'committed'}
+                if owned:
+                    item = {**item, 'operation_id': f"web-postcard:{order['public_id']}:image",
+                            'result_hash': binding['result_hash'], 'result_size': binding['result_size'],
+                            'private_provider': binding.get('private_provider', 0),
+                            'input_ref': binding['material_id']}
+            complete = state in ('ready', 'delivered') or (order['source'] == 'payment_orders' and state == 'paid')
+            verified.append((item, (owned, complete)))
+        return verified
+
+    async def _owned_work(self, owner, ref):
+        async with self.snapshot.read(account_id(owner)) as (db, native):
+            item = await self.snapshot.item(db, owner, 'works', ref)
+            item, proof = (await self._verified_works(db, owner, native, [item]))[0]
+        if not proof[0]:
+            raise APIError(409, 'ownership_unverified')
+        return item, proof
+
+    async def work(self, owner, ref):
+        item, proof = await self._owned_work(owner, ref)
+        return await self._work(owner, item, proof)
+
+    async def _work(self, owner, item, proof):
+        owned, complete = proof
+        state = item['state'] if owned else 'unavailable'
+        available = state == 'ready' and complete
+        if available:
+            try:
+                await self.media_metadata(owner, item)
+            except APIError as error:
+                if error.code != 'material_unavailable':
+                    raise
+                available = False
+        if state == 'ready' and not available:
+            state = 'unavailable'
+        return WorkView(id=UUID(item['public_id']), order_id=UUID(item['order_id']), type=item['product'],
+                        title=item['title'], kind=item['kind'], state=state,
+                        created_at=item['created_at'], content_available=available)
+
+    async def media_metadata(self, owner, item):
+        if item.get('private_provider'):
+            if self.private_postcards is None:
+                raise APIError(409, 'material_unavailable')
+            from privacy.models import Actor
+            from privacy.errors import PrivacyError
+            try:
+                if not await self.media.lifecycle.processing_allowed(Actor.from_web(owner), item['input_ref']):
+                    raise APIError(409, 'material_unavailable')
+            except PrivacyError:
+                raise APIError(409, 'material_unavailable') from None
+            return await self.private_postcards.metadata(owner, item)
+        return await self.media.asset(owner, item)
+
+    async def content(self, owner, ref):
+        item, proof = await self._owned_work(owner, ref)
+        if not proof[1]:
+            raise APIError(409, 'material_unavailable')
+        return await self.media_metadata(owner, item)
+
+    @asynccontextmanager
+    async def open_content(self, owner, ref):
+        item, proof = await self._owned_work(owner, ref)
+        if not proof[1]:
+            raise APIError(409, 'material_unavailable')
+        identity = await self.media_metadata(owner, item)
+        if item.get('private_provider'):
+            async with self.private_postcards.open_asset(owner, item) as (asset, stored):
+                if stored != identity:
+                    raise APIError(409, 'material_unavailable')
+                yield asset, stored
+        else:
+            yield identity, identity
+
+    async def entitlements(self, owner):
+        async with self.snapshot.read(account_id(owner)) as (db, _):
+            return await self._entitlements(db, owner)
+
+    async def _entitlements(self, db, owner):
+        packages = self.ledger._views(await self.ledger._lots(db, owner), self.ledger.now())
+        uncertain = {row['grant_id'] for row in await rows(db, """
+            SELECT DISTINCT a.grant_id FROM entitlement_allocations a
+            JOIN entitlement_reservations r ON r.id=a.reservation_id
+            WHERE r.account_id=? AND r.state='uncertain'
+        """, (owner,))}
+        rights = [
+            RightView(unit=item.kind, source=item.source, products=sorted({PRODUCTS[p] for p in item.products}),
+                      available=None if item.package_id in uncertain else item.available,
+                      reserved=item.reserved, state='needs_review' if item.package_id in uncertain else item.status)
+            for item in packages
+        ]
+        # The mirror still verifies the actual MAX identity and original native schema.
+        # Bind the explicit policy to the committed linking operation, not merely an identity row.
+        allowed = await one(db, """
+            SELECT p.max_user_id FROM account_data_max_policy p
+            JOIN account_identities i ON i.account_id=p.account_id AND i.provider='max'
+              AND i.provider_subject=CAST(p.max_user_id AS TEXT) AND i.verified_at IS NOT NULL
+            JOIN account_link_operations o ON o.account_id=i.account_id AND o.max_user_id=p.max_user_id
+              AND o.state='completed' AND o.max_confirmed_at IS NOT NULL AND o.completed_at IS NOT NULL
+            WHERE p.account_id=? AND p.enabled=1
+        """, (owner,))
+        max_reference = None
+        if allowed is not None:
+            try:
+                if self.payment is None:
+                    snapshot = await self.legacy._read(db, owner)
+                    trial, legacy_rights = snapshot.trial_granted, snapshot.rights
+                else:
+                    trial, legacy_rights = await LegacyReader(self.payment.scope.max_path).current_wallet(
+                        allowed['max_user_id'])
+            except (LegacySchemaError, UnverifiedLink):
+                pass
+            else:
+                max_reference = MaxReference(trial_granted=trial, rights=[
+                    RightView(unit=right.kind, source=right.bucket, available=right.available,
+                              reserved=right.reserved, state='reference_only',
+                              products=['postcards', 'vision-board'] if right.kind == 'image_credit' else ['animation'])
+                    for right in legacy_rights if right.table == 'users'
+                ])
+        return EntitlementView(rights=rights, max_reference=max_reference)
+
+    async def overview(self, owner):
+        async with self.snapshot.read(account_id(owner)) as (db, native):
+            orders, _ = await self.snapshot.page(db, owner, 'orders', 3, None)
+            works, _ = await self.snapshot.page(db, owner, 'works', 3, None)
+            order_views = [await self._order(db, item, native) for item in orders]
+            owned = await self._verified_works(db, owner, native, works)
+            rights = await self._entitlements(db, owner)
+        return Overview(orders=order_views, works=[await self._work(owner, item, proof) for item, proof in owned],
+                        entitlements=rights)

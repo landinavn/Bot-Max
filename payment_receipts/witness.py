@@ -210,10 +210,11 @@ def _registry_hash(db):
 
 
 class MandatoryRegistry(ReceiptRegistry):
-    def __init__(self, root, witness, *, clock):
+    def __init__(self, root, witness, *, clock, checkout_path):
         super().__init__(root, clock=clock)
         self.root = root
         self.witness = witness
+        self.checkout_path = checkout_path
 
     def provision(self):
         identity = super().provision()
@@ -266,7 +267,7 @@ class MandatoryRegistry(ReceiptRegistry):
                 from .guard import grant_binding
                 from .settlement import web_grant_event
 
-                path = self.root / 'web-orders-synthetic.sqlite3'
+                path = self.checkout_path
                 verify_private_file(path)
                 with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as checkout:
                     checkout.row_factory = sqlite3.Row

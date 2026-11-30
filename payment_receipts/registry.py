@@ -289,6 +289,14 @@ class ReceiptRegistry:
 
         await self._run(settle)
 
+    async def order_state(self, order_num):
+        def read(db, _):
+            row = db.execute("""SELECT r.state FROM order_claims c JOIN receipts r
+                USING(provider,merchant,receipt) WHERE c.order_num=?""", (order_num,)).fetchone()
+            return row['state'] if row else None
+
+        return await self._run(read)
+
     async def pending(self):
         return await self._run(lambda db, _: [
             PaymentReference(row['merchant'], row['receipt'])

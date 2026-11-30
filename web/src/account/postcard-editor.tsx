@@ -1,0 +1,393 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, errorMessage } from "./api.ts";
+import type { AccountApi, Action, DocumentDetail, Permission } from "./api.ts";
+import { Notice, Status, WorkList } from "./panels.tsx";
+import type { Navigate } from "./preview.tsx";
+import { DataQuery } from "./query.tsx";
+
+const path = "/editor";
+const states = {
+  draft: "Черновик", queued: "Открытка в очереди", running: "Создаём открытку",
+  blocked: "Обработка остановлена", unknown: "Результат требует сверки",
+  cancelled: "Черновик отменён", expired: "Срок черновика истёк", ready: "Открытка готова",
+};
+
+const labels: Partial<Record<Permission, string>> = {
+  personal_data_processing: "Обработка данных для черновика",
+  photo_processing: "Обработка фотографии",
+  terms_acceptance: "Условия создания открытки",
+};
+
+const photoErrors: Record<string, string> = {
+  unsupported_image: "Выберите JPEG, PNG или WebP.",
+  invalid_image: "Файл повреждён или загружен не полностью.",
+  image_type_mismatch: "Содержимое файла не соответствует выбранному формату.",
+  animated_image: "Загрузите одно неподвижное изображение.",
+  upload_too_large: "Файл больше 8 МиБ.",
+  image_dimensions: "Изображение превышает 16 мегапикселей или допустимый размер стороны.",
+  normalized_image_too_large: "Сжатое изображение слишком большое. Выберите фото меньшего размера.",
+  upload_quota: "В тестовом хранилище закончилось место.",
+  upload_busy: "Сейчас загружается другое фото. Попробуйте чуть позже.",
+  upload_interrupted: "Загрузка прервана.",
+  upload_timed_out: "Загрузка заняла слишком много времени.",
+  photo_permission_required: "Проверьте разрешения для этого фото.",
+  photo_slot_used: "У этого черновика уже есть фотография. Выберите замену.",
+  photo_slot_changed: "Фотография изменилась. Откройте актуальный черновик.",
+  draft_incomplete: "Загрузите фото и сохраните пожелание.",
+  draft_locked: "Черновик уже передан на обработку.",
+  draft_unavailable: "Черновик отменён или просрочен.",
+  draft_changed: "Черновик изменился. Проверьте его перед запуском.",
+  reconciliation_required: "Обработка остановлена. Можно проверить сохранённый результат.",
+  provider_blocked: "Доступ к обработке изменился. Результат требует сверки.",
+  provider_rejected: "Сервис отклонил запрос.",
+  provider_moderation: "Сервис отклонил содержание запроса.",
+  provider_configuration: "Сервис генерации временно недоступен.",
+  provider_rate_limit: "Сервис ограничил приём запросов.",
+  provider_timeout: "Сервис не вернул ответ вовремя.",
+  provider_unknown: "Не удалось подтвердить результат запроса.",
+  provider_invalid_response: "Сервис вернул неполный или повреждённый результат.",
+  invalid_wish: "Проверьте длину пожелания и уберите управляющие символы.",
+};
+
+type Draft = { id: string; theme: string; state: keyof typeof states; slot: string | null; expires_at: number;
+  photo_ready: boolean; wish_ready: boolean; locked: boolean; work_id: string | null; error: string | null };
+type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number };
+type Confirmation = { permission: Permission; allowed: boolean; last_action: Action | null;
+  document: DocumentDetail | null; withdrawal_document: DocumentDetail | null };
+
+function message(error: unknown) {
+  return error instanceof ApiError && Object.hasOwn(photoErrors, error.code)
+    ? photoErrors[error.code] : errorMessage(error);
+}
+
+export function PostcardEditor({ api, navigate }: { api: AccountApi; navigate: Navigate }) {
+  const [data, setData] = useState<Options>();
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [theme, setTheme] = useState("winter");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+  const command = useRef(crypto.randomUUID());
+  const load = useCallback(async (initial: boolean) => {
+    const current = await api.commerceGet<Options>(path);
+    setData(current);
+    if (initial) setDraft(current.latest);
+  }, [api]);
+  useEffect(() => { void load(true).catch(error => setError(message(error))); }, [load]);
+
+  const ownerPath = draft ? path + "/" + draft.id : "";
+  const refresh = useCallback(async () => {
+    if (!ownerPath) return;
+    const current = await api.commerceGet<Draft>(ownerPath);
+    setDraft(current);
+    await load(false);
+  }, [api, ownerPath, load]);
+
+  useEffect(() => {
+    if (draft?.state !== "queued" && draft?.state !== "running") return;
+    const timer = window.setInterval(() => {
+      void refresh().catch(error => setError(message(error)));
+    }, 1400);
+    return () => window.clearInterval(timer);
+  }, [draft?.state, refresh]);
+  const loadWork = useCallback(() => api.work(draft!.work_id!), [api, draft?.work_id]);
+
+  async function run(label: string, action: () => Promise<void>) {
+    setBusy(label);
+    setError("");
+    try { await action(); }
+    catch (error) { setError(message(error)); }
+    finally { setBusy(""); }
+  }
+
+  return <section className="account-card account-stack">
+    <h2>Редактор новогодней открытки</h2>
+    {data && <p>Доступные генерации: <strong>{data.available}</strong></p>}
+    <Notice>TEST · Используйте синтетическое изображение и текст без личных данных.</Notice>
+    {error && <p role="alert" className="account-error">{error}</p>}
+    {busy && <p role="status">{busy}</p>}
+    {!data && (error ? <button className="button secondary" disabled={!!busy}
+      onClick={() => run("Загружаем редактор…", () => load(true))}>Повторить загрузку</button>
+      : <p role="status">Загружаем редактор…</p>)}
+    {data && <>
+      <div className="account-actions">
+        <button className="button secondary" disabled={!!busy} onClick={() => run("Проверяем пробное право…", async () => {
+          await api.commercePost("/postcards/trial", {}); await load(false);
+        })}>Запросить пробную TEST-генерацию</button>
+        {draft && draft.state !== "queued" && draft.state !== "running" &&
+          <button className="text-link" disabled={!!busy} onClick={() => {
+            setDraft(null); setError(""); command.current = crypto.randomUUID();
+          }}>Новая открытка</button>}
+      </div>
+      {!draft ? <form className="account-form" onSubmit={event => {
+        event.preventDefault();
+        if (!busy) void run("Создаём черновик…", async () => {
+          setDraft(await api.commercePost<Draft>(path, { theme, idempotency_key: command.current }));
+        });
+      }}>
+        <label className="account-field">Оформление
+          <select value={theme} disabled={!!busy} onChange={event => {
+            setTheme(event.target.value); command.current = crypto.randomUUID();
+          }}>{Object.entries(data.themes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select>
+        </label>
+        <button className="button" disabled={!!busy}>Создать черновик</button>
+      </form> : <>
+        <div><Status>{states[draft.state]}</Status></div>
+        <p>{data.themes[draft.theme]}</p>
+        {draft.error && <p role="alert" className="account-error">{message(new ApiError(draft.error))}</p>}
+        {["queued", "running"].includes(draft.state) && <p>Можно закрыть страницу и позднее открыть открытку в кабинете.</p>}
+        {draft.state === "unknown" && <button className="button secondary" disabled={!!busy}
+          onClick={() => run("Проверяем сохранённый результат…", async () => {
+            setDraft(await api.commercePost<Draft>(ownerPath + "/reconcile", {})); await load(false);
+          })}>Проверить сохранённый результат</button>}
+        {draft.state === "ready" && draft.work_id && <>
+          <DataQuery load={loadWork}>{work => <WorkList api={api} works={[work]} />}</DataQuery>
+          <a className="text-link" href="/account/works" onClick={navigate("/account/works")}>Открыть «Мои работы»</a>
+        </>}
+        {(draft.state === "draft" || draft.state === "queued") &&
+          <button className="text-link" disabled={!!busy} onClick={() => run("Отменяем черновик…", async () => {
+            setDraft(await api.commercePost<Draft>(ownerPath + "/cancel", {}));
+          })}>Отменить черновик</button>}
+        {!draft.slot && draft.state === "draft" &&
+          <Subject busy={!!busy} confirm={() => run("Готовим разрешения…", async () => {
+            setDraft(await api.commercePost<Draft>(ownerPath + "/photo-scope", { subject: "own_adult" }));
+          })} />}
+        {draft.slot && !["ready", "cancelled", "expired"].includes(draft.state) &&
+          <Editing key={draft.slot} api={api} draft={draft} setDraft={setDraft} available={data.available}
+            wishLimit={data.wish_limit} reloadRights={() => load(false)} />}
+        {draft.slot && <WithdrawalHistory key={draft.id + draft.slot + draft.state} api={api} route={ownerPath}
+          includeCurrent={draft.state === "ready" ? draft.slot : null} />}
+      </>}
+    </>}
+  </section>;
+}
+
+function WithdrawalHistory({ api, route, includeCurrent }: { api: AccountApi; route: string; includeCurrent: string | null }) {
+  const [slots, setSlots] = useState<string[]>([]);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    api.commerceGet<{ slots: string[] }>(route + "/withdrawal-slots").then(result => {
+      if (live) setSlots(includeCurrent && !result.slots.includes(includeCurrent)
+        ? [...result.slots, includeCurrent] : result.slots);
+    }, failure => { if (live) setError(message(failure)); });
+    return () => { live = false; };
+  }, [api, route, includeCurrent]);
+  if (!slots.length) return error ? <p role="alert">{error}</p> : null;
+  return <details className="account-confirm">
+    <summary>Отзыв согласия для ранее загруженных фото</summary>
+    {slots.map((slot, index) => <Withdrawal key={slot} api={api} route={route + "/photo/" + slot} index={index + 1} />)}
+  </details>;
+}
+
+function Withdrawal({ api, route, index }: { api: AccountApi; route: string; index: number }) {
+  const [items, setItems] = useState<Confirmation[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const refresh = useCallback(async () => {
+    setItems((await api.commerceGet<{ items: Confirmation[] }>(route + "/withdrawals")).items);
+  }, [api, route]);
+  async function revoke(item: Confirmation) {
+    if (!item.withdrawal_document) return;
+    const { id, version, sha256 } = item.withdrawal_document;
+    setBusy(true);
+    setError("");
+    try {
+      const challenge = await api.commercePost<{ challenge: string }>(route + "/permissions/challenge", {
+        document: { id, version, sha256 }, permission: item.permission, action: "revoke",
+      });
+      await api.commercePost(route + "/permissions/withdraw", { challenge: challenge.challenge });
+      await refresh();
+    } catch (failure) { setError(message(failure)); }
+    finally { setBusy(false); }
+  }
+  return <details className="account-confirm" onToggle={event => {
+    if (event.currentTarget.open) void refresh().catch(failure => setError(message(failure)));
+  }}>
+    <summary>Фото {index}</summary>
+    {error && <p role="alert">{error}</p>}
+    {items.map(item => <div key={item.permission}>
+      <p>{labels[item.permission]} · {item.withdrawal_document?.version}</p>
+      <p>{item.withdrawal_document?.text}</p>
+      <button className="text-link" disabled={busy} onClick={() => void revoke(item)}>Отозвать</button>
+    </div>)}
+  </details>;
+}
+
+function Subject({ busy, confirm }: { busy: boolean; confirm: () => void }) {
+  const [choice, setChoice] = useState("");
+  return <div className="account-stack">
+    <label className="account-field">Чья фотография
+      <select value={choice} onChange={event => setChoice(event.target.value)}>
+        <option value="">Выберите вариант</option>
+        <option value="own">Моя, мне есть 18 лет</option>
+        <option value="other">Другого взрослого</option>
+        <option value="child">Ребёнка</option>
+        <option value="mixed">Нескольких людей</option>
+      </select>
+    </label>
+    {choice && choice !== "own" && <Notice>В этом тесте доступен сценарий только для собственного фото совершеннолетнего.
+      Для чужих фотографий, детских фото и групповых снимков загрузка закрыта.</Notice>}
+    <button className="button secondary" disabled={choice !== "own" || busy} onClick={confirm}>Показать документы</button>
+  </div>;
+}
+
+function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
+  api: AccountApi; draft: Draft; setDraft: (value: Draft) => void; available: number; wishLimit: number; reloadRights: () => Promise<void>;
+}) {
+  const [perms, setPerms] = useState<Confirmation[]>();
+  const [wish, setWish] = useState("");
+  const [saved, setSaved] = useState("");
+  const [previewUrl, setPreviewUrl] = useState<string>();
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [progress, setProgress] = useState(0);
+  const upload = useRef<AbortController>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const route = path + "/" + draft.id;
+  const photo = route + "/photo/" + draft.slot;
+  const approved = perms?.length === 3 && perms.every(item => item.allowed);
+  const canEdit = !draft.locked && draft.state === "draft";
+
+  useEffect(() => {
+    let live = true;
+    const refresh = () => api.commerceGet<{ items: Confirmation[] }>(photo + "/permissions")
+      .then(data => { if (live) setPerms(data.items); }, error => {
+        if (live) { setPerms(undefined); setError(message(error)); }
+      });
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => { live = false; window.removeEventListener("focus", refresh); };
+  }, [api, photo]);
+
+  useEffect(() => {
+    if (!approved || !draft.photo_ready) return;
+    const controller = new AbortController();
+    let url: string | undefined;
+    api.editorPreview(draft.id, draft.slot!, controller.signal).then(blob => {
+      if (!controller.signal.aborted) {
+        url = URL.createObjectURL(blob);
+        setPreviewUrl(url);
+      }
+    }, error => { if (!controller.signal.aborted) setError(message(error)); });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+      setPreviewUrl(undefined);
+    };
+  }, [api, approved, draft.id, draft.slot, draft.photo_ready]);
+
+  useEffect(() => {
+    if (!approved || !draft.wish_ready) return;
+    let live = true;
+    api.commerceGet<{ wish: string }>(photo + "/wish").then(data => {
+      if (live) { setWish(data.wish); setSaved(data.wish); }
+    }, error => { if (live) setError(message(error)); });
+    return () => { live = false; };
+  }, [api, approved, draft.wish_ready, photo]);
+
+  useEffect(() => () => upload.current?.abort(), []);
+
+  async function run(label: string, action: () => Promise<void>) {
+    setBusy(label);
+    setError("");
+    try { await action(); }
+    catch (error) { setError(message(error)); }
+    finally { setBusy(""); }
+  }
+
+  function decision(item: Confirmation, action: Action) {
+    return run("Сохраняем решение…", async () => {
+      const document = action === "revoke" ? item.withdrawal_document : item.document;
+      if (!document) throw new ApiError("document_changed");
+      const { id, version, sha256 } = document;
+      const challenge = await api.commercePost<{ challenge: string }>(photo + "/permissions/challenge", {
+        permission: item.permission, action, document: { id, version, sha256 },
+      });
+      const response = await api.commercePost<{ items: Confirmation[] }>(
+        photo + "/permissions/" + (action === "revoke" ? "withdraw" : "decision"), { challenge: challenge.challenge },
+      );
+      setPerms(response.items);
+      if (action === "revoke") { setWish(""); setSaved(""); }
+    });
+  }
+
+  function sendFile() {
+    const file = fileInput.current?.files?.[0];
+    if (!file) return;
+    void run("Загружаем фото…", async () => {
+      const controller = new AbortController();
+      upload.current = controller;
+      setProgress(0);
+      try {
+        setDraft(await api.editorUpload<Draft>(draft.id, draft.slot!, file, controller.signal, setProgress));
+      } finally {
+        upload.current = null;
+        if (fileInput.current) fileInput.current.value = "";
+      }
+    });
+  }
+
+  return <div className="account-stack">
+    {error && <p role="alert" className="account-error">{error}</p>}
+    {busy && <p role="status">{busy}</p>}
+    {perms?.map(item => <details key={item.permission} className="account-confirm">
+      <summary>{labels[item.permission]} · {item.allowed ? "подтверждено" :
+        item.last_action === "decline" ? "отклонено" : item.last_action === "revoke" ? "отозвано" : "нужно решение"}</summary>
+      {item.document && <div className="account-stack">
+        <p>{item.document.version} · {item.document.text}</p>
+        {!item.allowed && canEdit && <div className="account-actions">
+          <button className="button secondary" disabled={!!busy}
+            onClick={() => decision(item, item.permission === "terms_acceptance" ? "accept" : "grant")}>Подтвердить</button>
+          <button className="text-link" disabled={!!busy} onClick={() => decision(item, "decline")}>Отклонить</button>
+        </div>}
+      </div>}
+      {item.withdrawal_document && <button className="text-link" disabled={!!busy}
+        onClick={() => decision(item, "revoke")}>Отозвать</button>}
+    </details>)}
+    {approved && !draft.photo_ready && canEdit && <form className="account-form" onSubmit={event => {
+      event.preventDefault(); if (!busy) sendFile();
+    }}>
+      <label className="account-field">Синтетическая фотография
+        <input type="file" accept="image/jpeg,image/png,image/webp" required ref={fileInput} disabled={!!busy} />
+      </label>
+      <small>JPEG, PNG или WebP, до 8 МиБ и 16 мегапикселей.</small>
+      {upload.current && <label className="account-field">Загрузка фото
+        <progress value={progress} max={100}>{progress}%</progress>
+      </label>}
+      <div className="account-actions">
+        <button className="button" disabled={!!busy}>Загрузить фото</button>
+        {upload.current && <button className="text-link" type="button" onClick={() => upload.current?.abort()}>Прервать загрузку</button>}
+      </div>
+    </form>}
+    {approved && draft.photo_ready && <>
+      {previewUrl && <figure className={"account-postcard-preview " + draft.theme}>
+        <figcaption>Предварительный просмотр</figcaption>
+        <img src={previewUrl} alt="Нормализованная фотография для открытки" />
+        {saved && <p>{saved}</p>}
+      </figure>}
+      {canEdit && <>
+        <button className="text-link" disabled={!!busy} onClick={() => run("Готовим замену…", async () => {
+          setDraft(await api.commercePost<Draft>(route + "/photo-scope", { subject: "own_adult", previous_slot: draft.slot }));
+        })}>Заменить фото</button>
+        <form className="account-form" onSubmit={event => {
+          event.preventDefault();
+          if (!busy) void run("Сохраняем пожелание…", async () => {
+            setDraft(await api.commercePost<Draft>(photo + "/wish", { wish }));
+            setSaved(wish.trim()); setWish(wish.trim());
+          });
+        }}>
+          <label className="account-field">Ваше пожелание
+            <textarea rows={4} value={wish} onChange={event => setWish(event.target.value)} maxLength={600} disabled={!!busy} required />
+          </label>
+          <small>{Array.from(wish).length} / {wishLimit}</small>
+          <button className="button secondary" disabled={!!busy || saved === wish || !wish.trim() ||
+            Array.from(wish).length > wishLimit}>Сохранить пожелание</button>
+        </form>
+      </>}
+      {(canEdit || draft.error === "insufficient_image_credits") && <button className="button" disabled={!!busy ||
+        !draft.wish_ready || !available || !saved || saved !== wish} onClick={() => run("Ставим в очередь…", async () => {
+        setDraft(await api.commercePost<Draft>(route + "/start", {})); await reloadRights();
+      })}>Создать открытку TEST</button>}
+    </>}
+  </div>;
+}

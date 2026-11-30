@@ -66,44 +66,54 @@ async def _one(db, query, values=()):
 
 
 class SyntheticSettlement:
-    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True, witness=None):
+    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True, witness=None, web_accounts=False):
         self.root = directory.absolute()
         self.form = ProdamusForm(MERCHANT, FORM_HOST, secret)
         self.clock = clock
         if witness is not None and type(witness) is not IndependentWitness:
             raise ValueError('Explicit independent synthetic witness required')
         self.witness = witness
-        self.registry = (ReceiptRegistry(self.root, clock=clock) if witness is None
-                         else MandatoryRegistry(self.root, witness, clock=clock))
         self.max_path = self.root / 'max-synthetic.sqlite3'
-        self.checkout_path = self.root / 'web-orders-synthetic.sqlite3'
-        self.rights_path = self.root / 'web-rights-synthetic.sqlite3'
+        if web_accounts and witness is None:
+            raise ValueError('Integrated Web requires its independent payment witness')
+        self.web_accounts = web_accounts
+        self.rights_path = (self.root.parent / 'accounts.sqlite3' if web_accounts
+                            else self.root / 'web-rights-synthetic.sqlite3')
+        self.checkout_path = self.rights_path if web_accounts else self.root / 'web-orders-synthetic.sqlite3'
+        self.registry = (ReceiptRegistry(self.root, clock=clock) if witness is None
+                         else MandatoryRegistry(self.root, witness, clock=clock, checkout_path=self.checkout_path))
         self.web = WebCheckoutService(
             WebCheckoutStore(self.checkout_path), SyntheticPayform(), secret,
             clock=clock, issue_enabled=web_links,
         )
-        self.ledger = EntitlementService(self.rights_path, clock=clock)
+        self.ledger = EntitlementService(self.rights_path, clock=lambda: int(self.clock()))
         self.orders = SqliteOrderSource(self.max_path, self.web.store)
         # Native evidence distinguishes a migrated historical success from an
         # unfinished registry submission. Registry conflicts are resolved atomically in accept.
         self.identifier = PaymentIdentifier(self.form, self.orders)
 
     @classmethod
-    async def provision(cls, directory: Path, secret: str, *, clock=time.time, witness=None):
+    async def provision(cls, directory: Path, secret: str, *, clock=time.time, witness=None, web_accounts=False, web_links=True):
         """One-time setup. Opening a scope and accepting webhooks never create it."""
-        scope = cls(directory, secret, clock=clock, witness=witness)
+        scope = cls(directory, secret, clock=clock, witness=witness, web_accounts=web_accounts, web_links=web_links)
+        if web_accounts:
+            verify_private_file(scope.rights_path)
+            async with aiosqlite.connect(scope.rights_path.as_uri() + '?mode=ro', uri=True) as db:
+                if await _one(db, 'SELECT version FROM account_data_test_format') != ('account-data-test-v1',):
+                    raise RegistryUnavailable('Integrated accounts must be an isolated TEST snapshot')
         scope.root.mkdir(mode=0o700, exist_ok=False)
         identity = scope.registry.provision()
-        for path in (scope.max_path, scope.checkout_path, scope.rights_path):
-            new_private_file(path)
+        for path in scope.database_paths:
+            if not (web_accounts and path == scope.rights_path):
+                new_private_file(path)
         await database.init_db(database_path=scope.max_path)
         await scope.web.store.install()
-        for path in (scope.max_path, scope.checkout_path, scope.rights_path):
+        for path in scope.database_paths:
             async with aiosqlite.connect(path.as_uri() + '?mode=rw', uri=True) as db:
                 await db.execute('BEGIN IMMEDIATE')
                 await db.execute('CREATE TABLE synthetic_payment_scope(identity TEXT PRIMARY KEY NOT NULL) STRICT')
                 await db.execute('INSERT INTO synthetic_payment_scope VALUES (?)', (identity,))
-                if path == scope.rights_path:
+                if path == scope.rights_path and not web_accounts:
                     # Only the authenticated account identity table needed by the RC1 ledger.
                     await db.execute('CREATE TABLE accounts(id TEXT PRIMARY KEY NOT NULL)')
                     for statement in RIGHTS_DDL.values():
@@ -116,6 +126,10 @@ class SyntheticSettlement:
         return scope
 
     @property
+    def database_paths(self):
+        return dict.fromkeys((self.max_path, self.checkout_path, self.rights_path))
+
+    @property
     def target_paths(self):
         return {'max': self.max_path, 'web': self.rights_path}
 
@@ -123,7 +137,7 @@ class SyntheticSettlement:
         identity = await self.registry.identity()
         if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
             raise RegistryUnavailable('Invalid synthetic payment scope')
-        for path in (self.max_path, self.checkout_path, self.rights_path):
+        for path in self.database_paths:
             verify_private_file(path)
             async with aiosqlite.connect(path.as_uri() + '?mode=ro', uri=True) as db:
                 marker = await _one(db, 'SELECT identity FROM synthetic_payment_scope')

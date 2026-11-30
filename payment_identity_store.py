@@ -65,6 +65,18 @@ class WebOrderStore:
         self, owner: str, *, product: str, sku: str, offer_version: str,
         amount_kopecks: int, currency: str, product_name: str,
     ) -> OrderIdentity:
+        order = self._new_order(owner, product=product, sku=sku, offer_version=offer_version,
+                                amount_kopecks=amount_kopecks, currency=currency, product_name=product_name)
+        async with aiosqlite.connect(self.path.as_uri() + '?mode=rw', uri=True) as db:
+            await self._insert_order(db, order)
+            await db.commit()
+        return order
+
+    @staticmethod
+    def _new_order(
+        owner: str, *, product: str, sku: str, offer_version: str,
+        amount_kopecks: int, currency: str, product_name: str,
+    ) -> OrderIdentity:
         if not isinstance(owner, str) or str(UUID(owner)) != owner:
             raise ValueError('Canonical Web account ID required')
         if any(not isinstance(value, str) or not OFFER_TOKEN.fullmatch(value)
@@ -75,18 +87,18 @@ class WebOrderStore:
         if not isinstance(product_name, str) or not 0 < len(product_name) <= 256 or not product_name.isprintable():
             raise ValueError('Invalid Web product name')
 
-        order = OrderIdentity(f'web-{uuid4()}', 'web', owner, product, sku, offer_version,
-                              amount_kopecks, currency, product_name)
-        async with aiosqlite.connect(self.path.as_uri() + '?mode=rw', uri=True) as db:
-            await db.execute(
-                """INSERT INTO web_payment_orders
-                (order_num,channel,owner,product,sku,offer_version,amount_kopecks,currency,product_name)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
-                (order.order_num, order.channel, order.owner, order.product, order.sku, order.offer_version,
-                 order.amount_kopecks, order.currency, order.product_name),
-            )
-            await db.commit()
-        return order
+        return OrderIdentity(f'web-{uuid4()}', 'web', owner, product, sku, offer_version,
+                             amount_kopecks, currency, product_name)
+
+    @staticmethod
+    async def _insert_order(db, order) -> None:
+        await db.execute(
+            '''INSERT INTO web_payment_orders
+               (order_num,channel,owner,product,sku,offer_version,amount_kopecks,currency,product_name)
+               VALUES (?,?,?,?,?,?,?,?,?)''',
+            (order.order_num, order.channel, order.owner, order.product, order.sku, order.offer_version,
+             order.amount_kopecks, order.currency, order.product_name),
+        )
 
     async def get(self, order_num: str) -> OrderIdentity | None:
         async with aiosqlite.connect(self.path.as_uri() + '?mode=ro', uri=True) as db:

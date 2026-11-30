@@ -3373,6 +3373,18 @@ def create_router(
             await event.ack(notification='Материалы сохранены. Обратитесь в поддержку.')
             await cartoon_video_support(event)
             return
+        if event.message is not None and data.get('cartoon_flow') == 'long' and target in CARTOON_THEMES:
+            order = await get_cartoon_order(data.get('cartoon_order_id', ''))
+            if (order and order['user_id'] == user_id and order['tariff'] == 'long'
+                    and order['status'] in {'paid', 'manual', 'completed'}):
+                await event.ack(notification='Откройте сохранённый заказ.')
+                await _reply(event, 'Продолжите оформленный ранее заказ.', attachments=[navigation_keyboard((
+                    ('Проверить оплату / продолжить', 'cartoon_resume:' + order['order_id']),
+                ))])
+            else:
+                await event.ack(notification='Открываю ручное оформление.')
+                await show_custom_order(event, context)
+            return
         product = cartoon_product(data)
         if product and target in CARTOON_THEMES:
             if target in MOTHER_THEMES:product=CARTOON_PRODUCTS['cat_cartoon_'+mother_suffix(target)]

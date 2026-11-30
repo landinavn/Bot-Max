@@ -1,4 +1,5 @@
 """Post-delivery repeat-gift offers with durable, idempotent notification retries."""
+from safe_logging import get_logger
 import asyncio
 import logging
 
@@ -6,7 +7,7 @@ from maxapi.types import CallbackButton
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from database import (grant_repeat_offer,pending_repeat_offers,mark_repeat_offer_sent,repeat_offers_due,claim_repeat_offer,release_repeat_offer)
 
-logger=logging.getLogger(__name__)
+logger=get_logger(__name__)
 REPEAT_TEXTS={
     'music_card':'🎵 Понравилась музыкальная открытка? Сделайте ещё одну для другого праздника со скидкой 20%! Цена 239 ₽ вместо 299 ₽. Скидка действует 24 часа.',
     'cartoon':'🎬 Понравилась мульт-открытка? Создайте ещё одну со скидкой 20%! Скидка действует 24 часа. Цена 312 ₽ вместо 390 ₽.',
@@ -33,6 +34,8 @@ async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=No
 
 
 async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
+    from privacy.marketing_gate import send_marketing
+
     if offer['user_id']==admin_user_id:
         return False
     try:
@@ -47,8 +50,12 @@ async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
             if order:
                 amount=CARTOON_TARIFFS[order['tariff']][0]
                 text=text.replace('312 ₽ вместо 390 ₽',f'{repeat_discount(amount)//100} ₽ вместо {amount//100} ₽')
-        sent=await bot.send_message(user_id=offer['user_id'],text=text,attachments=[keyboard])
-        if sent is None:
+        sent = await send_marketing(bot, user_id=offer['user_id'], campaign='repeat:' + offer['delivery_key'],
+                                    text=text, attachments=[keyboard])
+        if sent.deferred:
+            await release_repeat_offer(offer['delivery_key'])
+            return False
+        if not sent.confirmed:
             raise RuntimeError('MAX не подтвердил отправку промо.')
         await mark_repeat_offer_sent(offer['delivery_key'])
         return True

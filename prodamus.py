@@ -3,6 +3,8 @@
 Протокол: https://github.com/PRODAMUS/integration-expert/tree/main/
 prodamus-integration-expert/references (payform-protocol.md, hmac.md).
 """
+from safe_logging import get_logger
+from media_policy import invoice_guard,guard_invoice_order
 
 import hashlib
 import hmac
@@ -28,7 +30,7 @@ PACKAGES = {
     5: (29900, "5 генераций"),
     15: (79900, "15 генераций"),
 }
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 SIGN_FIELDS = {"signature", "sign", "_payform_sign"}
 
@@ -161,6 +163,50 @@ def _kopecks(value) -> int:
         raise ValueError("Некорректная сумма.") from exc
 
 
+def validate_stored_order(order):
+    order_id = order["order_id"]
+    # Сумма уже сверена с сохранённым заказом выше: смена прайса не должна
+    # блокировать оплату ссылки, выданной до изменения цены.
+    checked = friday.base_order(order)
+    checked.pop('sale_campaign', None)
+    if checked.get('order_type') == 'ded_moroz':
+        from ded_moroz_sales import validate_order
+        validate_order(checked)
+    elif checked.get('order_type') == 'animation':
+        if (checked['is_admin'] or ANIMATION_TARIFFS.get(checked['tariff']) !=
+                (checked['amount_kopecks'], checked['quantity'], checked['product_name'])):
+            raise ValueError('Неизвестный тариф оживления фото.')
+    elif checked.get('order_type') == 'audio':
+        expected_package = 'audio_gift_first' if checked['amount_kopecks']==39200 else 'audio_'+checked['audio_format']
+        if not valid_audio_tariff(checked) or checked['package_id']!=expected_package:
+            raise ValueError('Неизвестный аудиотариф.')
+    elif checked.get('order_type') == 'photo':
+        if repeat_order_value(checked,'photo',photo_tariff_value(checked)) != (checked['amount_kopecks'], checked['product_name']):
+            raise ValueError('Неизвестный фототариф.')
+    elif checked.get('order_type') == 'cartoon':
+        # Сумма уже сверена с сохранённым заказом: ранее выданные счета
+        # остаются действительными после изменения прайса.
+        tariff = cartoon_tariff_value(checked)
+        # Сохраняем совместимость с уже выданными счетами короткого формата.
+        names = {tariff[1]} if tariff else set()
+        if checked['tariff'] == 'short':
+            names.add('Мульт-открытка (10-15 сек)')
+        if checked.get('promo_token'):
+            if repeat_order_value(checked,'cartoon',tariff)!=(checked['amount_kopecks'],checked['product_name']):
+                raise ValueError('Некорректная скидка мульт-тарифа.')
+        elif checked['product_name'] not in names or order_id.startswith('promo_'):
+            raise ValueError('Неизвестный мульт-тариф.')
+    elif checked.get('order_type') == 'musical':
+        if repeat_order_value(checked,'music_card',MUSICAL_TARIFFS.get(checked['tariff'])) != (checked['amount_kopecks'], checked['product_name']):
+            raise ValueError('Неизвестный музыкальный тариф.')
+    elif (checked.get('package_id') or '').startswith('promo1111_'):
+        from promo1111 import validate_order
+        validate_order(checked)
+    elif (checked["credits"] not in PACKAGES or PACKAGES[checked["credits"]][1] != checked["product_name"]
+          or (order.get("sale_campaign") and checked["amount_kopecks"] != PACKAGES[checked["credits"]][0])):
+        raise ValueError("Неизвестный пакет.")
+
+
 class ProdamusPayments:
     def __init__(self, config: Config):
         if not config.prodamus_domain or not config.prodamus_secret_key:
@@ -186,6 +232,7 @@ class ProdamusPayments:
         self.bot_link = config.bot_link
         self.config = config
 
+    @invoice_guard
     async def create_payment_link(self, user_id: int, credits: int | None = None, *, promo: bool = False,
                                   order_id: str | None = None, amount: int | None = None,
                                   description: str | None = None) -> str:
@@ -254,6 +301,7 @@ class ProdamusPayments:
         return link
 
     async def _request_payment_link(self, data: dict) -> str:
+        await guard_invoice_order(data.get('order_id'),int(data['_param_user_id']) if data.get('_param_user_id') else None)
         query = urlencode(flatten_fields(data), quote_via=quote)
         # Не повторяем запрос автоматически: Prodamus мог создать ссылку до таймаута.
         async with aiohttp.ClientSession(
@@ -278,6 +326,7 @@ class ProdamusPayments:
         logger.info(f"Создан счет: {description}, сумма: {amount} ₽, order_id: {order_id}")
         return link
 
+    @invoice_guard
     async def create_audio_payment_link(
         self, user_id: int, audio_format: str, scenario: str, details: str, style: str | None,
         prompt: str, tags: str, title: str, *, order_id: str,
@@ -382,6 +431,7 @@ class ProdamusPayments:
         await update_cartoon_order(order_id, payment_link=link)
         return link
 
+    @invoice_guard
     async def create_musical_payment_link(self, *, order_id: str, amount: int, description: str) -> str:
         order = await get_musical_order(order_id)
         if isinstance(amount,bool) or not isinstance(amount,int) or not order or order['status'] != 'pending' or order['amount_kopecks'] != amount * 100 or order['product_name'] != description:
@@ -468,45 +518,6 @@ class ProdamusPayments:
             raise ValueError("Идентификатор пакета не соответствует заказу.")
         if "customer_extra" in data:
             _validate_customer_metadata(data, order, package_id)
-        # Сумма уже сверена с сохранённым заказом выше: смена прайса не должна
-        # блокировать оплату ссылки, выданной до изменения цены.
-        checked = friday.base_order(order)
-        checked.pop('sale_campaign', None)
-        if checked.get('order_type') == 'ded_moroz':
-            from ded_moroz_sales import validate_order
-            validate_order(checked)
-        elif checked.get('order_type') == 'animation':
-            if (checked['is_admin'] or ANIMATION_TARIFFS.get(checked['tariff']) !=
-                    (checked['amount_kopecks'], checked['quantity'], checked['product_name'])):
-                raise ValueError('Неизвестный тариф оживления фото.')
-        elif checked.get('order_type') == 'audio':
-            expected_package = 'audio_gift_first' if checked['amount_kopecks']==39200 else 'audio_'+checked['audio_format']
-            if not valid_audio_tariff(checked) or checked['package_id']!=expected_package:
-                raise ValueError('Неизвестный аудиотариф.')
-        elif checked.get('order_type') == 'photo':
-            if repeat_order_value(checked,'photo',photo_tariff_value(checked)) != (checked['amount_kopecks'], checked['product_name']):
-                raise ValueError('Неизвестный фототариф.')
-        elif checked.get('order_type') == 'cartoon':
-            # Сумма уже сверена с сохранённым заказом: ранее выданные счета
-            # остаются действительными после изменения прайса.
-            tariff = cartoon_tariff_value(checked)
-            # Сохраняем совместимость с уже выданными счетами короткого формата.
-            names = {tariff[1]} if tariff else set()
-            if checked['tariff'] == 'short':
-                names.add('Мульт-открытка (10-15 сек)')
-            if checked.get('promo_token'):
-                if repeat_order_value(checked,'cartoon',tariff)!=(checked['amount_kopecks'],checked['product_name']):
-                    raise ValueError('Некорректная скидка мульт-тарифа.')
-            elif checked['product_name'] not in names or order_id.startswith('promo_'):
-                raise ValueError('Неизвестный мульт-тариф.')
-        elif checked.get('order_type') == 'musical':
-            if repeat_order_value(checked,'music_card',MUSICAL_TARIFFS.get(checked['tariff'])) != (checked['amount_kopecks'], checked['product_name']):
-                raise ValueError('Неизвестный музыкальный тариф.')
-        elif (checked.get('package_id') or '').startswith('promo1111_'):
-            from promo1111 import validate_order
-            validate_order(checked)
-        elif (checked["credits"] not in PACKAGES or PACKAGES[checked["credits"]][1] != checked["product_name"]
-              or (order.get("sale_campaign") and checked["amount_kopecks"] != PACKAGES[checked["credits"]][0])):
-            raise ValueError("Неизвестный пакет.")
+        validate_stored_order(order)
         return order, payment_id
 

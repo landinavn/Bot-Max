@@ -1,7 +1,9 @@
 """Запуск бота: python bot.py. Long polling используется для разработки."""
+from safe_logging import get_logger
 
 import asyncio
 import logging
+import os
 
 from maxapi import Dispatcher
 from maxapi.context import MemoryContext
@@ -22,15 +24,18 @@ from animation_orders import PaidAnimationWorker
 from payment_incidents import PaymentIncidentWorker
 from multstudio.bootstrap import configure as configure_studio
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def configure_logging() -> None:
+    from safe_logging import install_safe_logging
+    install_safe_logging()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    install_safe_logging()
 
 
 async def main() -> None:
@@ -51,6 +56,14 @@ async def main() -> None:
             use_create_task=True,
             event_isolation=SimpleEventIsolation(),
         )
+        from private_media import MediaScopeMiddleware
+        dispatcher.register_outer_middleware(MediaScopeMiddleware())
+        if os.environ.get('PRIVACY_ENABLED', '').strip().lower() == 'true':
+            from privacy.max_handlers import register_max_privacy
+            register_max_privacy(dispatcher)
+        if config.max_linking_enabled:
+            from account_linking.bootstrap import configure as configure_linking
+            configure_linking(dispatcher, config)
         studio_worker = None
         try:
             studio_worker = await configure_studio(bot, dispatcher, config)

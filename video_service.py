@@ -1,4 +1,5 @@
 """Генерация видео PiAPI/Kling: повторы внутренних ошибок и ограниченное ожидание."""
+from safe_logging import get_logger
 
 import asyncio
 import json
@@ -12,7 +13,7 @@ import httpx
 from config import Config
 from image_service import count_people_in_photo
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 TASK_URL = "https://api.piapi.ai/api/v1/task"
 POLL_INTERVAL = 15
 REQUEST_TIMEOUT = 30
@@ -128,6 +129,8 @@ async def _request(client, method: str, url: str, key: str, **kwargs) -> dict:
 
 
 async def create_video_task(image_url: str, prompt: str) -> str:
+    from private_media import provider_input
+    provider_input(image_url, 'piapi-kling')
     """Создать платную задачу Kling; POST автоматически не повторяется."""
     if not _is_https_url(image_url):
         raise ValueError("Для PiAPI нужна HTTPS-ссылка на изображение.")

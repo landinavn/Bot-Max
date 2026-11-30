@@ -1,4 +1,7 @@
 """Загрузка в MAX и создание плакатов через OpenAI Images API."""
+from media_policy import private_enabled,generation_scope
+from safe_logging import get_logger
+from private_media import is_private
 
 import asyncio
 import base64
@@ -36,7 +39,7 @@ from mother_storyboard import AVATAR_PROMPT as MOTHER_AVATAR_PROMPT, BIRTHDAY_DE
 MAX_PHOTO_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1_000_000
 OPENAI_BASE_URL = "https://api.openai.com/v1"
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 FONT_PATH = Path(__file__).resolve().parent / "font.ttf"
 EMOJI_FONT_PATH = Path(__file__).resolve().parent / "NotoColorEmoji.ttf"
@@ -415,9 +418,9 @@ class GenerationLimitError(ImageGenerationError):
 
 
 def _raise_api_error(response: httpx.Response) -> None:
-    """Записать полный ответ OpenAI в лог и классифицировать ошибку API."""
+    """Classify the response in memory; log only an allowed HTTP status."""
     body = response.text
-    logger.error("OpenAI Images API error: HTTP %s; response body: %s", response.status_code, body)
+    logger.event('api_error', level=logging.ERROR, product='image', http_status=response.status_code)
     code = ""
     try:
         payload = response.json()
@@ -445,18 +448,30 @@ def _raise_api_error(response: httpx.Response) -> None:
     raise ImageGenerationError(f"API генерации вернул ошибку HTTP {response.status_code}.")
 
 
-async def fix_text_with_ai(text: str) -> str:
-    """Исправить поздравление через тот же OpenAI endpoint и прокси, что и фото."""
+def postcard_correction_payload(text):
     validate_card_text(text)
-    config = Config.from_env()
-    if not config.image_api_key:
-        raise GenerationNotConfigured("Не задан IMAGE_API_KEY для коррекции текста.")
     instruction = (
         "Ты профессиональный корректор. Исправь орфографические и грамматические "
         "ошибки в следующем тексте для открытки, но сохрани смысл и имена. "
         "Сохрани все эмодзи и переносы строк. "
         "Верни ТОЛЬКО исправленный текст без кавычек и комментариев:"
     )
+    return {"model": "gpt-4o-mini", "temperature": 0, "messages": [
+        {"role": "system", "content": instruction},
+        {"role": "user", "content": text},
+    ]}
+
+
+def image_edit_payload(model, quality, prompt, size):
+    return {"model": model, "quality": quality, "prompt": prompt, "size": size}
+
+
+async def fix_text_with_ai(text: str) -> str:
+    """Исправить поздравление через тот же OpenAI endpoint и прокси, что и фото."""
+    payload = postcard_correction_payload(text)
+    config = Config.from_env()
+    if not config.image_api_key:
+        raise GenerationNotConfigured("Не задан IMAGE_API_KEY для коррекции текста.")
     try:
         async with httpx.AsyncClient(
             proxy=config.openai_proxy_url, timeout=60, trust_env=False, follow_redirects=False,
@@ -466,19 +481,15 @@ async def fix_text_with_ai(text: str) -> str:
                 http_client=http_client, max_retries=0,
             ) as client:
                 result = await client.chat.completions.create(
-                    model="gpt-4o-mini", temperature=0,
-                    messages=[
-                        {"role": "system", "content": instruction},
-                        {"role": "user", "content": text},
-                    ],
+                    **payload,
                 )
     except APIStatusError as exc:
-        logger.error("Коррекция текста OpenAI: HTTP %s; ответ: %s", exc.status_code, exc.response.text)
+        logger.event('api_error', level=logging.ERROR, product='image', http_status=exc.status_code, error=exc)
         _raise_api_error(exc.response)
     except APITimeoutError as exc:
         raise GenerationTimeoutError("OpenAI не успел исправить текст.") from exc
     except APIConnectionError as exc:
-        logger.error("Ошибка соединения OpenAI при коррекции текста: %s", exc)
+        logger.event('request_failed', level=logging.ERROR, product='image', error=exc)
         raise ImageGenerationError("Не удалось подключиться к OpenAI для коррекции текста.") from exc
     if not result.choices or result.choices[0].finish_reason != "stop":
         raise ImageGenerationError("OpenAI не вернул полное исправленное поздравление.")
@@ -491,6 +502,9 @@ async def fix_text_with_ai(text: str) -> str:
 
 
 async def _download_photo(session: aiohttp.ClientSession, photo_url: str) -> bytes:
+    if is_private(photo_url):
+        from private_media import read_bytes
+        return (await read_bytes(photo_url, limit=MAX_PHOTO_BYTES))[0]
     logger.info("HTTP GET: загрузка изображения.")
     async with session.get(photo_url, timeout=aiohttp.ClientTimeout(total=60)) as response:
         if response.status != 200:
@@ -519,7 +533,7 @@ def _validate_inputs(photo_url: str, sphere: str) -> None:
     if not isinstance(photo_url, str):
         raise TypeError("photo_url должен быть строкой.")
     parsed = urlsplit(photo_url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    if not is_private(photo_url) and (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password):
         raise ValueError("photo_url должен быть HTTPS URL без учётных данных.")
     if not isinstance(sphere, str) or not 1 <= len(sphere.strip()) <= 200:
         raise ValueError("Описание мечты должно содержать от 1 до 200 символов.")
@@ -530,6 +544,8 @@ async def count_people_in_photo(image_url: str) -> int:
     try:
         _validate_inputs(image_url, 'Подсчёт людей')
         config = Config.from_env()
+        from private_media import generation_policy
+        generation_policy(config,image_url)
         if not config.image_api_key:
             logger.warning('Подсчёт людей недоступен: не задан IMAGE_API_KEY. Возвращаю 0.')
             return 0
@@ -538,10 +554,15 @@ async def count_people_in_photo(image_url: str) -> int:
         ) as http_client:
             async with AsyncOpenAI(api_key=config.image_api_key, base_url=OPENAI_BASE_URL,
                                    http_client=http_client, max_retries=0) as client:
+                vision_input = image_url
+                if is_private(image_url):
+                    from private_media import read_bytes
+                    raw, mime = await read_bytes(image_url, limit=MAX_PHOTO_BYTES)
+                    vision_input = 'data:'+mime+';base64,'+base64.b64encode(raw).decode('ascii')
                 result = await client.chat.completions.create(model='gpt-4o-mini', temperature=0, max_tokens=10,
                     messages=[{'role': 'user', 'content': [
                         {'type': 'text', 'text': "Count the number of people in this image. Return ONLY the number, nothing else. If you can't count, return 0."},
-                        {'type': 'image_url', 'image_url': {'url': image_url, 'detail': 'auto'}},
+                        {'type': 'image_url', 'image_url': {'url': vision_input, 'detail': 'auto'}},
                     ]}])
         if result.choices and result.choices[0].finish_reason == 'stop':
             text = result.choices[0].message.content
@@ -589,6 +610,8 @@ async def _generate_image_bytes(
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
     image_size: str = '1024x1536'
 ) -> list[bytes]:
+    from private_media import generation_policy
+    generation_policy(config,photo_url,style_reference_url,*(style_reference_urls or ()))
     if image_size not in ('1024x1536', '1536x1024'):
         raise ValueError('Неподдерживаемый формат кадра.')
     if not config.image_api_key or not config.image_model:
@@ -670,8 +693,7 @@ async def _generate_image_bytes(
         logger.info("Эндпоинт API: %s/images/edits, quality: %s", OPENAI_BASE_URL, config.image_quality)
         async with _image_api_client(config) as client:
             raw = await client.images.with_raw_response.edit(
-                model=config.image_model, quality=config.image_quality,
-                prompt=prompt, size=image_size,
+                **image_edit_payload(config.image_model, config.image_quality, prompt, image_size),
                 image=image_input,
             )
             response = raw.http_response
@@ -680,24 +702,21 @@ async def _generate_image_bytes(
             try:
                 payload = response.json()
             except ValueError as exc:
-                logger.error(
-                    "OpenAI Images API invalid JSON: HTTP %s; response body: %s",
-                    response.status_code, response.text,
-                )
+                logger.event('invalid_response', level=logging.ERROR, product='image', http_status=response.status_code)
                 raise ImageGenerationError("OpenAI вернул некорректный JSON.") from exc
     except APIStatusError as exc:
         _raise_api_error(exc.response)
     except (asyncio.TimeoutError, APITimeoutError) as exc:
-        logger.error("Подробная ошибка OpenAI: %r; причина: %r", exc, exc.__cause__)
+        logger.event('request_failed', level=logging.ERROR, product='image', error=exc)
         raise GenerationTimeoutError("Превышено время ожидания ответа API.") from exc
     except (aiohttp.ClientError, APIConnectionError) as exc:
-        logger.error("Подробная ошибка OpenAI: %r; причина: %r", exc, exc.__cause__)
+        logger.event('request_failed', level=logging.ERROR, product='image', error=exc)
         raise ImageGenerationError(f"Ошибка API: {exc}") from exc
     except ImageGenerationError:
         # HTTP-ответ уже записан в _raise_api_error; сохранить тип ошибки.
         raise
     except Exception as exc:
-        logger.error("Подробная ошибка OpenAI: %r", exc)
+        logger.event('request_failed', level=logging.ERROR, product='image', error=exc)
         raise ImageGenerationError(f"Ошибка API: {exc}") from exc
 
     try:
@@ -738,6 +757,14 @@ async def _generate_image_bytes(
 
 def _storage_client(config: Config):
     """Подготовка хранилища до платного запроса генерации."""
+    from private_media import generation_policy
+    generation_policy(config)
+    if private_enabled(config):
+        from private_media import current_access, PrivateMedia
+        current_access()
+        private=PrivateMedia(config)
+        try: private.preflight()
+        finally: private.close()
     if not config.storage_bucket:
         raise GenerationNotConfigured("Задайте STORAGE_BUCKET.")
     if not config.storage_access_key_id or not config.storage_secret_access_key:
@@ -763,6 +790,11 @@ def _storage_client(config: Config):
 
 
 def _store_image(client, config: Config, image_path: Path) -> str:
+    from private_media import generation_policy
+    generation_policy(config)
+    if private_enabled(config):
+        from private_media import store_path
+        return store_path(config,image_path,'image/png',purpose='image-output')
     key = f"vision-boards/{uuid4().hex}.png"
     logger.info("Запрос Yandex Object Storage: сохранение изображения (%d байт).", image_path.stat().st_size)
     with image_path.open("rb") as image_file:
@@ -814,12 +846,19 @@ async def _generate_and_store(
                 image_path = Path(directory) / "generated.png"
                 await asyncio.to_thread(image_path.write_bytes, image_bytes)
                 result_url = await asyncio.to_thread(_store_image, client, config, image_path)
-            if urlsplit(result_url).scheme != "https":
+            if not is_private(result_url) and urlsplit(result_url).scheme != "https":
                 raise ImageGenerationError("Хранилище вернуло ссылку без HTTPS.")
             result_urls.append(result_url)
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 for result_url in result_urls:
+                    if is_private(result_url):
+                        from private_media import PrivateMedia, current_access
+                        access = current_access()
+                        service = PrivateMedia(config)
+                        try: await asyncio.to_thread(service.stat, result_url, access)
+                        finally: await asyncio.to_thread(service.close)
+                        continue
                     logger.info("HTTP HEAD: проверка публичной ссылки изображения.")
                     async with session.head(result_url) as response:
                         if response.status != 200:
@@ -841,6 +880,7 @@ async def _generate_and_store(
             await asyncio.to_thread(client.close)
 
 
+@generation_scope('vision_board')
 async def generate_vision_board(photo_url: str, sphere: str) -> str:
     """Создать плакат через OpenAI и вернуть постоянный публичный HTTPS URL.
 
@@ -854,16 +894,13 @@ async def generate_vision_board(photo_url: str, sphere: str) -> str:
     return (await _generate_and_store(photo_url, sphere))[0]
 
 
+@generation_scope('vision_board')
 async def generate_vision_boards(photo_url: str, sphere: str) -> list[str]:
     """Получить одно изображение (n=1), сохранив интерфейс списка URL."""
     return await _generate_and_store(photo_url, sphere, count=1)
 
 
-async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme_info: str | None = None, preview: bool = False) -> list[str]:
-    """Создать открытку по режиму, наложить поздравление и сохранить в S3."""
-    if mode not in POSTCARD_PROMPTS:
-        raise ValueError(f"Неизвестный режим открытки: {mode}")
-    validate_card_text(card_text)
+def postcard_prompt(mode, theme_info=None):
     base_prompt = POSTCARD_PROMPTS[mode]
     if mode in {'mode_teacher', 'mode_coach'}:
         if not isinstance(theme_info, str) or not theme_info.strip() or len(theme_info) > MAX_THEME_INFO_LENGTH:
@@ -878,11 +915,20 @@ async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme
         "Use photorealistic photography, vivid harmonious colors and natural anatomy. "
         "Keep the bottom 22% empty for a greeting added later by software; keep faces outside this area. "
     )
-    prompt = (
+    return (
         base_prompt + "\n\nPreserve every reference person's identity, facial features, "
         "hairstyle, age and skin tone. Do not remove or add people. "
         + layout + "Do not add any text or watermarks."
     )
+
+
+@generation_scope('postcards')
+async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme_info: str | None = None, preview: bool = False) -> list[str]:
+    """Создать открытку по режиму, наложить поздравление и сохранить в S3."""
+    if mode not in POSTCARD_PROMPTS:
+        raise ValueError(f"Неизвестный режим открытки: {mode}")
+    validate_card_text(card_text)
+    prompt = postcard_prompt(mode, theme_info)
     kwargs = {'preview_watermark': True} if preview else {}
     return await _generate_and_store(photo_url, "Открытка", prompt_override=prompt, postcard_text=card_text, postcard_mode=mode, **kwargs)
 
@@ -1461,6 +1507,7 @@ CARTOON_AVATAR_THEMES = {
 }
 
 
+@generation_scope('cartoon')
 async def generate_cartoon_avatar(photo_url: str, mode: str) -> str:
     if mode not in CARTOON_AVATAR_THEMES and mode not in CARTOON_IMAGE_PROMPTS:
         raise ValueError('Неизвестный стиль мульт-аватара.')
@@ -1472,6 +1519,7 @@ async def generate_cartoon_avatar(photo_url: str, mode: str) -> str:
     return urls[0]
 
 
+@generation_scope('photosession')
 async def generate_photosession_frame(photo_url: str, prompt: str, *, style_reference_url: str | None = None,
                                       style_reference_urls: tuple[str, ...] | None = None,
                                       style_reference_scope: str = 'all',
@@ -1557,6 +1605,8 @@ def _prepare_max_image(data: bytes) -> tuple[bytes, str]:
 
 
 async def upload_image_for_max(bot: Bot, image_url: str) -> AttachmentUpload:
+    from private_media import is_private,upload_for_max,current_access
+    if is_private(image_url):return await upload_for_max(bot,image_url,current_access(),kind='image')
     """Скачать результат из S3 и загрузить байты в MAX, получив media token."""
     _validate_inputs(image_url, "poster")
     try:
@@ -1612,7 +1662,7 @@ async def create_cartoon_avatar_preview(original_image_url: str) -> str:
             path = Path(directory)/'preview.png'
             await asyncio.to_thread(path.write_bytes, marked)
             url = await asyncio.to_thread(_store_image, client, config, path)
-        if urlsplit(url).scheme != 'https':
+        if not is_private(url) and urlsplit(url).scheme != 'https':
             raise ImageGenerationError('Превью аватара не получило HTTPS-ссылку.')
         return url
     finally:

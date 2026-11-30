@@ -13,6 +13,7 @@ from database import mark_photo_paid, mark_cartoon_paid, add_credits, mark_audio
 from database import mark_animation_paid
 from prodamus import ProdamusPayments, parse_form_fields, verify_signature
 from payment_incidents import record_payment_incident, resolve_payment_incident
+from payment_receipts.guard import PaymentAuthorizationError
 
 logger = get_logger(__name__)
 
@@ -116,6 +117,9 @@ def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical
             )
             logger.info("Prodamus: %s.", "кредиты начислены" if credited else "повтор уведомления")
             return await accepted_payment(payment_id)
+        except PaymentAuthorizationError:
+            logger.error('Prodamus: начисление требует обязательного платёжного реестра.')
+            return web.Response(status=503, text='Please retry')
         except (ValueError, TypeError, UnicodeError, RecursionError, sqlite3.IntegrityError) as exc:
             if signed_success:
                 try:

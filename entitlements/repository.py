@@ -103,7 +103,7 @@ class EntitlementRepository:
         await self._ledger(db, grant, operation, spec.quantity, key, parent=parent, metadata=metadata)
         return gid
 
-    async def grant(self, event, *, idempotency_key):
+    async def grant(self, event, *, idempotency_key, payment_permit=None):
         if type(event) is not VerifiedGrantEvent or type(event.source) is not str or event.source not in SOURCES:
             raise InvalidOperation('Нужно доверенное подтверждённое событие.')
         owner = account_id(event.account_id)
@@ -129,6 +129,12 @@ class EntitlementRepository:
         async with connect(self.path, self.timeout) as db:
             async with transaction(db):
                 await self._owner(db, owner)
+                if any(spec.bucket == 'paid' for spec in event.grants):
+                    from payment_receipts.guard import grant_binding, permit_write
+
+                    package = event.grants[0].package_ref
+                    await permit_write(db, payment_permit, 'web', 'entitlement', event.external_id,
+                                       package, grant_binding(event, idempotency_key))
                 previous = await self._previous(db, idempotency_key, owner, 'grant', payload)
                 if previous: return await self._event_grants(db, previous)
                 found = await one(db, 'SELECT * FROM entitlement_events WHERE source=? AND external_id=?',

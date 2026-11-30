@@ -192,12 +192,15 @@ async def claim(user_id,admin=None,*,payment_key=None):
     return row if row and await allowed(row,admin) else None
 
 
-async def mark_paid(key,payment_id, *, database_path=None, check_order=None):
+async def mark_paid(key,payment_id, *, database_path=None, check_order=None, payment_permit=None):
     async with aiosqlite.connect(database_path if database_path is not None else database.DATABASE_PATH,timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE');db.row_factory=aiosqlite.Row
         async with db.execute('SELECT * FROM ded_moroz_payments WHERE order_id=?',(key,)) as cur:row=await cur.fetchone()
         if not row:raise ValueError('Заказ Деда Мороза не найден.')
         row=dict(row);validate_order(row)
+        from payment_receipts.guard import authorize_max
+
+        await authorize_max(db, 'ded_moroz', row, payment_id, payment_permit)
         if check_order is not None:
             await check_order(db, row)
         if row['status']=='paid':

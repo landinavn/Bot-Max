@@ -19,8 +19,12 @@ from prodamus import _kopecks, validate_saved_payment
 from web_payment_checkout import FORM_HOST, SyntheticPayform, WebCheckoutService, WebCheckoutStore
 
 import database
+import payment_recovery
 from ded_moroz_sales import mark_paid as mark_ded_moroz_paid
-from .registry import Observation, ReceiptRegistry, RegistryUnavailable, fingerprint, new_private_file, verify_private_file
+from .guard import PaymentAuthorizationError, grant_binding, install_target_guard, target_guard
+from .registry import (KEY_FILTER, Observation, ReceiptRegistry, RegistryUnavailable, fingerprint, key,
+                       new_private_file, technical, verify_private_file)
+from .witness import IndependentWitness, MandatoryRegistry
 
 
 MERCHANT = 'payment-core-test'
@@ -62,11 +66,15 @@ async def _one(db, query, values=()):
 
 
 class SyntheticSettlement:
-    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True):
+    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True, witness=None):
         self.root = directory.absolute()
         self.form = ProdamusForm(MERCHANT, FORM_HOST, secret)
         self.clock = clock
-        self.registry = ReceiptRegistry(self.root, clock=clock)
+        if witness is not None and type(witness) is not IndependentWitness:
+            raise ValueError('Explicit independent synthetic witness required')
+        self.witness = witness
+        self.registry = (ReceiptRegistry(self.root, clock=clock) if witness is None
+                         else MandatoryRegistry(self.root, witness, clock=clock))
         self.max_path = self.root / 'max-synthetic.sqlite3'
         self.checkout_path = self.root / 'web-orders-synthetic.sqlite3'
         self.rights_path = self.root / 'web-rights-synthetic.sqlite3'
@@ -81,9 +89,9 @@ class SyntheticSettlement:
         self.identifier = PaymentIdentifier(self.form, self.orders)
 
     @classmethod
-    async def provision(cls, directory: Path, secret: str, *, clock=time.time):
+    async def provision(cls, directory: Path, secret: str, *, clock=time.time, witness=None):
         """One-time setup. Opening a scope and accepting webhooks never create it."""
-        scope = cls(directory, secret, clock=clock)
+        scope = cls(directory, secret, clock=clock, witness=witness)
         scope.root.mkdir(mode=0o700, exist_ok=False)
         identity = scope.registry.provision()
         for path in (scope.max_path, scope.checkout_path, scope.rights_path):
@@ -100,8 +108,16 @@ class SyntheticSettlement:
                     await db.execute('CREATE TABLE accounts(id TEXT PRIMARY KEY NOT NULL)')
                     for statement in RIGHTS_DDL.values():
                         await db.execute(statement)
+                if witness is not None and path in scope.target_paths.values():
+                    audience = 'max' if path == scope.max_path else 'web'
+                    await install_target_guard(db, identity, audience, witness.key_path, witness.key_pin)
+                    new_private_file(Path(str(path) + '.mandatory'))
                 await db.commit()
         return scope
+
+    @property
+    def target_paths(self):
+        return {'max': self.max_path, 'web': self.rights_path}
 
     async def _verify_scope(self):
         identity = await self.registry.identity()
@@ -111,14 +127,30 @@ class SyntheticSettlement:
             verify_private_file(path)
             async with aiosqlite.connect(path.as_uri() + '?mode=ro', uri=True) as db:
                 marker = await _one(db, 'SELECT identity FROM synthetic_payment_scope')
+                if self.witness is None and await target_guard(db) is not None:
+                    raise RegistryUnavailable('Mandatory scope requires its independent witness')
             if not marker or marker[0] != identity:
                 raise RegistryUnavailable('Target database is outside the synthetic payment scope')
+        if self.witness is not None:
+            await self.registry.verify_targets(self.target_paths)
         return identity
 
-    async def hold_photo_recovery(self, payment_id, order_num):
+    async def hold_photo_recovery(self, payment_id, order_num, user_id=None, recovery_number=None):
         await self._verify_scope()
         reference = PaymentReference(self.form.merchant_id, payment_id)
         await self.registry.hold_manual(reference, order_num)
+        if self.witness is not None and type(user_id) is int and user_id > 0 and technical(recovery_number):
+            binding = payment_recovery.recovery_binding(user_id, payment_id, recovery_number, order_num)
+
+            def remember(db, _):
+                original = self.registry._execution(db, reference)
+                if (original is None or original['order_num'] != order_num
+                        or original['reason'] != 'manual_recovery_required'):
+                    return
+                db.execute('INSERT OR IGNORE INTO manual_recoveries VALUES (?,?,?,?,?,?,?)',
+                           (*key(reference), order_num, recovery_number, user_id, binding))
+
+            await self.registry._run(remember)
 
     async def webhook(self, request):
         try:
@@ -128,7 +160,7 @@ class SyntheticSettlement:
             outcome = await self.receive(*decoded)
             if outcome.outcome == 'rejected':
                 return self._rejected(outcome)
-        except (RegistryUnavailable, AccountStorageError, AccountStoreBusy, sqlite3.Error, OSError):
+        except (RegistryUnavailable, PaymentAuthorizationError, AccountStorageError, AccountStoreBusy, sqlite3.Error, OSError):
             return web.Response(status=503, text='Please retry')
         return web.Response(text='OK')
 
@@ -139,6 +171,7 @@ class SyntheticSettlement:
         return web.Response(status=status, text='Invalid notification')
 
     async def receive(self, data, signature):
+        received_at = int(self.clock())
         decision = await self.identifier.identify(data, signature)
         evidence = decision.evidence
         if decision.outcome == 'rejected' or (decision.outcome == 'ignored' and evidence is None):
@@ -152,31 +185,54 @@ class SyntheticSettlement:
 
         order = decision.order
         reason = decision.reason if decision.outcome == 'reconciliation_required' else None
+        if reason and order is None:
+            matches = (await self.orders.lookup(evidence.order_num, evidence.reference)).matches
+            if len(matches) == 1:
+                order = matches[0].identity
         intent = None
         paid_at = None
+        has_binding = '_param_binding' in data
+        historical = decision.outcome == 'duplicate' and order is not None and order.channel == 'max'
+        if historical and self.witness is not None:
+            async with aiosqlite.connect(self.max_path.as_uri() + '?mode=ro', uri=True) as db:
+                table = next(table for table, product in MAX_TABLES.items() if product == order.product)
+                stamp = await _one(db, f'SELECT paid_at FROM {table} WHERE order_id=? AND provider_payment_id=?',
+                                   (order.order_num, evidence.reference.provider_payment_id))
+            if not stamp or not stamp[0]:
+                historical = False
+                reason = 'native_history_unverified'
         if evidence.status != 'success':
             reason = reason or 'provider_termination'
         elif not reason and order.channel == 'web':
-            paid_at = payment_time(data.get('date'))
-            if paid_at is None or paid_at > int(self.clock()) + 60:
+            paid_at = payment_time(data['date']) if 'date' in data else None
+            if 'date' in data and (paid_at is None or paid_at > received_at + 60):
                 reason = 'web_payment_time_unverified'
+            elif has_binding:
+                intent = await self.web.match_checkout_binding(order.order_num, data['_param_binding'], paid_at=paid_at)
             else:
-                intent = await self.web.match_checkout_binding(
-                    order.order_num, data.get('_param_binding'), paid_at=paid_at,
+                intent = await self.web.store.issued_intent(
+                    order.order_num, paid_at=paid_at, require_ready=True,
                 )
-                if intent is None or intent.order != order:
-                    reason = 'web_entitlement_unverified'
+            if not reason and (intent is None or intent.order != order):
+                reason = 'web_entitlement_unverified'
 
-        currency = data.get('currency', 'RUB' if order is not None and order.channel == 'max' else None)
+        currency = data.get('currency', 'RUB' if order is not None else None)
         currency = currency.upper() if isinstance(currency, str) and currency.upper() in ('RUB', 'EUR', 'USD') else None
         amount = payment_amount(data)
         event = fingerprint(
             evidence.order_num, evidence.status, evidence.order_snapshot, amount, currency,
             paid_at, reason, intent.binding if intent is not None else None,
         )
+        if intent is not None and reason is None and paid_at is None:
+            # Only the first observation needs to be timely. Keep retries stable across expiry.
+            observed = await self.web.store.issued_intent(
+                order.order_num, paid_at=received_at, require_ready=not has_binding,
+            )
+            if observed != intent:
+                reason = 'web_payment_time_unverified'
         state = await self.registry.accept(Observation(
             evidence.reference, evidence.order_num, event, order, intent.binding if intent is not None else None,
-            reason, historical=decision.outcome == 'duplicate' and order is not None and order.channel == 'max',
+            reason, historical=historical,
             amount_kopecks=amount, currency=currency,
         ))
         if state in ('received', 'settlement_pending'):
@@ -200,6 +256,9 @@ class SyntheticSettlement:
             return
 
         try:
+            if job['product'] == 'photo_recovery':
+                await self._apply_manual(job, reference)
+                return
             found = await self.orders.lookup(job['order_num'], reference)
             if len(found.matches) != 1:
                 raise SettlementConflict('Order is missing or ambiguous')
@@ -214,6 +273,8 @@ class SyntheticSettlement:
                     raise SettlementConflict('Native receipt conflicts with this settlement')
             if job['reason']:
                 recorded = await self._recorded_disputed_grant(order, saved.legacy_max, reference)
+                if recorded and self.witness is not None:
+                    await self.registry.verify_targets(self.target_paths, publish=order.channel)
                 await self.registry.finish(reference, reason=None if recorded else 'pending_dispute')
                 return
             if order.channel == 'max':
@@ -223,7 +284,36 @@ class SyntheticSettlement:
         except (SettlementConflict, ValueError, EntitlementError):
             await self.registry.finish(reference, reason='target_binding_conflict')
         else:
+            if self.witness is not None:
+                await self.registry.verify_targets(self.target_paths, publish=job['channel'])
             await self.registry.finish(reference)
+
+    async def _apply_manual(self, job, reference):
+        if self.witness is None:
+            raise SettlementConflict('Manual payment requires a mandatory scope')
+        request = await self.registry._run(lambda db, _: db.execute(
+            f'SELECT order_num,order_number,owner,binding FROM manual_recoveries WHERE {KEY_FILTER}',
+            key(reference),
+        ).fetchone())
+        if not request or (request['order_num'], request['binding']) != (job['order_num'], job['snapshot']):
+            raise SettlementConflict('Manual payment binding changed')
+        if job['reason']:
+            async with aiosqlite.connect(self.max_path.as_uri() + '?mode=ro', uri=True) as db:
+                applied = await _one(db, 'SELECT 1 FROM payment_recoveries WHERE provider_payment_id=? AND photo_order_id=? AND user_id=?',
+                                     (reference.provider_payment_id, job['order_num'], request['owner']))
+            if not applied:
+                await self.registry.finish(reference, reason='pending_dispute')
+                return
+        else:
+            permit = await self.registry.authorize_target(
+                reference, 'max', 'photo_recovery', reference.provider_payment_id, job['order_num'], job['snapshot'],
+            )
+            await payment_recovery.fulfill_authorized_recovery(
+                self.max_path, user_id=request['owner'], receipt=reference.provider_payment_id,
+                order_number=request['order_number'], photo_order=request['order_num'], permit=permit,
+            )
+        await self.registry.verify_targets(self.target_paths, publish='max')
+        await self.registry.finish(reference)
 
     async def _recorded_disputed_grant(self, order, native, reference):
         if order.channel == 'max':
@@ -265,6 +355,10 @@ class SyntheticSettlement:
         ):
             raise SettlementConflict('MAX order is not available')
         kwargs = {'database_path': self.max_path, 'check_order': verify}
+        if self.witness is not None:
+            kwargs['payment_permit'] = await self.registry.authorize_target(
+                reference, 'max', order.product, receipt, order.order_num, order.snapshot,
+            )
         if order.product == 'credits':
             await database.add_credits(
                 int(order.owner), native['credits'], payment_order_id=order.order_num,
@@ -278,16 +372,22 @@ class SyntheticSettlement:
         if not intent or (intent.order, intent.binding) != (order, job['entitlement']):
             raise SettlementConflict('Web entitlement does not match the recorded attempt')
         verify_private_file(self.rights_path)
-        external_id = _entitlement_event(reference)
-        await self.ledger.grant(
-            VerifiedGrantEvent(
-                order.owner, 'synthetic', external_id, job['received_at'],
-                (GrantSpec('image_credit', intent.credits, intent.products, package_ref=order.order_num),),
-                (('policy_version', order.offer_version),),
-            ),
-            idempotency_key=f'payment-core:{external_id}',
-        )
+        event, command = web_grant_event(order, intent, job, reference)
+        permit = None
+        if self.witness is not None:
+            permit = await self.registry.authorize_target(reference, 'web', 'entitlement', event.external_id,
+                                                          order.order_num, grant_binding(event, command))
+        await self.ledger.grant(event, idempotency_key=command, payment_permit=permit)
 
 
 def _entitlement_event(reference):
     return fingerprint(reference.provider, reference.merchant_id, reference.provider_payment_id)
+
+
+def web_grant_event(order, intent, job, reference):
+    external_id = _entitlement_event(reference)
+    return VerifiedGrantEvent(
+        order.owner, 'synthetic', external_id, job['received_at'],
+        (GrantSpec('image_credit', intent.credits, intent.products, package_ref=order.order_num),),
+        (('policy_version', order.offer_version),),
+    ), f'payment-core:{external_id}'

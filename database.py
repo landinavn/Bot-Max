@@ -50,6 +50,9 @@ AD_SOURCE_LABELS = {
 async def init_db(*, database_path=None) -> None:
     async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
         await db.execute("BEGIN IMMEDIATE")
+        from payment_receipts.guard import forbid_unbound_write
+
+        await forbid_unbound_write(db)
         await db.execute("""CREATE TABLE IF NOT EXISTS service_notice_recipients (
             notice_key TEXT NOT NULL,
             user_id INTEGER NOT NULL,
@@ -494,7 +497,7 @@ async def _reject_ded_payment(db,payment_id):
 
 async def add_credits(
     user_id: int, amount: int, *, payment_order_id: str | None = None,
-    provider_payment_id: str | None = None, database_path=None, check_order=None,
+    provider_payment_id: str | None = None, database_path=None, check_order=None, payment_permit=None,
 ) -> bool:
     """Начислить кредиты; оплаченный заказ фиксируется в той же транзакции.
 
@@ -504,6 +507,11 @@ async def add_credits(
     if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
         raise ValueError("Количество кредитов должно быть положительным целым числом.")
     async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
+        from payment_receipts.guard import authorize_max, forbid_unbound_write
+
+        if payment_order_id is None:
+            await db.execute("BEGIN IMMEDIATE")
+            await forbid_unbound_write(db)
         if payment_order_id is not None:
             if not provider_payment_id:
                 raise ValueError("Не указан номер платежа Prodamus.")
@@ -516,6 +524,7 @@ async def add_credits(
                 order = await cursor.fetchone()
             if order is None or order["user_id"] != user_id or order["credits"] != amount:
                 raise ValueError("Платёж не соответствует заказу.")
+            await authorize_max(db, 'credits', order, provider_payment_id, payment_permit)
             if check_order is not None:
                 await check_order(db, dict(order))
             if order["status"] == "paid":
@@ -710,6 +719,10 @@ async def increment_counter(
         "ON CONFLICT(event_name) DO UPDATE SET count = count + 1"
     )
     if connection is not None:
+        if event_name.startswith(('buy_', 'promo_buy_', 'black_friday_paid')) or event_name == 'gift_payment_recovery':
+            from payment_receipts.guard import authorize_sale_statistics
+
+            await authorize_sale_statistics(connection)
         await connection.execute(query, (event_name,))
         if user_id is not None:
             await connection.execute(
@@ -758,6 +771,14 @@ async def increment_generations(
 
 async def increment_purchases(user_id: int, *, connection: aiosqlite.Connection | None = None) -> None:
     """Учесть покупку в транзакции оплаты, без повторного начисления webhook."""
+    if connection is None:
+        async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+            await increment_purchases(user_id, connection=db)
+            await db.commit()
+        return
+    from payment_receipts.guard import authorize_sale_statistics
+
+    await authorize_sale_statistics(connection)
     await _increment_counter(user_id, "total_purchases", connection)
 
 
@@ -1049,7 +1070,7 @@ async def get_audio_order(order_id: str) -> dict | None:
     return order
 
 
-async def mark_audio_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
+async def mark_audio_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None, payment_permit=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
     async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
@@ -1060,6 +1081,9 @@ async def mark_audio_paid(order_id: str, payment_id: str, *, database_path=None,
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Аудиозаказ не найден.')
+        from payment_receipts.guard import authorize_max
+
+        await authorize_max(db, 'audio', order, payment_id, payment_permit)
         if check_order is not None:
             await check_order(db, dict(order))
         if order['status'] == 'paid':
@@ -1273,7 +1297,7 @@ async def update_musical_order(order_id: str, **fields):
         await db.commit()
 
 
-async def mark_musical_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
+async def mark_musical_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None, payment_permit=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
     async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
@@ -1284,6 +1308,9 @@ async def mark_musical_paid(order_id: str, payment_id: str, *, database_path=Non
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Музыкальный заказ не найден.')
+        from payment_receipts.guard import authorize_max
+
+        await authorize_max(db, 'musical', order, payment_id, payment_permit)
         if check_order is not None:
             await check_order(db, dict(order))
         if order['status'] == 'paid':
@@ -1370,7 +1397,7 @@ async def update_cartoon_order(order_id: str, **fields):
         await db.commit()
 
 
-async def mark_cartoon_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
+async def mark_cartoon_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None, payment_permit=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
     async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
@@ -1381,6 +1408,9 @@ async def mark_cartoon_paid(order_id: str, payment_id: str, *, database_path=Non
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Мульт-заказ не найден.')
+        from payment_receipts.guard import authorize_max
+
+        await authorize_max(db, 'cartoon', order, payment_id, payment_permit)
         if check_order is not None:
             await check_order(db, dict(order))
         if order['status'] != 'pending':
@@ -1547,7 +1577,7 @@ async def set_photo_payment_link(order_id: str, link: str):
         await db.commit()
 
 
-async def mark_photo_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None) -> bool:
+async def mark_photo_paid(order_id: str, payment_id: str, *, database_path=None, check_order=None, payment_permit=None) -> bool:
     if not payment_id:
         raise ValueError('Не указан платёж.')
     async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH, timeout=30) as db:
@@ -1558,6 +1588,9 @@ async def mark_photo_paid(order_id: str, payment_id: str, *, database_path=None,
             order = await cursor.fetchone()
         if order is None:
             raise ValueError('Фотозаказ не найден.')
+        from payment_receipts.guard import authorize_max
+
+        await authorize_max(db, 'photo', order, payment_id, payment_permit)
         if check_order is not None:
             await check_order(db, dict(order))
         if order['status'] == 'paid':
@@ -2050,7 +2083,7 @@ async def update_animation_order(order_id,**fields):
         await db.commit()
 
 
-async def mark_animation_paid(order_id,payment_id, *, database_path=None, check_order=None):
+async def mark_animation_paid(order_id,payment_id, *, database_path=None, check_order=None, payment_permit=None):
     if not payment_id: raise ValueError('Не указан платёж.')
     async with aiosqlite.connect(database_path if database_path is not None else DATABASE_PATH,timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
@@ -2058,6 +2091,9 @@ async def mark_animation_paid(order_id,payment_id, *, database_path=None, check_
         async with db.execute('SELECT * FROM animation_orders WHERE order_id=?',(order_id,)) as cursor:
             order=await cursor.fetchone()
         if not order or order['is_admin']: raise ValueError('Заказ не найден.')
+        from payment_receipts.guard import authorize_max
+
+        await authorize_max(db, 'animation', order, payment_id, payment_permit)
         if check_order is not None:
             await check_order(db, dict(order))
         if order['status']=='paid':

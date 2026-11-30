@@ -184,8 +184,6 @@ class PaymentIdentifier:
             order.channel == 'web' or str(data['_param_user_id']) != order.owner
         ):
             return 'owner_mismatch'
-        if order.channel == 'web' and 'domain' not in data:
-            return 'form_unverified'
         try:
             amount = _kopecks(data.get('sum', data.get('amount')))
             if amount != order.amount_kopecks or ('amount' in data and _kopecks(data['amount']) != amount):
@@ -193,7 +191,8 @@ class PaymentIdentifier:
         except ValueError:
             return 'amount_mismatch'
 
-        currency = data.get('currency', 'RUB' if order.channel == 'max' else None)
+        # Both channels use the same RUB form. Compare explicit currency with the saved order.
+        currency = data.get('currency', 'RUB')
         if not isinstance(currency, str) or currency.upper() != order.currency:
             return 'currency_mismatch'
         if order.channel == 'max':
@@ -230,7 +229,7 @@ def _check_web_product(order, data):
     if not isinstance(products, list) or len(products) != 1 or not isinstance(products[0], dict):
         return 'product_mismatch'
     product = products[0]
-    if product.get('sku') != order.sku:
+    if 'sku' in product and product['sku'] != order.sku:
         return 'sku_mismatch'
     if '_param_offer_version' in data and data['_param_offer_version'] != order.offer_version:
         return 'offer_version_mismatch'

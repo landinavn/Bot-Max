@@ -24,7 +24,7 @@ from entitlements import GrantSpec, VerifiedGrantEvent
 from payment_receipts.settlement import SyntheticSettlement
 from prodamus import PACKAGES, flatten_fields, sign_payload
 from test_sales_stats import make_order
-from web_payment_checkout import FORM_HOST, CheckoutConflict
+from web_payment_checkout import CheckoutConflict
 from webhook import create_webhook_app
 
 
@@ -70,13 +70,9 @@ def max_notice(order, receipt=RECEIPT):
 
 async def web_notice(scope, receipt=RECEIPT):
     view = await scope.web.create(OWNER, package='three', command=COMMAND)
-    fields = scope.web._fields(view.intent)
-    return {
-        'order_id': receipt, 'order_num': view.intent.order.order_num, 'sum': '199.00',
-        'domain': FORM_HOST, 'payment_status': 'success', 'currency': 'rub', 'products': fields['products'],
-        'date': datetime.fromtimestamp(NOW, timezone.utc).isoformat(),
-        '_param_binding': fields['_param_binding'],
-    }
+    order = view.intent.order
+    return max_notice({'order_id': order.order_num, 'amount_kopecks': order.amount_kopecks,
+                       'product_name': order.product_name}, receipt)
 
 
 async def deliver(client, notice, *, signature=None, encoding='json'):
@@ -178,7 +174,8 @@ async def test_all_max_settlement_paths(scope, client, monkeypatch, kind, tariff
     assert await web_balance(scope) == 0
 
 
-async def test_web_settlement_uses_canonical_order_with_links_paused(scope, client):
+@pytest.mark.parametrize('encoding', ['json', 'urlencoded', 'multipart'])
+async def test_web_settlement_uses_canonical_order_with_links_paused(scope, client, encoding):
     await scope.ledger.grant(
         VerifiedGrantEvent(OWNER, 'synthetic', 'existing-package', NOW, (
             GrantSpec('image_credit', 2, ('postcard',), package_ref='web-historical'),
@@ -192,8 +189,10 @@ async def test_web_settlement_uses_canonical_order_with_links_paused(scope, clie
         await paused.web.create(OWNER, package='five', command=COMMAND)
     assert (await paused.web.return_status(OWNER, data['order_num'])).state == 'link_ready'
     async with TestClient(TestServer(create_webhook_app(None, synthetic_settlement=paused))) as paused_client:
-        assert await deliver(paused_client, data) == 200
-        assert await deliver(paused_client, data) == 200
+        assert await deliver(paused_client, data, signature='a' * 64, encoding=encoding) == 403
+        assert await receipt_rows(scope) == []
+        assert await deliver(paused_client, data, encoding=encoding) == 200
+        assert await deliver(paused_client, data, encoding=encoding) == 200
     assert await balance() == (0, 0)
     assert await web_balance(scope) == 5
     assert await deliver(client, max_data) == 200
@@ -202,6 +201,57 @@ async def test_web_settlement_uses_canonical_order_with_links_paused(scope, clie
     assert await query(scope.rights_path, 'SELECT package_ref FROM entitlement_grants ORDER BY quantity') == [
         ('web-historical',), (data['order_num'],),
     ]
+
+
+async def test_web_retry_without_date_stays_idempotent_after_expiry(scope, client, monkeypatch):
+    notice = await web_notice(scope)
+    assert await deliver(client, notice) == 200
+    view = await scope.web.return_status(OWNER, notice['order_num'])
+    monkeypatch.setattr(scope, 'clock', lambda: view.intent.deadline + 1)
+    assert await deliver(client, dict(notice, currency='rub')) == 200
+    assert await receipt_rows(scope) == [(RECEIPT, 'web', 'settled')]
+    assert await query(scope.registry.path, 'SELECT reason FROM reconciliation_required') == []
+    assert await web_balance(scope) == 3
+
+
+@pytest.mark.parametrize('include_date', [False, True])
+async def test_first_late_web_notice_needs_verified_payment_time(scope, client, monkeypatch, include_date):
+    notice = await web_notice(scope)
+    view = await scope.web.return_status(OWNER, notice['order_num'])
+    monkeypatch.setattr(scope, 'clock', lambda: view.intent.deadline + 1)
+    if include_date:
+        notice['date'] = datetime.fromtimestamp(view.intent.deadline - 1, timezone.utc).isoformat()
+    assert await deliver(client, notice) == 200
+    held = [] if include_date else [('web_payment_time_unverified',)]
+    assert await query(scope.registry.path, 'SELECT reason FROM reconciliation_required') == held
+    assert await web_balance(scope) == (3 if include_date else 0)
+
+
+@pytest.mark.parametrize('legacy_echo', [False, True])
+async def test_web_unknown_link_requires_independent_evidence(scope, client, monkeypatch, legacy_echo):
+    async def lost_response(url):
+        raise TimeoutError('synthetic payment form reply lost')
+
+    monkeypatch.setattr(scope.web.transport, 'respond', lost_response)
+    notice = await web_notice(scope)
+    view = await scope.web.return_status(OWNER, notice['order_num'])
+    assert view.state == 'link_unknown'
+    if legacy_echo:
+        notice['_param_binding'] = scope.web._signed_binding(view.intent)
+    assert await deliver(client, notice) == 200
+    held = [] if legacy_echo else [('web_entitlement_unverified',)]
+    assert await query(scope.registry.path, 'SELECT reason FROM reconciliation_required') == held
+    assert await web_balance(scope) == (3 if legacy_echo else 0)
+
+
+async def test_web_notice_cannot_grant_changed_package_terms(scope, client):
+    notice = await web_notice(scope)
+    async with aiosqlite.connect(scope.web.store.path) as db:
+        await db.execute('UPDATE web_checkout_terms SET credits=99 WHERE order_num=?', (notice['order_num'],))
+        await db.commit()
+    assert await deliver(client, notice) == 200
+    assert await query(scope.registry.path, 'SELECT reason FROM reconciliation_required') == [('web_entitlement_unverified',)]
+    assert await web_balance(scope) == 0
 
 
 async def test_historical_native_receipt_is_not_reapplied_or_reused(scope, client):

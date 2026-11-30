@@ -29,7 +29,7 @@ CREATE TABLE receipts(
     product TEXT, snapshot TEXT, entitlement TEXT, fingerprint TEXT NOT NULL,
     received_at INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('received','settlement_pending','settled','reconciliation_required')),
-    reason TEXT, completed_at INTEGER,
+    reason TEXT, completed_at INTEGER, historical INTEGER NOT NULL CHECK(historical IN (0,1)),
     PRIMARY KEY(provider,merchant,receipt)
 ) STRICT;
 CREATE TABLE order_claims(
@@ -38,9 +38,25 @@ CREATE TABLE order_claims(
 ) STRICT;
 CREATE TABLE reconciliation_required(
     event_key TEXT PRIMARY KEY, provider TEXT NOT NULL, merchant TEXT NOT NULL,
-    receipt TEXT, order_num TEXT, amount_kopecks INTEGER, currency TEXT,
+    receipt TEXT, order_num TEXT, amount_kopecks INTEGER, currency TEXT, channel TEXT CHECK(channel IN ('max','web')),
     reason TEXT NOT NULL, received_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE manual_recoveries(
+    provider TEXT NOT NULL, merchant TEXT NOT NULL, receipt TEXT NOT NULL,
+    order_num TEXT NOT NULL, order_number TEXT NOT NULL, owner INTEGER NOT NULL, binding TEXT NOT NULL,
+    PRIMARY KEY(provider,merchant,receipt)
+) STRICT;
+CREATE TABLE operator_decisions(
+    id TEXT PRIMARY KEY, event_key TEXT NOT NULL UNIQUE REFERENCES reconciliation_required(event_key),
+    actor TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL, action TEXT NOT NULL,
+    provider TEXT, merchant TEXT, receipt TEXT, order_num TEXT, channel TEXT,
+    product TEXT, snapshot TEXT, entitlement TEXT, decided_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX one_operator_settlement ON operator_decisions(provider,merchant,receipt) WHERE action='settle';
+CREATE TRIGGER operator_decisions_immutable_update BEFORE UPDATE ON operator_decisions
+BEGIN SELECT RAISE(ABORT,'operator history is immutable'); END;
+CREATE TRIGGER operator_decisions_immutable_delete BEFORE DELETE ON operator_decisions
+BEGIN SELECT RAISE(ABORT,'operator history is immutable'); END;
 CREATE INDEX pending_receipts ON receipts(state,received_at);
 """
 CHECKPOINT = 'CREATE TABLE checkpoint(identity TEXT PRIMARY KEY, sequence INTEGER NOT NULL CHECK(sequence>=0)) STRICT'
@@ -128,6 +144,10 @@ class ReceiptRegistry:
             expected = witness.execute('SELECT identity, sequence FROM checkpoint').fetchone()
             with closing(_open(self.path)) as db, db:
                 db.execute('BEGIN IMMEDIATE')
+                if type(self) is ReceiptRegistry and db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='witnessed_registry'",
+                ).fetchone():
+                    raise RegistryUnavailable('Mandatory registry requires the independent witness')
                 actual = db.execute('SELECT identity, sequence FROM authority').fetchone()
                 if (not expected or not actual or actual['identity'] != expected['identity']
                         or actual['sequence'] < expected['sequence']):
@@ -144,13 +164,13 @@ class ReceiptRegistry:
     async def identity(self):
         return await self._run(lambda db, identity: identity)
 
-    def _issue(self, db, reference, order_num, reason, event, *, amount=None, currency=None):
+    def _issue(self, db, reference, order_num, reason, event, *, amount=None, currency=None, channel=None):
         receipt = reference.provider_payment_id if technical(reference.provider_payment_id) else None
         order_num = order_num if technical(order_num) else None
         token = fingerprint(reference.provider, reference.merchant_id, receipt, order_num, reason, event)
         db.execute(
-            'INSERT OR IGNORE INTO reconciliation_required VALUES (?,?,?,?,?,?,?,?,?)',
-            (token, reference.provider, reference.merchant_id, receipt, order_num, amount, currency, reason, int(self.clock())),
+            'INSERT OR IGNORE INTO reconciliation_required VALUES (?,?,?,?,?,?,?,?,?,?)',
+            (token, reference.provider, reference.merchant_id, receipt, order_num, amount, currency, channel, reason, int(self.clock())),
         )
 
     @asynccontextmanager
@@ -190,14 +210,15 @@ class ReceiptRegistry:
             if not technical(reference.provider_payment_id) or not technical(order_num):
                 self._issue(db, reference, order_num, 'invalid_identifiers', observation.fingerprint)
                 return None
-            amounts = {'amount': observation.amount_kopecks, 'currency': observation.currency}
+            details = {'amount': observation.amount_kopecks, 'currency': observation.currency,
+                       'channel': observation.order.channel if observation.order else None}
             args = key(reference)
             old = db.execute(f'SELECT * FROM receipts WHERE {KEY_FILTER}', args).fetchone()
             if old:
                 if old['fingerprint'] == observation.fingerprint:
                     return old['state']
                 reason = observation.reason or 'contradictory_notice'
-                self._issue(db, reference, order_num, reason, observation.fingerprint, **amounts)
+                self._issue(db, reference, order_num, reason, observation.fingerprint, **details)
                 db.execute(
                     f"""UPDATE receipts SET state=CASE WHEN state='received' THEN 'reconciliation_required'
                             ELSE state END,reason=?
@@ -218,25 +239,39 @@ class ReceiptRegistry:
             now = int(self.clock())
             state = 'reconciliation_required' if reason else 'settled' if observation.historical else 'received'
             db.execute(
-                'INSERT INTO receipts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'INSERT INTO receipts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (*args, order_num, order.channel if order else None, order.product if order else None,
                  order.snapshot if order else None, observation.entitlement, observation.fingerprint,
-                 now, state, reason, now if state == 'settled' else None),
+                 now, state, reason, now if state == 'settled' else None, int(observation.historical and not reason)),
             )
             if not previous_claim:
                 db.execute('INSERT INTO order_claims VALUES (?,?,?,?)', (order_num, *args))
             if reason:
-                self._issue(db, reference, order_num, reason, observation.fingerprint, **amounts)
+                self._issue(db, reference, order_num, reason, observation.fingerprint, **details)
             return state
 
         return await self._run(reserve)
+
+    @staticmethod
+    def _execution(db, reference):
+        row = db.execute(f'SELECT * FROM receipts WHERE {KEY_FILTER}', key(reference)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        approved = db.execute(
+            f'''SELECT order_num,channel,product,snapshot,entitlement FROM operator_decisions
+                WHERE {KEY_FILTER} AND action='settle' ''', key(reference),
+        ).fetchone()
+        if approved:
+            result.update(dict(approved))
+        return result
 
     async def begin_settlement(self, reference):
         def start(db, _):
             args = key(reference)
             db.execute(f"UPDATE receipts SET state='settlement_pending' WHERE {KEY_FILTER} AND state='received'", args)
-            row = db.execute(f'SELECT * FROM receipts WHERE {KEY_FILTER}', args).fetchone()
-            return dict(row) if row and row['state'] == 'settlement_pending' else None
+            row = self._execution(db, reference)
+            return row if row and row['state'] == 'settlement_pending' else None
 
         return await self._run(start)
 

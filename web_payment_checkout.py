@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS web_payment_link_attempts (
 ) STRICT
 """
 CHECKOUT_QUERY = """
-SELECT o.*, t.credits, t.products, t.deadline, a.binding, a.state, a.link
+SELECT o.*, t.credits, t.products, t.deadline, a.binding, a.state, a.link, a.started_at
 FROM web_payment_orders AS o
 JOIN web_checkout_terms AS t USING (order_num)
 LEFT JOIN web_payment_link_attempts AS a USING (order_num)
@@ -172,14 +172,18 @@ class WebCheckoutStore(WebOrderStore):
             await db.commit()
             return intent
 
-    async def issued_intent(self, order_num) -> EntitlementIntent | None:
+    async def issued_intent(self, order_num, *, paid_at=None) -> EntitlementIntent | None:
         async with aiosqlite.connect(self.path.as_uri() + '?mode=ro', uri=True) as db:
             db.row_factory = aiosqlite.Row
             row = await _one(db, CHECKOUT_QUERY + ' WHERE o.order_num=? AND a.binding IS NOT NULL', (order_num,))
         if row is None:
             return None
         intent = _intent(row)
-        return intent if row['binding'] == intent.binding else None
+        if row['binding'] != intent.binding or (
+            paid_at is not None and not row['started_at'] <= paid_at <= intent.deadline
+        ):
+            return None
+        return intent
 
     async def complete(self, intent, link) -> None:
         link = checked_payform_link(link, FORM_HOST)
@@ -250,21 +254,26 @@ class SyntheticPayform:
 
 
 class WebCheckoutService:
-    def __init__(self, store: WebCheckoutStore, transport: SyntheticPayform, key: str, *, clock=time.time):
+    def __init__(self, store: WebCheckoutStore, transport: SyntheticPayform, key: str, *, clock=time.time, issue_enabled=True):
         if type(transport) is not SyntheticPayform or not isinstance(key, str) or not key:
             raise ValueError('Explicit synthetic Payform transport and key required')
         self.store = store
         self.transport = transport
         self.key = key
         self.clock = clock
+        self.issue_enabled = issue_enabled
 
     async def create(self, owner: str, *, package: str, command: str) -> CheckoutView:
+        if not self.issue_enabled:
+            raise CheckoutConflict('New Web links are paused')
         if not isinstance(package, str) or package not in OFFERS:
             raise ValueError('Unknown Web package')
         order_num = await self.store.create_checkout(owner, command, OFFERS[package], int(self.clock()))
         return await self.issue_link(owner, order_num)
 
     async def issue_link(self, owner: str, order_num: str) -> CheckoutView | None:
+        if not self.issue_enabled:
+            return await self.return_status(owner, order_num)
         intent = await self.store.claim(owner, order_num, int(self.clock()))
         if intent is not None:
             # The claim and the purchase survived a commit before we can call the transport.
@@ -280,11 +289,11 @@ class WebCheckoutService:
         """Only read the authenticated owner's checkout after a browser redirect."""
         return await self.store.checkout_view(owner, order_num, int(self.clock()))
 
-    async def match_checkout_binding(self, order_num: str, echo: str) -> EntitlementIntent | None:
+    async def match_checkout_binding(self, order_num: str, echo: str, *, paid_at=None) -> EntitlementIntent | None:
         """Resolve the intended product for a future authenticated notification."""
         if not isinstance(echo, str) or len(echo) != 64 or not echo.isascii():
             return None
-        intent = await self.store.issued_intent(order_num)
+        intent = await self.store.issued_intent(order_num, paid_at=paid_at)
         return intent if intent is not None and compare_digest(self._signed_binding(intent), echo) else None
 
     def _signed_binding(self, intent):

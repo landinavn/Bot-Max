@@ -15,6 +15,13 @@ CONTENT_TYPES = frozenset({'application/json', 'application/x-www-form-urlencode
 
 
 async def identify_request(request, identifier: PaymentIdentifier) -> PaymentDecision:
+    decoded = await decode_request(request)
+    if isinstance(decoded, PaymentDecision):
+        return decoded
+    return await identifier.identify(*decoded)
+
+
+async def decode_request(request) -> tuple[dict, str] | PaymentDecision:
     signatures = request.headers.getall('Sign', [])
     if len(signatures) != 1:
         return PaymentDecision('rejected', 'invalid_signature')
@@ -47,7 +54,7 @@ async def identify_request(request, identifier: PaymentIdentifier) -> PaymentDec
             data = parse_form_fields(_multipart(bytes(body), types[0]))
     except (ValueError, TypeError, UnicodeError, RecursionError):
         return PaymentDecision('rejected', 'malformed_payload')
-    return await identifier.identify(data, signatures[0])
+    return data, signatures[0]
 
 
 def _unique_object(pairs):

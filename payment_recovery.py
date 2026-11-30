@@ -28,12 +28,15 @@ def email_matches(value):
     return hmac.compare_digest(digest, EMAIL_DIGEST)
 
 
-async def claim_photo_recovery(user_id, order_number, email):
+async def claim_photo_recovery(user_id, order_number, email, *, payment_authority=None):
     """Commit the paid package, one gift credit and receipt ownership atomically."""
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
         raise ValueError('Некорректный пользователь.')
     if order_number != RECOVERY_NUMBER or not email_matches(email):
         return None
+    if payment_authority is not None:
+        await payment_authority.hold_photo_recovery(PROVIDER_PAYMENT_ID, PHOTO_ORDER_ID)
+        raise RecoveryUnavailable('Платёж ожидает сверки в общем реестре.')
     from media_policy import configured,bind_operation
     if configured():
         # Verified historical payment keeps its legacy mode; no new bill or debit.
@@ -41,6 +44,9 @@ async def claim_photo_recovery(user_id, order_number, email):
     async with aiosqlite.connect(database.DATABASE_PATH, timeout=30) as db:
         db.row_factory = aiosqlite.Row
         await db.execute('BEGIN IMMEDIATE')
+        async with db.execute("SELECT 1 FROM sqlite_schema WHERE name='synthetic_payment_scope'") as cursor:
+            if await cursor.fetchone():
+                raise RecoveryUnavailable('Ручное начисление требует общего реестра.')
         async with db.execute('SELECT * FROM payment_recoveries WHERE provider_payment_id=?',
                               (PROVIDER_PAYMENT_ID,)) as cursor:
             existing = await cursor.fetchone()

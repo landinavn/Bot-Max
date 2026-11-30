@@ -26,8 +26,17 @@ def _unique_object(pairs):
     return result
 
 
-def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical_worker=None) -> web.Application:
+def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical_worker=None, synthetic_settlement=None) -> web.Application:
     app = web.Application(client_max_size=128 * 1024)
+    if synthetic_settlement is not None:
+        from payment_receipts.settlement import SyntheticSettlement
+        if type(synthetic_settlement) is not SyntheticSettlement or any(
+            worker is not None for worker in (audio_worker, musical_worker)
+        ):
+            raise ValueError('Only an isolated synthetic payment scope is supported')
+        app.router.add_post('/prodamus/webhook', synthetic_settlement.webhook)
+        return app
+
     for worker in (audio_worker, musical_worker):
         if worker is not None:
             async def worker_context(app, worker=worker):

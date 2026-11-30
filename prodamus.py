@@ -235,6 +235,60 @@ def validate_saved_payment(data: dict, order: dict, form_host: str) -> None:
         raise ValueError("Неизвестный пакет.")
 
 
+def signed_link_fields(data: dict, secret: str) -> dict:
+    """Sign do=link fields for either channel using the existing Payform algorithm."""
+    return {**data, 'sign': sign_link_payload(data, secret)}
+
+
+async def request_payform_link(endpoint, data, transport, *, allowed_host=None) -> str:
+    """Encode a signed Payform link request and decode the transport response."""
+    query = urlencode(flatten_fields(data), quote_via=quote)
+    status, body = await transport(URL(endpoint + '?' + query, encoded=True))
+    if status != 200:
+        raise RuntimeError("Prodamus не подтвердил создание платёжной ссылки.")
+    if not isinstance(body, str) or (allowed_host is not None and len(body) > 4096):
+        raise ValueError("Prodamus не вернул платёжную ссылку.")
+    body = body.strip()
+    if body.startswith('{'):
+        result = json.loads(body, object_pairs_hook=_unique_link_fields if allowed_host else None)
+        if not isinstance(result, dict):
+            raise ValueError("Prodamus не вернул платёжную ссылку.")
+        if allowed_host and 'link' in result and 'payment_link' in result and result['link'] != result['payment_link']:
+            raise ValueError('Conflicting Payform response links')
+        body = result.get('payment_link') or result.get('link')
+    if not isinstance(body, str):
+        raise ValueError("Prodamus не вернул платёжную ссылку.")
+    link = body.strip()
+    return checked_payform_link(link, allowed_host) if allowed_host is not None else _https_url(link)
+
+
+def checked_payform_link(link: str, allowed_host: str) -> str:
+    if re.search(r'[\x00-\x20\x7f\\#]', link):
+        raise ValueError('Invalid Payform link characters')
+    parsed = urlsplit(_https_url(link))
+    if parsed.netloc != allowed_host or not parsed.path.startswith('/'):
+        raise ValueError('Unexpected Payform link origin')
+    return link
+
+
+def _unique_link_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate Payform response field')
+        result[key] = value
+    return result
+
+
+async def _max_link_transport(url):
+    # Keep the established MAX redirect policy and timeout. No second link request is sent on failure.
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=30), trust_env=True,
+    ) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            return response.status, await response.text() if response.status == 200 else None
+
+
 class ProdamusPayments:
     def __init__(self, config: Config):
         if not config.prodamus_domain or not config.prodamus_secret_key:
@@ -305,7 +359,7 @@ class ProdamusPayments:
             "urlReturn": self.return_url, "urlSuccess": self.return_url,
             "urlNotification": self.webhook_url, "payments_limit": "1",
         }
-        data["sign"] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         # Заказ должен существовать ДО передачи ссылки покупателю.
         return await self._request_payment_link(data)
 
@@ -321,7 +375,7 @@ class ProdamusPayments:
             _param_user_id=str(user_id),_param_credits=str(order['credits']),_param_package_id=package,
             urlReturn=self.return_url,urlSuccess=self.return_url,urlNotification=self.webhook_url,
             payments_limit='1',link_expired='2026-11-12 00:00')
-        data['sign']=sign_link_payload(data,self.secret)
+        data = signed_link_fields(data, self.secret)
         link=await self._request_payment_link(data)
         if not open_now():
             raise ValueError(EXPIRED)
@@ -330,23 +384,7 @@ class ProdamusPayments:
 
     async def _request_payment_link(self, data: dict) -> str:
         await guard_invoice_order(data.get('order_id'),int(data['_param_user_id']) if data.get('_param_user_id') else None)
-        query = urlencode(flatten_fields(data), quote_via=quote)
-        # Не повторяем запрос автоматически: Prodamus мог создать ссылку до таймаута.
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=30), trust_env=True,
-        ) as session:
-            async with session.get(
-                URL(self.domain + "?" + query, encoded=True), allow_redirects=True,
-            ) as response:
-                if response.status != 200:
-                    raise RuntimeError("Prodamus не подтвердил создание платёжной ссылки.")
-                body = (await response.text()).strip()
-        if body.startswith("{"):
-            result = json.loads(body)
-            body = result.get("payment_link") or result.get("link")
-        if not isinstance(body, str):
-            raise ValueError("Prodamus не вернул платёжную ссылку.")
-        link = _https_url(body.strip())
+        link = await request_payform_link(self.domain, data, _max_link_transport)
         product = data['products'][0]
         description = product['name']
         amount = format(Decimal(product['price']).normalize(), 'f')
@@ -383,7 +421,7 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_audio_order(order_id, payment_link=link)
         return link
@@ -403,7 +441,7 @@ class ProdamusPayments:
             '_param_user_id': str(user_id), '_param_credits': '0', '_param_package_id': order['package_id'],
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1'}
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_animation_order(order_id, payment_link=link)
         return link
@@ -429,7 +467,7 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await set_photo_payment_link(order_id, link)
         return link
@@ -454,7 +492,7 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_cartoon_order(order_id, payment_link=link)
         return link
@@ -477,7 +515,7 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_musical_order(order_id, payment_link=link)
         return link
@@ -495,7 +533,7 @@ class ProdamusPayments:
             '_param_user_id':str(user_id),'_param_credits':'0','_param_package_id':row['package_id'],
             'customer_extra':json.dumps({'user_id':user_id,'credits':0,'package_id':row['package_id']},ensure_ascii=False),
             'urlReturn':back,'urlSuccess':back,'urlNotification':self.webhook_url,'payments_limit':'1'}
-        data['sign']=sign_link_payload(data,self.secret)
+        data = signed_link_fields(data, self.secret)
         link=await self._request_payment_link(data)
         await set_link(order_id,link);return link
 

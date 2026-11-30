@@ -417,7 +417,11 @@ def test_import_auth_has_no_configuration_database_network_or_mail_side_effects(
     import os,subprocess,sys
     from pathlib import Path
     script="import sys,socket; socket.socket.connect=lambda *a,**k: (_ for _ in ()).throw(AssertionError('network')); import auth.service,auth.settings,auth.email_sender; assert not {'config','database','maxapi','dotenv'} & sys.modules.keys()"
-    env={'PATH':os.environ['PATH'],'PYTHONPATH':str(Path(__file__).resolve().parents[1]),'PYTHONDONTWRITEBYTECODE':'1'}
+    repo = str(Path(__file__).resolve().parents[1])
+    # CI can supply the installed test environment and its network guard through
+    # PYTHONPATH. Keep it while dropping configuration and credential variables.
+    python_paths = os.pathsep.join(filter(None, (repo, os.environ.get('PYTHONPATH'))))
+    env = {'PATH': os.environ['PATH'], 'PYTHONPATH': python_paths, 'PYTHONDONTWRITEBYTECODE': '1'}
     result=subprocess.run([sys.executable,'-B','-c',script],cwd=tmp_path,env=env,capture_output=True,text=True)
     assert result.returncode==0,result.stderr
     assert list(tmp_path.iterdir())==[]

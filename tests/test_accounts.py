@@ -280,7 +280,11 @@ async def test_real_legacy_initialization_is_unchanged(credit_db):
 
 def test_import_has_no_db_config_or_max_side_effects(tmp_path):
     path=tmp_path/'untouched.sqlite3';path.touch();before=hashlib.sha256(path.read_bytes()).hexdigest()
-    env={'PATH':os.environ['PATH'],'PYTHONPATH':str(Path(__file__).resolve().parents[1]),'PYTHONDONTWRITEBYTECODE':'1'}
+    repo = str(Path(__file__).resolve().parents[1])
+    # CI can supply the installed test environment and its network guard through
+    # PYTHONPATH. Keep it while dropping configuration and credential variables.
+    python_paths = os.pathsep.join(filter(None, (repo, os.environ.get('PYTHONPATH'))))
+    env = {'PATH': os.environ['PATH'], 'PYTHONPATH': python_paths, 'PYTHONDONTWRITEBYTECODE': '1'}
     result=subprocess.run([sys.executable,'-B','-c',
         "import sys,accounts,accounts.migrations; assert not {'database','config','maxapi'} & sys.modules.keys()"],
         cwd=tmp_path,env=env,capture_output=True,text=True)

@@ -1,0 +1,54 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { defineConfig } from "vite";
+import { routes } from "./src/site.ts";
+
+export default defineConfig(({ command, mode, isPreview }) => {
+  const fixtureProxy = { target: "http://127.0.0.1:4186", changeOrigin: false };
+  const accountTest = command === "serve" && !isPreview && mode === "account-test";
+  const prerendered = new Set(routes.map(route => route.path));
+  return {
+    appType: isPreview ? "custom" : "spa",
+    plugins: [{
+      name: "serve-prerendered-route",
+      configurePreviewServer(server) {
+        // Vite's fallback serves index.html for extensionless paths. Match the
+        // static server's directory-index behaviour for the known prerenders.
+        server.middlewares.use((request, _response, next) => {
+          const [pathname, query] = (request.url ?? "").split(/\?(.*)/s);
+          const route = pathname.endsWith("/") ? pathname.slice(0, -1) || "/" : pathname;
+          if ((request.method === "GET" || request.method === "HEAD") && prerendered.has(route)) {
+            request.url = (route === "/" ? "" : route) + "/index.html" + (query === undefined ? "" : "?" + query);
+          }
+          next();
+        });
+        const missing = readFileSync(resolve(server.config.root, server.config.build.outDir, "404.html"));
+        return () => server.middlewares.use((request, response, next) => {
+          if (request.method !== "GET" && request.method !== "HEAD") { next(); return; }
+          response.statusCode = 404;
+          response.setHeader("Content-Type", "text/html; charset=utf-8");
+          response.setHeader("Content-Length", missing.length);
+          response.end(request.method === "HEAD" ? undefined : missing);
+        });
+      },
+    }],
+    build: { manifest: false, target: "es2022" },
+    define: { __ACCOUNT_PREVIEW__: JSON.stringify(accountTest) },
+    server: {
+      host: "127.0.0.1",
+      port: 4173,
+      ...(accountTest && {
+        strictPort: true,
+        fs: {
+          allow: [fileURLToPath(new URL(".", import.meta.url))],
+          deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/fixtures/**"],
+        },
+        proxy: {
+          "/api/v1": fixtureProxy,
+          "/__account-test": fixtureProxy,
+        },
+      }),
+    },
+  };
+});

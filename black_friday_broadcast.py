@@ -1,6 +1,6 @@
 """Explicit admin broadcast with durable delivery status and campaign expiry."""
+from safe_logging import get_logger
 import asyncio
-import logging
 
 import aiosqlite
 from maxapi.types import CallbackButton
@@ -9,7 +9,7 @@ from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 import database
 import black_friday as friday
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 TEXT = ('🖤 Чёрная пятница уже началась — скидка 20% на всё!\n\n'
         'Самое время подготовить подарки близким или порадовать себя ✨\n\n'
         '💌 Открытки с вашим фото\n'
@@ -62,7 +62,10 @@ async def set_status(user,status,*,campaign):
         await db.commit()
 
 
-async def send(event,lock,*,campaign=friday.CAMPAIGN,title='🖤 Чёрная пятница',available=None,message=None):
+async def send(event, lock, *, campaign=friday.CAMPAIGN, title='🖤 Чёрная пятница',
+               available=None, message=None, media_paths=()):
+    from privacy.gate_settings import GateMode, GatePolicy
+    from privacy.marketing_gate import fingerprint_media, send_marketing
     from handlers import _reply,max_error_status
     available=available or friday.active
     if not available():
@@ -70,8 +73,13 @@ async def send(event,lock,*,campaign=friday.CAMPAIGN,title='🖤 Чёрная п
     if lock.locked():
         await _reply(event,'Рассылка уже выполняется.');return
     async with lock:
+        if GatePolicy.from_env('MARKETING').mode is GateMode.HOLD:
+            await _reply(event,'Рассылка приостановлена настройками приватности.');return
         success=failed=0;stopped=False
+        fingerprints = await asyncio.to_thread(fingerprint_media, *media_paths)
         text,attachments=await message(event.bot) if message else (TEXT,[keyboard()])
+        if fingerprints != await asyncio.to_thread(fingerprint_media, *media_paths):
+            raise ValueError('Campaign media changed during upload.')
         users=await database.get_active_user_ids()
         async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
             await db.execute(SCHEMA);await db.commit()
@@ -81,13 +89,28 @@ async def send(event,lock,*,campaign=friday.CAMPAIGN,title='🖤 Чёрная п
             if not current or not current['is_active']:continue
             async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                 await db.execute('BEGIN IMMEDIATE')
-                await db.execute("INSERT INTO black_friday_recipients(campaign,user_id) VALUES (?,?) ON CONFLICT DO NOTHING",(campaign,user))
-                cursor=await db.execute("UPDATE black_friday_recipients SET status='sending' WHERE campaign=? AND user_id=? AND status='pending'",(campaign,user))
-                claimed=cursor.rowcount;await db.commit()
-            if not claimed:continue
+                await db.execute("""INSERT INTO black_friday_recipients(campaign,user_id) VALUES (?,?)
+                    ON CONFLICT DO NOTHING""", (campaign,user))
+                cursor=await db.execute("""UPDATE black_friday_recipients SET status='sending'
+                    WHERE campaign=? AND user_id=? AND status='pending'""", (campaign,user))
+                claimed=bool(cursor.rowcount)
+                previous=await (await db.execute("""SELECT status FROM black_friday_recipients
+                    WHERE campaign=? AND user_id=?""", (campaign,user))).fetchone()
+                await db.commit()
+            payload = {'user_id': user, 'campaign': campaign, 'text': text, 'attachments': attachments,
+                       'media_sources': fingerprints}
+            if not claimed:
+                if previous[0] in ('sending', 'uncertain'):
+                    recovered = await send_marketing(event.bot, allow_send=False, **payload)
+                    if recovered.confirmed:
+                        await set_status(user,'sent',campaign=campaign)
+                continue
             try:
-                result=await event.bot.send_message(user_id=user,text=text,attachments=attachments)
-                if result is None:
+                result = await send_marketing(event.bot, **payload)
+                if result.deferred:
+                    await set_status(user,'pending',campaign=campaign)
+                    continue
+                if not result.confirmed:
                     await set_status(user,'uncertain',campaign=campaign);failed+=1
                 else:
                     await set_status(user,'sent',campaign=campaign);success+=1

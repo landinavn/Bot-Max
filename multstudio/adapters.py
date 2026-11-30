@@ -1,4 +1,5 @@
 """One paid POST per confirmed job; polling is a separate, retryable operation."""
+from safe_logging import get_logger
 import base64
 import json
 import logging
@@ -13,21 +14,7 @@ from .repository import encoded
 from .prompts import scene_image_prompt, validate_scene_image_references, CLOSED_MOUTH_KEYFRAME
 from .tts import normalize_speed, validate_speech_snapshot, speech_settings, VOICES, EMOTIONS
 
-logger = logging.getLogger(__name__)
-
-
-def _tts_error_text(response, api_key, text):
-    """Keep the full provider explanation, masking only known echoed secrets."""
-    body = response.text
-    variants = set()
-    for value in (api_key, text):
-        if value:
-            variants.update((value, json.dumps(value, ensure_ascii=True)[1:-1],
-                             json.dumps(value, ensure_ascii=False)[1:-1],
-                             quote(value, safe=''), quote_plus(value, safe='')))
-    for value in sorted(variants, key=len, reverse=True):
-        body = body.replace(value, '[REDACTED]')
-    return body
+logger = get_logger(__name__)
 
 
 class TemporaryPollError(Exception):
@@ -54,6 +41,8 @@ class YandexTTSAdapter:
             raise ValueError('Задайте YANDEX_TTS_API_KEY для мультстудии.')
 
     async def synthesize(self, text: str, voice: str, emotion: str = 'neutral', speed: float = 1.0) -> bytes:
+        from private_media import mutation_policy
+        mutation_policy()
         self.ready()
         if not isinstance(text, str) or not text.strip() or len(text) > 5000:
             raise ValueError('Реплика SpeechKit должна содержать от 1 до 5000 символов.')
@@ -70,9 +59,7 @@ class YandexTTSAdapter:
             logger.warning('Yandex TTS: ошибка соединения (%s)',type(exc).__name__)
             raise ProviderFailed('Ошибка соединения со SpeechKit. Новый платный запрос автоматически не отправляется.') from None
         if result.status_code != 200:
-            # Do not truncate provider details; mask credentials/dialogue if echoed.
-            logger.warning('Yandex TTS: запрос отклонён, HTTP %s; ответ Yandex: %s',
-                           result.status_code,_tts_error_text(result,self.key,text))
+            logger.event('api_error', level=logging.WARNING, product='studio', http_status=result.status_code)
             raise ProviderFailed(f'SpeechKit отклонил запрос: HTTP {result.status_code}.')
         data = result.content
         if not (data.startswith(b'ID3') or (len(data)>1 and data[0]==255 and data[1]&224==224)):
@@ -86,6 +73,8 @@ class YandexTTSV3Adapter(YandexTTSAdapter):
     ENDPOINT = 'https://tts.api.cloud.yandex.net/tts/v3/utteranceSynthesis'
 
     async def synthesize(self, text, voice, emotion='good', speed=1.0, *, pitch_shift=0):
+        from private_media import mutation_policy
+        mutation_policy()
         self.ready()
         if not isinstance(text,str) or not text.strip() or len(text)>5000:
             raise ValueError('Реплика SpeechKit должна содержать от 1 до 5000 символов.')
@@ -105,8 +94,7 @@ class YandexTTSV3Adapter(YandexTTSAdapter):
             logger.warning('Yandex TTS v3: ошибка соединения (%s)',type(exc).__name__)
             raise ProviderFailed('Ошибка соединения со SpeechKit v3. Новый платный запрос автоматически не отправляется.') from None
         if response.status_code!=200:
-            logger.warning('Yandex TTS v3: запрос отклонён, HTTP %s; ответ Yandex: %s',
-                           response.status_code,_tts_error_text(response,self.key,text))
+            logger.event('api_error', level=logging.WARNING, product='studio', http_status=response.status_code)
             raise ProviderFailed(f'SpeechKit v3 отклонил запрос: HTTP {response.status_code}.')
         try:
             # REST streaming is NDJSON with a result envelope per chunk; single objects
@@ -130,7 +118,7 @@ class YandexTTSV3Adapter(YandexTTSAdapter):
             if not (data.startswith(b'ID3') or (len(data)>1 and data[0]==255 and data[1]&224==224)):
                 raise ValueError('no MP3')
         except (ValueError,TypeError,AttributeError):
-            logger.warning('Yandex TTS v3: некорректный ответ; ответ Yandex: %s',_tts_error_text(response,self.key,text))
+            logger.event('invalid_response', level=logging.WARNING, product='studio', http_status=response.status_code)
             raise ProviderFailed('SpeechKit v3 не вернул корректное MP3-аудио. Автоматического повтора нет.') from None
         logger.info('Yandex TTS v3: озвучено %s символов, голос %s, role=%s, speed=%s, pitch_shift=%s',
                     len(text),voice,profile['emotion'],profile['speed'],profile['pitch_shift'])
@@ -157,6 +145,8 @@ class KlingAdapter:
             raise ValueError('Задайте STUDIO_KLING_API_KEY или PIAPI_KEY.')
 
     async def submit(self, image_url, prompt, duration):
+        from private_media import provider_input
+        provider_input(image_url, 'piapi-kling')
         self.ready()
         async with httpx.AsyncClient(timeout=60, trust_env=False, transport=self.transport) as client:
             response = await client.post(self.ENDPOINT, headers={'X-API-Key': self.key}, json={
@@ -175,6 +165,9 @@ class KlingAdapter:
 
     async def avatar(self, image_url, audio_url, prompt):
         """Kling Avatar: image plus the exact approved MP3, no separate avatar creation."""
+        from private_media import provider_input
+        provider_input(image_url, 'piapi-kling-avatar')
+        provider_input(audio_url, 'piapi-kling-avatar')
         self.ready()
         from .assets import https_url
         https_url(image_url);https_url(audio_url)

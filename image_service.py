@@ -448,18 +448,30 @@ def _raise_api_error(response: httpx.Response) -> None:
     raise ImageGenerationError(f"API генерации вернул ошибку HTTP {response.status_code}.")
 
 
-async def fix_text_with_ai(text: str) -> str:
-    """Исправить поздравление через тот же OpenAI endpoint и прокси, что и фото."""
+def postcard_correction_payload(text):
     validate_card_text(text)
-    config = Config.from_env()
-    if not config.image_api_key:
-        raise GenerationNotConfigured("Не задан IMAGE_API_KEY для коррекции текста.")
     instruction = (
         "Ты профессиональный корректор. Исправь орфографические и грамматические "
         "ошибки в следующем тексте для открытки, но сохрани смысл и имена. "
         "Сохрани все эмодзи и переносы строк. "
         "Верни ТОЛЬКО исправленный текст без кавычек и комментариев:"
     )
+    return {"model": "gpt-4o-mini", "temperature": 0, "messages": [
+        {"role": "system", "content": instruction},
+        {"role": "user", "content": text},
+    ]}
+
+
+def image_edit_payload(model, quality, prompt, size):
+    return {"model": model, "quality": quality, "prompt": prompt, "size": size}
+
+
+async def fix_text_with_ai(text: str) -> str:
+    """Исправить поздравление через тот же OpenAI endpoint и прокси, что и фото."""
+    payload = postcard_correction_payload(text)
+    config = Config.from_env()
+    if not config.image_api_key:
+        raise GenerationNotConfigured("Не задан IMAGE_API_KEY для коррекции текста.")
     try:
         async with httpx.AsyncClient(
             proxy=config.openai_proxy_url, timeout=60, trust_env=False, follow_redirects=False,
@@ -469,11 +481,7 @@ async def fix_text_with_ai(text: str) -> str:
                 http_client=http_client, max_retries=0,
             ) as client:
                 result = await client.chat.completions.create(
-                    model="gpt-4o-mini", temperature=0,
-                    messages=[
-                        {"role": "system", "content": instruction},
-                        {"role": "user", "content": text},
-                    ],
+                    **payload,
                 )
     except APIStatusError as exc:
         logger.event('api_error', level=logging.ERROR, product='image', http_status=exc.status_code, error=exc)
@@ -685,8 +693,7 @@ async def _generate_image_bytes(
         logger.info("Эндпоинт API: %s/images/edits, quality: %s", OPENAI_BASE_URL, config.image_quality)
         async with _image_api_client(config) as client:
             raw = await client.images.with_raw_response.edit(
-                model=config.image_model, quality=config.image_quality,
-                prompt=prompt, size=image_size,
+                **image_edit_payload(config.image_model, config.image_quality, prompt, image_size),
                 image=image_input,
             )
             response = raw.http_response
@@ -893,12 +900,7 @@ async def generate_vision_boards(photo_url: str, sphere: str) -> list[str]:
     return await _generate_and_store(photo_url, sphere, count=1)
 
 
-@generation_scope('postcards')
-async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme_info: str | None = None, preview: bool = False) -> list[str]:
-    """Создать открытку по режиму, наложить поздравление и сохранить в S3."""
-    if mode not in POSTCARD_PROMPTS:
-        raise ValueError(f"Неизвестный режим открытки: {mode}")
-    validate_card_text(card_text)
+def postcard_prompt(mode, theme_info=None):
     base_prompt = POSTCARD_PROMPTS[mode]
     if mode in {'mode_teacher', 'mode_coach'}:
         if not isinstance(theme_info, str) or not theme_info.strip() or len(theme_info) > MAX_THEME_INFO_LENGTH:
@@ -913,11 +915,20 @@ async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme
         "Use photorealistic photography, vivid harmonious colors and natural anatomy. "
         "Keep the bottom 22% empty for a greeting added later by software; keep faces outside this area. "
     )
-    prompt = (
+    return (
         base_prompt + "\n\nPreserve every reference person's identity, facial features, "
         "hairstyle, age and skin tone. Do not remove or add people. "
         + layout + "Do not add any text or watermarks."
     )
+
+
+@generation_scope('postcards')
+async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme_info: str | None = None, preview: bool = False) -> list[str]:
+    """Создать открытку по режиму, наложить поздравление и сохранить в S3."""
+    if mode not in POSTCARD_PROMPTS:
+        raise ValueError(f"Неизвестный режим открытки: {mode}")
+    validate_card_text(card_text)
+    prompt = postcard_prompt(mode, theme_info)
     kwargs = {'preview_watermark': True} if preview else {}
     return await _generate_and_store(photo_url, "Открытка", prompt_override=prompt, postcard_text=card_text, postcard_mode=mode, **kwargs)
 

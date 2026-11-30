@@ -45,6 +45,7 @@ async def preview(event,*,confirm=False):
 
 
 async def send(event,lock):
+    from privacy.marketing_gate import fingerprint_media, send_marketing
     from ded_moroz import read,tell
     from handlers import max_error_status
     today=datetime.fromtimestamp(database._now_ts(),ZoneInfo('Europe/Moscow')).date()
@@ -53,7 +54,10 @@ async def send(event,lock):
     if lock.locked():
         await tell(event,'Рассылка уже выполняется.');return
     async with lock:
+        fingerprints = await asyncio.to_thread(fingerprint_media, sales.EXAMPLE)
         content=await messages(event.bot)
+        if fingerprints != await asyncio.to_thread(fingerprint_media, sales.EXAMPLE):
+            raise ValueError('Campaign media changed during upload.')
         success=failed=0;stopped=False
         for user in await database.get_active_user_ids():
             day=datetime.fromtimestamp(database._now_ts(),ZoneInfo('Europe/Moscow')).date()
@@ -65,15 +69,20 @@ async def send(event,lock):
             try:
                 for index,(text,attachments) in enumerate(content):
                     if row and index<row['next_message']:continue
-                    result=await event.bot.send_message(user_id=user,text=text,attachments=attachments)
-                    if result is None:raise RuntimeError('MAX не подтвердил рассылку.')
+                    result = await send_marketing(event.bot, user_id=user, campaign=CAMPAIGN, part=index,
+                                                  text=text, attachments=attachments,
+                                                  media_sources=fingerprints if index == 0 else ())
+                    if result.deferred:
+                        break
+                    if not result.confirmed:raise RuntimeError('MAX не подтвердил рассылку.')
                     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                         await db.execute('''INSERT INTO ded_moroz_broadcast(campaign,user_id,next_message,completed) VALUES (?,?,?,?)
                             ON CONFLICT(campaign,user_id) DO UPDATE SET next_message=MAX(next_message,excluded.next_message),completed=MAX(completed,excluded.completed)''',
                             (CAMPAIGN,user,index+1,int(index==len(content)-1)))
                         await db.commit()
                     await asyncio.sleep(.5)
-                success+=1
+                else:
+                    success+=1
             except Exception as exc:
                 logger.error('Рассылка Деда Мороза: пользователь %s, ошибка %s',user,type(exc).__name__)
                 failed+=1

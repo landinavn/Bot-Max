@@ -259,11 +259,12 @@ CREATE TABLE IF NOT EXISTS media_policies (
 
 
 class PrivateMedia:
-    def __init__(self, config, *, client=None, clock=None):
+    def __init__(self, config, *, client=None, clock=None, strict_content_type=False):
         self.config = config
         self.client = client  # Inject only trusted SDK / synthetic test client.
         self._policy_checked = False
         self.clock = clock or time.time
+        self.strict_content_type = strict_content_type
         if Path(config.private_media_registry).expanduser().is_symlink():raise MediaUnavailable('Registry symlink refused')
         self.path = Path(config.private_media_registry).expanduser().resolve()
         from config import BASE_DIR
@@ -420,11 +421,35 @@ class PrivateMedia:
                 return None
             raise MediaUnavailable('Authorized media metadata unavailable') from None
 
-    @staticmethod
-    def _verify_head(row, head):
+    def _verify_head(self, row, head):
         from private_media_integrity import verify_s3_integrity,S3IntegrityError
         try:verify_s3_integrity(head,row['size'],row['sha256'])
         except S3IntegrityError:raise MediaUnavailable('Media integrity check failed') from None
+        if self.strict_content_type and head.get('ContentType') != row['content_type']:
+            raise MediaUnavailable('Media content type changed')
+
+    def operation_record(self, access, operation_id):
+        if not isinstance(access, Access) or access.owner is None or not _ID.fullmatch(operation_id):
+            raise MediaAccessDenied('Explicit media operation required')
+        with self._db() as db:
+            row = db.execute("""SELECT * FROM media_objects
+                WHERE owner_namespace=? AND owner_id=? AND operation_id=?""",
+                (access.owner.namespace, access.owner.identifier, operation_id)).fetchone()
+            if row is None:
+                raise MediaUnavailable('Media operation not found')
+            row = self._row(db, PREFIX+row['id'], access, owner_only=True)
+            if row['order_id'] != access.order_id:
+                raise MediaAccessDenied('Media operation has a different order')
+            return dict(row)
+
+    def recover_write(self, access, operation_id):
+        """Recover an existing PUT by verified metadata. This path cannot send a PUT."""
+        row = self.operation_record(access, operation_id)
+        if access.role != 'service' or row['state'] not in ('submitting', 'ready'):
+            raise MediaWriteUncertain('Storage submission has no completion evidence')
+        self._verify_head(row, self._head(row))
+        self._ready(row['id'])
+        return row['id']
 
     def put(self, data, content_type, access, *, operation_id, owner_access='owner',mark_order=True):
         if not private_enabled(self.config) or getattr(self.config,'private_media_read_only',False):raise MediaError('Private writes disabled')

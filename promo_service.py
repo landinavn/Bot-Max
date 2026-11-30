@@ -34,6 +34,8 @@ async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=No
 
 
 async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
+    from privacy.marketing_gate import send_marketing
+
     if offer['user_id']==admin_user_id:
         return False
     try:
@@ -48,8 +50,12 @@ async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
             if order:
                 amount=CARTOON_TARIFFS[order['tariff']][0]
                 text=text.replace('312 ₽ вместо 390 ₽',f'{repeat_discount(amount)//100} ₽ вместо {amount//100} ₽')
-        sent=await bot.send_message(user_id=offer['user_id'],text=text,attachments=[keyboard])
-        if sent is None:
+        sent = await send_marketing(bot, user_id=offer['user_id'], campaign='repeat:' + offer['delivery_key'],
+                                    text=text, attachments=[keyboard])
+        if sent.deferred:
+            await release_repeat_offer(offer['delivery_key'])
+            return False
+        if not sent.confirmed:
             raise RuntimeError('MAX не подтвердил отправку промо.')
         await mark_repeat_offer_sent(offer['delivery_key'])
         return True

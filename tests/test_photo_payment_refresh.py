@@ -1,6 +1,7 @@
 """Fresh Prodamus links for published photoshoots without replacing the order."""
 from unittest.mock import AsyncMock
 
+import aiosqlite
 import pytest
 
 from handlers import create_router
@@ -12,9 +13,9 @@ from test_handlers import (
 from test_sales_stats import sales_payments, deliver_webhook
 
 
-@pytest.mark.parametrize('tariff', [590, 990])
+@pytest.mark.parametrize(('tariff', 'price', 'counter'), [(590, 490, 'trial_490'), (990, 690, 'standard_690')])
 @pytest.mark.parametrize('promo', [False, True])
-async def test_expired_photo_link_is_replaced_on_each_checkout(credit_db, sales_payments, tariff, promo):
+async def test_expired_photo_link_is_replaced_on_each_checkout(credit_db, sales_payments, tariff, price, counter, promo):
     if promo:
         await credit_db.set_promo(456, 'photo')
     key = await credit_db.create_photo_order(f'photo_refresh_{tariff}', 456, tariff)
@@ -26,15 +27,15 @@ async def test_expired_photo_link_is_replaced_on_each_checkout(credit_db, sales_
         'https://link.payform.ru/?paymentLinkId=fresh-photo-2',
     ]
     sales_payments._request_payment_link = AsyncMock(side_effect=links)
-    kwargs = dict(order_id=key, amount=order['amount_kopecks'] // 100, description=order['product_name'])
+    kwargs = dict(order_id=key, amount=price * 80 // 100 if promo else price, description=order['product_name'])
     assert await sales_payments.create_payment_link(456, **kwargs) == links[0]
     assert await sales_payments.create_payment_link(456, **kwargs) == links[1]
     assert sales_payments._request_payment_link.await_count == 2
     saved = await credit_db.get_photo_order(key)
     assert saved['payment_link'] == links[1]
     assert saved['order_id'] == key and saved['status'] == 'pending'
-    assert saved['amount_kopecks'] == (tariff * 80 if promo else tariff * 100)
-    assert (await credit_db.get_all_counters()).get(f'buy_photo_{tariff}', 0) == 0
+    assert saved['amount_kopecks'] == (price * 80 if promo else price * 100)
+    assert (await credit_db.get_all_counters()).get(f'buy_photo_{counter}', 0) == 0
     for request in sales_payments._request_payment_link.await_args_list:
         data = request.args[0]
         assert data['order_id'] == key and data['_param_user_id'] == '456'
@@ -47,12 +48,12 @@ async def test_expired_photo_link_is_replaced_on_each_checkout(credit_db, sales_
     # Refreshing the URL does not change webhook attribution or duplicate the sale.
     assert (await deliver_webhook(sales_payments, saved, payment_id='photo-refresh-paid')).status == 200
     assert (await deliver_webhook(sales_payments, saved, payment_id='photo-refresh-paid')).status == 200
-    assert (await credit_db.get_all_counters())[f'buy_photo_{tariff}'] == 1
+    assert (await credit_db.get_all_counters())[f'buy_photo_{counter}'] == 1
     assert (await credit_db.get_photo_order(key))['status'] == 'paid'
 
 
-@pytest.mark.parametrize('tariff', [590, 990])
-async def test_provider_error_never_returns_the_old_photo_link(credit_db, sales_payments, tariff):
+@pytest.mark.parametrize(('tariff', 'price'), [(590, 490), (990, 690)])
+async def test_provider_error_never_returns_the_old_photo_link(credit_db, sales_payments, tariff, price):
     key = await credit_db.create_photo_order(f'photo_refresh_error_{tariff}', 456, tariff)
     order = await credit_db.get_photo_order(key)
     old = 'https://link.payform.ru/?paymentLinkId=expired-photo'
@@ -60,7 +61,7 @@ async def test_provider_error_never_returns_the_old_photo_link(credit_db, sales_
     sales_payments._request_payment_link = AsyncMock(side_effect=RuntimeError('provider unavailable'))
     with pytest.raises(RuntimeError, match='provider unavailable'):
         await sales_payments.create_payment_link(
-            456, order_id=key, amount=tariff, description=order['product_name'],
+            456, order_id=key, amount=price, description=order['product_name'],
         )
     sales_payments._request_payment_link.assert_awaited_once()
     saved = await credit_db.get_photo_order(key)
@@ -68,9 +69,9 @@ async def test_provider_error_never_returns_the_old_photo_link(credit_db, sales_
     assert (await credit_db.get_all_counters()).get(f'buy_photo_{tariff}', 0) == 0
 
 
-@pytest.mark.parametrize('tariff', [590, 990])
+@pytest.mark.parametrize(('tariff', 'price'), [(590, 490), (990, 690)])
 @pytest.mark.parametrize('invalid', ['foreign_user', 'wrong_amount', 'paid'])
-async def test_photo_link_refresh_still_checks_owner_price_and_payment(credit_db, sales_payments, tariff, invalid):
+async def test_photo_link_refresh_still_checks_owner_price_and_payment(credit_db, sales_payments, tariff, price, invalid):
     key = await credit_db.create_photo_order(f'photo_refresh_guard_{tariff}', 456, tariff)
     order = await credit_db.get_photo_order(key)
     await credit_db.set_photo_payment_link(key, 'https://link.payform.ru/?paymentLinkId=old-photo')
@@ -79,7 +80,7 @@ async def test_photo_link_refresh_still_checks_owner_price_and_payment(credit_db
     with pytest.raises(ValueError):
         await sales_payments.create_payment_link(
             101 if invalid == 'foreign_user' else 456,
-            order_id=key, amount=tariff + 1 if invalid == 'wrong_amount' else tariff,
+            order_id=key, amount=price + 1 if invalid == 'wrong_amount' else price,
             description=order['product_name'],
         )
     sales_payments._request_payment_link.assert_not_awaited()
@@ -122,3 +123,18 @@ async def test_reselecting_plot_shows_fresh_link_for_the_same_order(
     assert second.send.await_args.kwargs['attachments'][0].payload.buttons[0][0].url == links[1]
     assert sales_payments._request_payment_link.await_count == 2
     assert (await credit_db.get_all_counters()).get(f'buy_photo_{tariff}', 0) == 0
+
+
+@pytest.mark.parametrize('tariff', [590, 990, 1490])
+async def test_existing_photo_link_at_historical_price_remains_payable(credit_db, sales_payments, tariff):
+    key = await credit_db.create_photo_order(f'photo_historical_{tariff}', 456, tariff)
+    async with aiosqlite.connect(credit_db.DATABASE_PATH) as db:
+        await db.execute("UPDATE photo_orders SET amount_kopecks=?, payment_link=? WHERE order_id=?",
+                         (tariff * 100, 'https://link.payform.ru/?paymentLinkId=historical', key))
+        await db.commit()
+    order = await credit_db.get_photo_order(key)
+    assert (await deliver_webhook(sales_payments, order, payment_id='historic-photo-paid')).status == 200
+    assert (await deliver_webhook(sales_payments, order, payment_id='historic-photo-paid')).status == 200
+    saved = await credit_db.get_photo_order(key)
+    assert saved['status'] == 'paid' and saved['amount_kopecks'] == tariff * 100
+    assert (await credit_db.get_all_counters())[f'buy_photo_{tariff}'] == 1

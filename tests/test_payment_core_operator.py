@@ -461,11 +461,14 @@ async def test_every_native_family_rejects_unbound_writer(guarded, client, monke
     assert await query(guarded.max_path, 'SELECT count(*) FROM payment_target_events') == [(1,)]
 
 
-async def test_operator_verified_web_payment_uses_the_canonical_attempt(guarded, client):
+async def test_operator_verified_web_payment_uses_the_canonical_attempt(guarded, client, monkeypatch):
+    monkeypatch.setattr(guarded.web.transport, 'respond', AsyncMock(side_effect=TimeoutError))
     notice = await web_notice(guarded)
-    assert await deliver(client, dict(notice, _param_binding='bad')) == 200
+    assert await deliver(client, notice) == 200
     service = OperatorService(guarded)
     item = await issue(service)
+    assert item['reason'] == 'web_entitlement_unverified'
+    assert await web_balance(guarded) == 0
     invocation = decision(guarded, item, notice['order_num'], owner=OWNER)
     await service.decide(OPERATOR, TOKEN, **invocation)
     await service.decide(OPERATOR, TOKEN, **invocation)

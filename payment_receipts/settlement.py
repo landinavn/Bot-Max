@@ -171,6 +171,7 @@ class SyntheticSettlement:
         return web.Response(status=status, text='Invalid notification')
 
     async def receive(self, data, signature):
+        received_at = int(self.clock())
         decision = await self.identifier.identify(data, signature)
         evidence = decision.evidence
         if decision.outcome == 'rejected' or (decision.outcome == 'ignored' and evidence is None):
@@ -190,6 +191,7 @@ class SyntheticSettlement:
                 order = matches[0].identity
         intent = None
         paid_at = None
+        has_binding = '_param_binding' in data
         historical = decision.outcome == 'duplicate' and order is not None and order.channel == 'max'
         if historical and self.witness is not None:
             async with aiosqlite.connect(self.max_path.as_uri() + '?mode=ro', uri=True) as db:
@@ -202,23 +204,32 @@ class SyntheticSettlement:
         if evidence.status != 'success':
             reason = reason or 'provider_termination'
         elif not reason and order.channel == 'web':
-            paid_at = payment_time(data.get('date'))
-            if paid_at is None or paid_at > int(self.clock()) + 60:
+            paid_at = payment_time(data['date']) if 'date' in data else None
+            if 'date' in data and (paid_at is None or paid_at > received_at + 60):
                 reason = 'web_payment_time_unverified'
+            elif has_binding:
+                intent = await self.web.match_checkout_binding(order.order_num, data['_param_binding'], paid_at=paid_at)
             else:
-                intent = await self.web.match_checkout_binding(
-                    order.order_num, data.get('_param_binding'), paid_at=paid_at,
+                intent = await self.web.store.issued_intent(
+                    order.order_num, paid_at=paid_at, require_ready=True,
                 )
-                if intent is None or intent.order != order:
-                    reason = 'web_entitlement_unverified'
+            if not reason and (intent is None or intent.order != order):
+                reason = 'web_entitlement_unverified'
 
-        currency = data.get('currency', 'RUB' if order is not None and order.channel == 'max' else None)
+        currency = data.get('currency', 'RUB' if order is not None else None)
         currency = currency.upper() if isinstance(currency, str) and currency.upper() in ('RUB', 'EUR', 'USD') else None
         amount = payment_amount(data)
         event = fingerprint(
             evidence.order_num, evidence.status, evidence.order_snapshot, amount, currency,
             paid_at, reason, intent.binding if intent is not None else None,
         )
+        if intent is not None and reason is None and paid_at is None:
+            # Only the first observation needs to be timely. Keep retries stable across expiry.
+            observed = await self.web.store.issued_intent(
+                order.order_num, paid_at=received_at, require_ready=not has_binding,
+            )
+            if observed != intent:
+                reason = 'web_payment_time_unverified'
         state = await self.registry.accept(Observation(
             evidence.reference, evidence.order_num, event, order, intent.binding if intent is not None else None,
             reason, historical=historical,

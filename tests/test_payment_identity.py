@@ -139,14 +139,21 @@ async def test_wrong_product_line_is_held(inputs, field, reason):
 
 
 @pytest.mark.parametrize(('field', 'reason'), [
-    ('currency', 'currency_mismatch'), ('domain', 'form_unverified'), ('sku', 'sku_mismatch'),
+    ('sum', 'amount_mismatch'), ('products', 'product_mismatch'),
 ])
 async def test_missing_web_evidence_is_held(inputs, field, reason):
     _, order, identifier, _ = inputs
     data = web_receipt(order)
-    (data['products'][0] if field == 'sku' else data).pop(field)
+    data.pop(field)
     decision = await identify(identifier, data)
     assert (decision.outcome, decision.reason) == ('reconciliation_required', reason)
+
+
+async def test_web_order_identifies_without_provider_echo_fields(inputs):
+    _, order, identifier, _ = inputs
+    data = receipt(order.order_num, order.amount_kopecks, order.product_name)
+    decision = await identify(identifier, data)
+    assert (decision.outcome, decision.order) == ('identified', order)
 
 
 async def test_unknown_or_swapped_identifiers_and_invalid_signature(inputs):

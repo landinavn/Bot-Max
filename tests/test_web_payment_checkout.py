@@ -63,28 +63,29 @@ async def test_server_snapshot_is_used_for_wire_and_product_right(store, package
         assert (await checkout.return_status(OWNER, saved.order_num)).state == 'link_unknown'
         signature = fields.pop('sign')
         assert sign_link_payload(fields, KEY) == signature
-        assert fields['currency'] == 'rub'
+        assert fields.keys() == {
+            'do', 'order_id', 'products', 'urlNotification', 'urlReturn', 'urlSuccess',
+            'payments_limit', 'link_expired',
+        }
         assert fields['products'] == [{
-            'name': saved.product_name, 'price': amount, 'quantity': '1', 'sku': saved.sku,
+            'name': saved.product_name, 'price': amount, 'quantity': '1',
         }]
-        assert fields['_param_offer_version'] == saved.offer_version
+        assert fields['do'] == 'link' and fields['payments_limit'] == '1'
         assert OWNER not in str(url) and KEY not in str(url)
         assert fields['urlNotification'] == NOTIFICATION
         assert urlsplit(fields['urlSuccess'])._replace(query='').geturl() == BROWSER_RETURN
         assert fields['urlSuccess'] == fields['urlReturn']
         assert parse_qs(urlsplit(fields['urlSuccess']).query) == {'checkout': [saved.order_num]}
-        assert fields['demo_mode'] == '1'
-        echoed.append(fields['_param_binding'])
         return 200, '{"payment_link":"' + LINK + '"}'
 
-    echoed = []
     checkout = service(store, respond)
     view = await checkout.create(OWNER, package=package, command=COMMAND)
     assert view.state == 'link_ready' and view.payment_link == LINK
     assert view.intent.credits == credits and view.intent.products == ('postcard', 'vision_board')
-    assert (await checkout.match_checkout_binding(view.intent.order.order_num, echoed[0])) == view.intent
+    echo = checkout._signed_binding(view.intent)
+    assert await checkout.match_checkout_binding(view.intent.order.order_num, echo) == view.intent
     assert await checkout.match_checkout_binding(view.intent.order.order_num, '0' * 64) is None
-    assert await checkout.match_checkout_binding('web-' + str(uuid4()), echoed[0]) is None
+    assert await checkout.match_checkout_binding('web-' + str(uuid4()), echo) is None
 
 
 async def test_browser_cannot_supply_price_sku_owner_or_quantity(store):
@@ -126,7 +127,8 @@ async def test_lost_response_never_replays_and_preserves_product_binding(store):
     reopened = service(WebCheckoutStore(store.path), respond)
     assert await reopened.create(OWNER, package='three', command=COMMAND) == first
     assert await reopened.issue_link(OWNER, order_num) == first
-    assert await reopened.match_checkout_binding(order_num, sent[0]['_param_binding']) == first.intent
+    assert await reopened.store.issued_intent(order_num) == first.intent
+    assert await reopened.store.issued_intent(order_num, require_ready=True) is None
     assert len(sent) == 1
 
 
@@ -173,13 +175,7 @@ async def test_owner_only_status_issue_and_expiry(store):
 
 
 async def test_changed_terms_cannot_reuse_attempt_link_or_grant_binding(store):
-    fields = []
-
-    async def respond(url):
-        fields.append(wire_fields(url))
-        return 200, LINK
-
-    checkout = service(store, respond)
+    checkout = service(store)
     view = await checkout.create(OWNER, package='three', command=COMMAND)
     order_num = view.intent.order.order_num
     async with aiosqlite.connect(store.path) as db:
@@ -188,7 +184,8 @@ async def test_changed_terms_cannot_reuse_attempt_link_or_grant_binding(store):
 
     status = await checkout.return_status(OWNER, order_num)
     assert (status.state, status.payment_link) == ('link_unknown', None)
-    assert await checkout.match_checkout_binding(order_num, fields[0]['_param_binding']) is None
+    assert await checkout.store.issued_intent(order_num, require_ready=True) is None
+    assert await checkout.match_checkout_binding(order_num, checkout._signed_binding(view.intent)) is None
 
 
 async def test_same_canonical_store_and_rc1_checkout_conflict(tmp_path):

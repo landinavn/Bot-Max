@@ -172,11 +172,11 @@ class WebCheckoutStore(WebOrderStore):
             await db.commit()
             return intent
 
-    async def issued_intent(self, order_num, *, paid_at=None) -> EntitlementIntent | None:
+    async def issued_intent(self, order_num, *, paid_at=None, require_ready=False) -> EntitlementIntent | None:
         async with aiosqlite.connect(self.path.as_uri() + '?mode=ro', uri=True) as db:
             db.row_factory = aiosqlite.Row
             row = await _one(db, CHECKOUT_QUERY + ' WHERE o.order_num=? AND a.binding IS NOT NULL', (order_num,))
-        if row is None:
+        if row is None or (require_ready and row['state'] != 'link_ready'):
             return None
         intent = _intent(row)
         if row['binding'] != intent.binding or (
@@ -290,7 +290,7 @@ class WebCheckoutService:
         return await self.store.checkout_view(owner, order_num, int(self.clock()))
 
     async def match_checkout_binding(self, order_num: str, echo: str, *, paid_at=None) -> EntitlementIntent | None:
-        """Resolve the intended product for a future authenticated notification."""
+        """Verify a checkout binding echoed by a previously issued link."""
         if not isinstance(echo, str) or len(echo) != 64 or not echo.isascii():
             return None
         intent = await self.store.issued_intent(order_num, paid_at=paid_at)
@@ -305,17 +305,11 @@ class WebCheckoutService:
         fields = {
             'do': 'link',
             'order_id': order.order_num,
-            'products': [{'name': order.product_name, 'sku': order.sku,
+            'products': [{'name': order.product_name,
                           'price': f'{rubles}.{kopecks:02d}', 'quantity': '1'}],
-            'currency': order.currency.lower(),
-            'sys': 'botmax-test',
-            'demo_mode': '1',
             'payments_limit': '1',
-            'callbackType': 'json',
             'link_expired': datetime.fromtimestamp(intent.deadline, ZoneInfo('Europe/Moscow')).strftime('%Y-%m-%d %H:%M'),
             'urlNotification': NOTIFICATION,
-            '_param_offer_version': order.offer_version,
-            '_param_binding': self._signed_binding(intent),
         }
         return_url = BROWSER_RETURN + '?' + urlencode({'checkout': order.order_num})
         fields['urlReturn'] = fields['urlSuccess'] = return_url

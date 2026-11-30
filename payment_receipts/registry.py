@@ -29,7 +29,7 @@ CREATE TABLE receipts(
     product TEXT, snapshot TEXT, entitlement TEXT, fingerprint TEXT NOT NULL,
     received_at INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('received','settlement_pending','settled','reconciliation_required')),
-    reason TEXT, completed_at INTEGER,
+    reason TEXT, completed_at INTEGER, historical INTEGER NOT NULL CHECK(historical IN (0,1)),
     PRIMARY KEY(provider,merchant,receipt)
 ) STRICT;
 CREATE TABLE order_claims(
@@ -239,10 +239,10 @@ class ReceiptRegistry:
             now = int(self.clock())
             state = 'reconciliation_required' if reason else 'settled' if observation.historical else 'received'
             db.execute(
-                'INSERT INTO receipts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'INSERT INTO receipts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (*args, order_num, order.channel if order else None, order.product if order else None,
                  order.snapshot if order else None, observation.entitlement, observation.fingerprint,
-                 now, state, reason, now if state == 'settled' else None),
+                 now, state, reason, now if state == 'settled' else None, int(observation.historical and not reason)),
             )
             if not previous_claim:
                 db.execute('INSERT INTO order_claims VALUES (?,?,?,?)', (order_num, *args))

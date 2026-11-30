@@ -190,6 +190,15 @@ class SyntheticSettlement:
                 order = matches[0].identity
         intent = None
         paid_at = None
+        historical = decision.outcome == 'duplicate' and order is not None and order.channel == 'max'
+        if historical and self.witness is not None:
+            async with aiosqlite.connect(self.max_path.as_uri() + '?mode=ro', uri=True) as db:
+                table = next(table for table, product in MAX_TABLES.items() if product == order.product)
+                stamp = await _one(db, f'SELECT paid_at FROM {table} WHERE order_id=? AND provider_payment_id=?',
+                                   (order.order_num, evidence.reference.provider_payment_id))
+            if not stamp or not stamp[0]:
+                historical = False
+                reason = 'native_history_unverified'
         if evidence.status != 'success':
             reason = reason or 'provider_termination'
         elif not reason and order.channel == 'web':
@@ -212,7 +221,7 @@ class SyntheticSettlement:
         )
         state = await self.registry.accept(Observation(
             evidence.reference, evidence.order_num, event, order, intent.binding if intent is not None else None,
-            reason, historical=decision.outcome == 'duplicate' and order is not None and order.channel == 'max',
+            reason, historical=historical,
             amount_kopecks=amount, currency=currency,
         ))
         if state in ('received', 'settlement_pending'):

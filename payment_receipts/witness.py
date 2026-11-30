@@ -161,7 +161,7 @@ class IndependentWitness:
         if not hmac.compare_digest(mac(secret, 'operator-token', (actor, token)), row[0]):
             raise PermissionError('Operator authorization required')
 
-    def check_targets(self, root, targets, *, publish=None):
+    def check_targets(self, root, targets, historical, *, publish=None):
         with self.transaction(root) as state:
             for audience, path in targets.items():
                 verify_private_file(path)
@@ -181,8 +181,26 @@ class IndependentWitness:
                         sequence, chain = current, current_chain
                     if sequence < floor:
                         raise RegistryUnavailable('A target payment database was rolled back')
+                    if audience == 'max':
+                        self._check_history(db, historical)
                     if publish == audience:
                         state['targets'][audience] = [sequence, chain]
+
+    @staticmethod
+    def _check_history(db, historical):
+        from payment_identity_store import MAX_TABLES, _legacy_identity
+
+        tables = {product: table for table, product in MAX_TABLES.items()}
+        db.row_factory = sqlite3.Row
+        for product, order_num, receipt, snapshot in historical:
+            table = tables.get(product)
+            if table is None:
+                raise RegistryUnavailable('Invalid historical payment class')
+            row = db.execute(f'SELECT * FROM {table} WHERE order_id=?', (order_num,)).fetchone()
+            if (not row or row['status'] not in ('paid', 'manual', 'completed')
+                    or row['provider_payment_id'] != receipt or not row['paid_at']
+                    or _legacy_identity(product, row).identity.snapshot != snapshot):
+                raise RegistryUnavailable('Target database lost an attested historical payment')
 
 
 def _registry_hash(db):
@@ -228,7 +246,11 @@ class MandatoryRegistry(ReceiptRegistry):
             return super()._transaction(observe)
 
     async def verify_targets(self, targets, *, publish=None):
-        return await asyncio.to_thread(self.witness.check_targets, self.root, targets, publish=publish)
+        historical = await self._run(lambda db, _: [tuple(row) for row in db.execute(
+            """SELECT product,order_num,receipt,snapshot FROM receipts
+                WHERE historical=1 AND state='settled'""",
+        )])
+        return await asyncio.to_thread(self.witness.check_targets, self.root, targets, historical, publish=publish)
 
     async def authorize_target(self, reference, audience, operation, receipt, order_num, binding):
         def qualify(db, identity):

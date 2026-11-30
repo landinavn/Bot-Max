@@ -472,3 +472,32 @@ async def test_operator_verified_web_payment_uses_the_canonical_attempt(guarded,
     assert await web_balance(guarded) == 3
     assert await balance() == (0, 0)
     assert await query(guarded.rights_path, 'SELECT count(*) FROM payment_target_events') == [(1,)]
+
+
+async def test_imported_history_detects_an_older_native_target_without_new_grants(guarded, client, tmp_path):
+    old, latest = tmp_path / 'old-native.sqlite', tmp_path / 'latest-native.sqlite'
+    copy_snapshot(guarded.max_path, old)
+    proof_pair = await seed_historical(guarded, 'history-restore', RECEIPT)
+    assert await import_history(guarded, OPERATOR, TOKEN, [proof_pair]) == 1
+    assert await query(guarded.max_path, 'SELECT count(*) FROM payment_target_events') == [(0,)]
+    saved = await database.get_payment_order(proof_pair[0].order_num)
+    notice = max_notice(saved)
+    copy_snapshot(guarded.max_path, latest)
+    shutil.copyfile(old, guarded.max_path)
+    assert await deliver(client, notice) == 503
+    shutil.copyfile(latest, guarded.max_path)
+    assert await deliver(client, notice) == 200
+    assert await balance() == (3, 1)
+
+
+async def test_native_paid_without_timestamp_stays_in_review(guarded, client):
+    historical = await seed_historical(guarded, 'history-without-date', RECEIPT)
+    order_num = historical[0].order_num
+    async with aiosqlite.connect(guarded.max_path) as db:
+        await db.execute('UPDATE payment_orders SET paid_at=NULL WHERE order_id=?', (order_num,))
+        await db.commit()
+    assert await deliver(client, max_notice(await database.get_payment_order(order_num))) == 200
+    assert await receipt_rows(guarded) == [(RECEIPT, 'max', 'reconciliation_required')]
+    other = await make_order(database, 'credit', 3)
+    assert await deliver(client, max_notice(other, 'separate-safe-payment')) == 200
+    assert await balance() == (6, 2)

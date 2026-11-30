@@ -72,7 +72,7 @@ class PaymentFixture(StrictSchema):
     scenario: Literal['approve', 'cancel', 'decline', 'lost_response', 'replay']
 
 
-async def payment_scope(directory, witness_path, key, *, clock, sales_open, existing, operators):
+async def payment_scope(directory, witness_path, key, *, clock, sales_open, existing, operators, recover):
     if (witness_path == directory or witness_path.is_relative_to(directory)
             or directory.is_relative_to(witness_path)):
         raise ValueError('Payment witness must be outside the cabinet backup directory')
@@ -94,13 +94,18 @@ async def payment_scope(directory, witness_path, key, *, clock, sales_open, exis
             await db.execute("""INSERT INTO users (user_id,balance,free_trial_used,promo_image_balance,free_animation_count)
                               VALUES (?,17,1,3,2)""", (MAX_ACTOR,))
             await db.commit()
-    await scope.recover_pending()
+    if recover:
+        await scope.recover_pending()
+    else:
+        await scope._verify_scope()
     return scope
 
 
 async def make_preview(directory: Path, *, account_data_enabled=True, commerce_enabled=True, generation_enabled=True,
                        clock=time.time, upload_enabled=False, sales_open=True, witness_path=None, webhook_request=None,
-                       provider_mock=False, ai_transport=None, s3_fault=None, origin=TEST_ORIGIN, operators=None):
+                       provider_mock=False, ai_transport=None, s3_fault=None, origin=TEST_ORIGIN, operators=None, payment_emulator=True):
+    if not payment_emulator and sales_open:
+        raise ValueError('Closed pilot requires paused checkout')
     directory = directory.resolve(strict=True)
     if directory.is_relative_to(Path(__file__).resolve().parents[2]) or directory.stat().st_mode & 0o077:
         raise ValueError('Use a private local TEST directory outside the repository.')
@@ -160,7 +165,7 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         witness = (Path(witness_path).absolute() if witness_path is not None
                    else directory.with_name(directory.name + '-payment-witness'))
         scope = await payment_scope(directory, witness, commerce_key,
-                                    clock=clock, sales_open=sales_open, existing=existing, operators=operators)
+                                    clock=clock, sales_open=sales_open, existing=existing, operators=operators, recover=payment_emulator)
         commerce = SyntheticCommerce(account_data, privacy, commerce_key, SyntheticRenderer(fixtures),
                                      clock=clock, payment_scope=scope)
         await commerce.store.install()
@@ -255,7 +260,7 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         await linking.confirm_from_max(MAX_ACTOR, body.operation_id)
         return {"status": "ok"}
 
-    if commerce is not None:
+    if commerce is not None and payment_emulator:
         @app.post("/__account-test/payments/{identifier}", include_in_schema=False, response_model=CheckoutView)
         async def fixture_payment(identifier: UUIDText, body: PaymentFixture, request: Request):
             account = await current_account(request)
@@ -281,7 +286,7 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
     return app
 
 
-async def serve(directory, *, upload_enabled, provider_mock, sales_open, witness_path, site_port, api_port, webhook_port, operator_token_file):
+async def serve(directory, *, upload_enabled, provider_mock, sales_open, witness_path, site_port, api_port, webhook_port, operator_token_file, closed_pilot):
     operators = None
     if operator_token_file is not None:
         token_path = operator_token_file.absolute()
@@ -297,12 +302,15 @@ async def serve(directory, *, upload_enabled, provider_mock, sales_open, witness
 
         app = await make_preview(directory, upload_enabled=upload_enabled, provider_mock=provider_mock,
                                  sales_open=sales_open, witness_path=witness_path, webhook_request=submit,
-                                 origin=f'http://127.0.0.1:{site_port}', operators=operators)
-        runner = web.AppRunner(create_webhook_app(None, synthetic_settlement=app.state.payment_scope),
-                               access_log=None)
-        await runner.setup()
+                                 origin=f'http://127.0.0.1:{site_port}', operators=operators, payment_emulator=not closed_pilot)
+        runner = (None if closed_pilot else web.AppRunner(
+            create_webhook_app(None, synthetic_settlement=app.state.payment_scope), access_log=None,
+        ))
+        if runner is not None:
+            await runner.setup()
         try:
-            await web.TCPSite(runner, '127.0.0.1', webhook_port).start()
+            if runner is not None:
+                await web.TCPSite(runner, '127.0.0.1', webhook_port).start()
             server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=api_port, access_log=False,
                                                    proxy_headers=False))
             if upload_enabled:
@@ -311,7 +319,8 @@ async def serve(directory, *, upload_enabled, provider_mock, sales_open, witness
             else:
                 await server.serve()
         finally:
-            await runner.cleanup()
+            if runner is not None:
+                await runner.cleanup()
 
 
 async def main():
@@ -320,6 +329,7 @@ async def main():
     parser.add_argument('--witness-directory', type=Path, help='Independent directory outside synthetic state backups')
     parser.add_argument('--upload', action='store_true', help='Enable the TEST photo editor and worker')
     parser.add_argument('--mock-provider', action='store_true', help='Enable isolated AI and private media fixtures')
+    parser.add_argument('--closed-pilot', action='store_true', help='Pause checkout and omit the payment emulator and webhook listener')
     parser.add_argument('--pause-sales', action='store_true', help='Keep existing orders active and disable new links')
     parser.add_argument('--operator-token-file', type=Path, help='Private synthetic operator token for initial setup')
     parser.add_argument('--site-port', type=int, default=4173)
@@ -330,9 +340,9 @@ async def main():
     if len(set(ports)) != 3 or any(not 1024 <= port <= 65535 for port in ports):
         parser.error('Choose three distinct unprivileged ports')
     settings = {'upload_enabled': args.upload, 'provider_mock': args.mock_provider,
-                'sales_open': not args.pause_sales, 'witness_path': args.witness_directory,
+                'sales_open': not (args.pause_sales or args.closed_pilot), 'witness_path': args.witness_directory,
                 'site_port': args.site_port, 'api_port': args.api_port, 'webhook_port': args.webhook_port,
-                'operator_token_file': args.operator_token_file}
+                'operator_token_file': args.operator_token_file, 'closed_pilot': args.closed_pilot}
     if args.directory is not None:
         await serve(args.directory, **settings)
     else:

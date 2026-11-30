@@ -161,14 +161,19 @@ class IndependentWitness:
         if not hmac.compare_digest(mac(secret, 'operator-token', (actor, token)), row[0]):
             raise PermissionError('Operator authorization required')
 
-    def check_targets(self, root, targets, historical, *, publish=None):
+    def check_targets(self, root, targets, historical, *, publish=None, split=None):
         with self.transaction(root) as state:
             for audience, path in targets.items():
-                verify_private_file(path)
+                if split is None:
+                    verify_private_file(path)
+                    public, pin = self.key_path, self.key_pin
+                else:
+                    split.verify_target(audience)
+                    public, pin = split.public_key, split.public_pin
                 with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db, db:
                     db.execute('BEGIN')
                     marker = db.execute('SELECT identity,audience,key_path,key_pin FROM payment_write_guard').fetchone()
-                    if marker != (state['identity'], audience, str(self.key_path), self.key_pin):
+                    if marker != (state['identity'], audience, str(public), pin):
                         raise RegistryUnavailable('Wrong mandatory target authority')
                     sequence, chain = 0, ''
                     floor, expected = state['targets'][audience]
@@ -210,11 +215,12 @@ def _registry_hash(db):
 
 
 class MandatoryRegistry(ReceiptRegistry):
-    def __init__(self, root, witness, *, clock, checkout_path):
+    def __init__(self, root, witness, *, clock, checkout_path, split=None):
         super().__init__(root, clock=clock)
         self.root = root
         self.witness = witness
         self.checkout_path = checkout_path
+        self.split = split
 
     def provision(self):
         identity = super().provision()
@@ -251,9 +257,9 @@ class MandatoryRegistry(ReceiptRegistry):
             """SELECT product,order_num,receipt,snapshot FROM receipts
                 WHERE historical=1 AND state='settled'""",
         )])
-        return await asyncio.to_thread(self.witness.check_targets, self.root, targets, historical, publish=publish)
+        return await asyncio.to_thread(self.witness.check_targets, self.root, targets, historical, publish=publish, split=self.split)
 
-    async def authorize_target(self, reference, audience, operation, receipt, order_num, binding):
+    async def qualify_target(self, reference, audience, operation, receipt, order_num, binding):
         def qualify(db, identity):
             job = self._execution(db, reference)
             if (job is None or job['state'] != 'settlement_pending' or job['reason'] or job['order_num'] != order_num
@@ -283,4 +289,11 @@ class MandatoryRegistry(ReceiptRegistry):
             return identity
 
         identity = await self._run(qualify)
-        return mac(self.witness.secret(), 'target-write', (identity, audience, operation, receipt, order_num, binding))
+        return identity, audience, operation, receipt, order_num, binding
+
+    async def authorize_target(self, reference, audience, operation, receipt, order_num, binding):
+        arguments = (audience, operation, receipt, order_num, binding)
+        if self.split is not None:
+            return await self.split.sign(reference, *arguments)
+        claims = await self.qualify_target(reference, *arguments)
+        return mac(self.witness.secret(), 'target-write', claims)

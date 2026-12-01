@@ -9,7 +9,7 @@ import re
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
-MAX_API_URL = "https://platform-api.max.ru"
+MAX_API_URL = "https://platform-api2.max.ru"
 DEFAULT_BOT_LINK = "https://max.ru/se14596751_1_bot"
 
 

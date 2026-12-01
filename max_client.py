@@ -1,7 +1,8 @@
 """Общий HTTP-клиент MAX для сообщений, polling и загрузки файлов."""
 
-import ssl
 import logging
+import os
+import ssl
 from contextlib import asynccontextmanager
 
 from aiohttp import TCPConnector, ClientConnectionError
@@ -12,11 +13,19 @@ from config import MAX_API_URL
 from safe_logging import install_safe_logging
 
 
+def create_max_tls_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    ca_file = os.environ.get("MAX_API_CA_FILE", "").strip()
+    if ca_file:
+        context.load_verify_locations(cafile=ca_file)
+    return context
+
+
 class MaxAPIConnector(TCPConnector):
-    """System CA validation for MAX API and upload hosts; no insecure fallback."""
+    """Verified HTTPS for MAX API and the upload URLs returned by MAX."""
 
     def __init__(self) -> None:
-        super().__init__(ssl=ssl.create_default_context())
+        super().__init__(ssl=create_max_tls_context())
 
     async def connect(self, req, traces, timeout):
         # Also reject automatic HTTPS -> HTTP redirects from API/upload hosts.

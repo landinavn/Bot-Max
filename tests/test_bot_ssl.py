@@ -63,7 +63,7 @@ async def test_shared_max_client_passes_connector_and_closes_it(monkeypatch, fai
             assert connector._ssl.verify_mode == ssl.CERT_REQUIRED
             assert connector._ssl.check_hostname is True
             assert not connector.closed
-            bot.set_api_url.assert_called_once_with("https://platform-api.max.ru")
+            bot.set_api_url.assert_called_once_with("https://platform-api2.max.ru")
             if fail:
                 raise RuntimeError("handler failed")
     except RuntimeError:

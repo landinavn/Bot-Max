@@ -1,51 +1,134 @@
 import { products } from "./catalog.ts";
-export const eventNames = [
-  "product_view",
-  "product_click",
-  "gallery_view",
-  "max_redirect",
-  "signup_started",
-  "generation_started",
-  "payment_started",
-  "payment_success",
-] as const;
-export type AnalyticsEvent = (typeof eventNames)[number];
-export function trackEvent(
-  name: AnalyticsEvent,
-  payload: { product?: string; category?: string } = {},
-) {
+import { site } from "./config.ts";
+import { release } from "./release.ts";
+
+type AnalyticsEvent = "product_view" | "product_click" | "gallery_view" | "max_redirect";
+type Consent = "allowed" | "denied";
+type Metrika = ((...args: unknown[]) => void) & { a?: unknown[][]; l?: number };
+
+declare global {
+  interface Window { ym?: Metrika }
+}
+
+const consentKey = "wish:analytics-choice";
+const attributionKey = "wish:attribution";
+let consent: Consent | undefined;
+let visit: Record<string, string> = {};
+let metrikaActive = false;
+
+export function trackEvent(name: AnalyticsEvent, payload: { product?: string; category?: string } = {}) {
   if (typeof window === "undefined") return;
-  const detail: { name: AnalyticsEvent; product?: string; category?: string } =
-    { name };
-  if (payload.product && products.some((p) => p.id === payload.product))
-    detail.product = payload.product;
-  if (payload.category && /^[a-z-]{1,30}$/.test(payload.category))
-    detail.category = payload.category;
+  const detail: { name: AnalyticsEvent; product?: string; category?: string } = { name };
+  if (payload.product && products.some(p => p.id === payload.product)) detail.product = payload.product;
+  if (payload.category && /^[a-z-]{1,30}$/.test(payload.category)) detail.category = payload.category;
   window.dispatchEvent(new CustomEvent("wish:analytics", { detail }));
 }
+
 export function attribution(search: string) {
-  const q = new URLSearchParams(search),
-    values: Record<string, string> = {};
-  for (const key of [
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-    "utm_content",
-    "utm_term",
-  ]) {
-    const v = q.get(key);
-    if (v && /^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/.test(v)) values[key] = v;
+  const values: Record<string, string> = {};
+  const q = new URLSearchParams(search);
+  for (const key of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"]) {
+    const [value, extra] = q.getAll(key);
+    if (!extra && value && /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value)) values[key] = value;
   }
+  const clicks = q.getAll("yclid");
+  if (clicks.length === 1 && /^[0-9]{1,32}$/.test(clicks[0])) values.yclid = clicks[0];
   return values;
 }
-export function captureAttribution() {
+
+export function maxGoal(path: string, product?: string) {
+  const clean = path.replace(/\/+$/, "");
+  if (clean === "/photosessions/new-year") return "max_click_photosessions_new_year";
+  const id = products.find(p => p.path === clean)?.id ?? products.find(p => p.id === product)?.id;
+  return id ? "max_click_" + id.replaceAll("-", "_") : "max_click";
+}
+
+export function botUrl(product?: string, data: Record<string, string> = {}) {
+  const url = new URL(site.maxUrl);
+  const yclid = /^[0-9]{1,32}$/.test(data.yclid ?? "") ? data.yclid : "";
+  const direct = /^(yandex|yandex_direct|yandex_ads)$/i.test(data.utm_source ?? "") &&
+    /^(cpc|ppc|paid|paid_search)$/i.test(data.utm_medium ?? "");
+  if (yclid) url.searchParams.set("start", "yandex_ads?yclid=" + yclid);
+  else if (direct) url.searchParams.set("start", "yandex_ads");
+  else if (product === "ded-moroz") url.searchParams.set("start", "ded_moroz");
+  return url.href;
+}
+
+function readVisit() {
   try {
-    if (!sessionStorage.getItem("wish:attribution")) {
-      const data = attribution(location.search);
-      if (Object.keys(data).length)
-        sessionStorage.setItem("wish:attribution", JSON.stringify(data));
-    }
+    const saved = new URLSearchParams(JSON.parse(sessionStorage.getItem(attributionKey) ?? "{}"));
+    visit = attribution(saved.toString());
   } catch {
-    /* Storage may be unavailable. */
+    // Navigation remains available when storage is disabled.
+  }
+  const current = attribution(location.search);
+  if (current.yclid || current.utm_source || !Object.keys(visit).length) visit = current;
+  try {
+    sessionStorage.setItem(attributionKey, JSON.stringify(visit));
+  } catch {
+    // Keep the valid marker in memory for the current page.
+  }
+}
+
+function startMetrika() {
+  if (!release.metrikaCounterId || metrikaActive) return;
+  if (!window.ym) {
+    const queue: Metrika = (...args) => { (queue.a ??= []).push(args); };
+    queue.l = Date.now();
+    window.ym = queue;
+    const script = document.createElement("script");
+    script.async = true;
+    script.src = "https://mc.yandex.ru/metrika/tag.js";
+    document.head.append(script);
+  }
+  metrikaActive = true;
+  window.ym(Number(release.metrikaCounterId), "init", {
+    clickmap: false, trackLinks: false, webvisor: false,
+  });
+}
+
+export function savedAnalyticsChoice(): Consent | undefined {
+  try {
+    const stored = localStorage.getItem(consentKey);
+    return stored === "allowed" || stored === "denied" ? stored : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function applyAnalyticsChoice(choice: Consent) {
+  if (!release.metrikaCounterId) return;
+  consent = choice;
+  try {
+    localStorage.setItem(consentKey, choice);
+  } catch {
+    // Honor the choice for the current page.
+  }
+  if (choice === "allowed") {
+    readVisit();
+    startMetrika();
+  } else {
+    visit = {};
+    try {
+      sessionStorage.removeItem(attributionKey);
+    } catch {
+      // Ignore unavailable storage.
+    }
+    if (metrikaActive) {
+      // Reload the clean page to unload the provider and discard pending hits.
+      location.reload();
+      return;
+    }
+  }
+  for (const link of document.querySelectorAll<HTMLAnchorElement>("a[data-max]")) {
+    link.href = botUrl(link.dataset.max, visit);
+  }
+}
+
+export function recordMaxClick(link: HTMLAnchorElement, product?: string) {
+  link.href = botUrl(product, visit);
+  trackEvent("max_redirect", { product });
+  if (consent === "allowed" && release.metrikaCounterId) {
+    window.ym?.(Number(release.metrikaCounterId), "reachGoal", maxGoal(location.pathname, product));
   }
 }

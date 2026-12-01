@@ -15,6 +15,8 @@ import {
   SectionHeading,
 } from "./components.tsx";
 import { trackEvent } from "./analytics.ts";
+import { AnalyticsControls, LegalPage } from "./Legal.tsx";
+import type { legalPages } from "./release.ts";
 
 function ProductPage({ route }: { route: Route }) {
   const p = route.product!;
@@ -44,6 +46,7 @@ function ProductPage({ route }: { route: Route }) {
               p.id === "custom-order" ? "Обсудить идею в MAX" : "Создать в MAX"
             }
           />
+          <p className="verified-price">{p.pricing.display.label}</p>
           <p className="small-note">{p.pricing.note}</p>
           {p.id === "postcards" && (
             <p className="free-product-note">
@@ -133,10 +136,7 @@ function ProductPage({ route }: { route: Route }) {
         <div>
           <p className="eyebrow">Стоимость и доступные варианты</p>
           <h2>Точная цена — перед заказом.</h2>
-          <p>
-            В MAX вы увидите действующие тарифы и предложения. Мы не фиксируем
-            цену на витрине, чтобы не вводить вас в заблуждение во время акций.
-          </p>
+          <p>Доступные варианты и итоговую стоимость MAX покажет перед оплатой.</p>
         </div>
         <OrderAction product={p} label="Узнать стоимость в MAX" />
       </section>
@@ -162,25 +162,18 @@ function Prices() {
       <p className="eyebrow">Подарок под ваш повод</p>
       <h1>Стоимость услуг</h1>
       <p className="page-intro">
-        Выберите продукт — актуальная стоимость и доступные акции появятся в MAX
-        перед оплатой. На сайте нет отдельного расчёта или формы платежа.
+        Базовые тарифы на декабрь 2026 года. Актуальная сумма, доступность сюжета и персональные предложения указаны в MAX перед оплатой.
       </p>
       <div className="prices-list">
         {products
-          .filter((p) => p.mode !== "coming_soon")
           .map((p) => (
             <article key={p.id}>
               <div>
                 <h2>
                   <a href={p.path}>{p.name}</a>
                 </h2>
-                <p>
-                  {p.id === "postcards"
-                    ? "Первая генерация открытки бесплатная. Доступность проверяется в MAX."
-                    : p.id === "custom-order"
-                      ? "Индивидуальный расчёт после обсуждения идеи."
-                      : "Актуальные тарифы и условия — при выборе в MAX."}
-                </p>
+                <p>{p.pricing.display.label}</p>
+                {p.id === "postcards" && <p>Первая открытка бесплатна, если пробная генерация ещё доступна в MAX.</p>}
               </div>
               <OrderAction
                 product={p}
@@ -194,33 +187,6 @@ function Prices() {
         <SectionHeading title="Об оплате" />
         <FAQ items={commonFAQ.slice(1, 4)} />
       </div>
-    </section>
-  );
-}
-function PrivatePage({ route }: { route: Route }) {
-  return (
-    <section className="section container private-page">
-      <p className="eyebrow">Скоро на сайте</p>
-      <h1>
-        {route.path === "/login"
-          ? "Личный кабинет готовится к открытию."
-          : route.path === "/account/works"
-            ? "Ваши работы будут здесь."
-            : route.path === "/account/balance"
-              ? "Баланс появится после подключения кабинета."
-              : route.path === "/account/settings"
-                ? "Настройки кабинета готовятся."
-                : "Рады встрече. Кабинет пока не подключён."}
-      </h1>
-      <p>
-        Сейчас создавать подарки и получать результаты можно в действующем
-        MAX-боте. На этой странице мы не собираем почту, фотографии и данные для
-        оплаты.
-      </p>
-      <OrderAction label="Перейти в MAX" />
-      <a href="/#catalog" className="text-link">
-        Вернуться к каталогу
-      </a>
     </section>
   );
 }
@@ -260,28 +226,8 @@ export function App({ route }: { route: Route }) {
             </p>
             <Gallery />
           </section>
-        ) : route.kind === "blog" ? (
-          <section className="section container journal">
-            <p className="eyebrow">Вдохновение рядом</p>
-            <h1>
-              Журнал о подарках
-              <br />и маленьких чудесах.
-            </h1>
-            <p className="page-intro">
-              Здесь появятся идеи для поздравлений, советы по выбору фотографий
-              и истории о мечтах. Первые материалы готовятся.
-            </p>
-            <div className="journal-topics">
-              <span>Подарки для близких</span>
-              <span>Фотографии с настроением</span>
-              <span>Мечты и вдохновение</span>
-            </div>
-            <a href="/#catalog" className="button">
-              Найти свою идею
-            </a>
-          </section>
-        ) : route.kind === "private" ? (
-          <PrivatePage route={route} />
+        ) : route.kind === "legal" ? (
+          <LegalPage path={route.path as keyof typeof legalPages} />
         ) : (
           <section className="section container private-page">
             <p className="eyebrow">Кажется, эта история ещё не написана</p>
@@ -293,6 +239,7 @@ export function App({ route }: { route: Route }) {
         )}
       </main>
       <Footer />
+      <AnalyticsControls settings={route.path === "/legal/cookies"} />
       <MobileNav />
     </>
   );

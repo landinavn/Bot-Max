@@ -5,13 +5,7 @@ export const site = {
   maxUrl: "https://max.ru/se14596751_1_bot",
   maxSource: "config.py:DEFAULT_BOT_LINK (main 6cc6c10), проверено 2026-11-26",
   logo: "/media/logo/bot-logo.webp" as string | null,
-  webOrdering: false,
-  readyForIndexing: false,
-  legal: { offer: null, privacy: null, consent: null } as Record<
-    string,
-    string | null
-  >,
-  contacts: null as string | null,
+
 };
 export const season = {
   enabled: true,
@@ -267,7 +261,7 @@ export function exampleFor(productId: string) {
 export const seasonalCards = [
   { title: "Дед Мороз", text: "Личное видеопоздравление для 1–6 детей", path: "/ded-moroz", mediaId: "santa", action: "Выбрать поздравление" },
   { title: "Новогодняя фотосессия", text: "Семейные образы и огоньки праздника", path: "/photosessions/new-year", mediaId: "family-3", action: "Выбрать сюжет" },
-  { title: "Новогодние открытки", text: "Ваше фото и тёплые слова для близких", path: "/postcards", mediaId: "ny-card", action: "Создать открытку" },
+  { title: "Новогодние открытки", text: "Ваше фото и тёплые слова для близких", path: "/postcards", mediaId: "ny-card", action: "Посмотреть примеры" },
   { title: "Карта желаний 2027", text: "Ваша фотография в истории о мечте", path: "/vision-board", mediaId: "seaside-home", action: "Навстречу мечте" },
 ];
 export const categoryLabels: Record<Category, string> = {

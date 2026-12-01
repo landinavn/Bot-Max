@@ -234,3 +234,31 @@ figcaption small { display:block; font:14px/1.5 Arial,sans-serif; color:var(--mu
 @media(min-width:768px) and (max-width:1000px) {
  #catalog .product-grid { columns:2; }
 }
+
+.legal-page { max-width: 760px; overflow-wrap: anywhere; }
+.legal-page h1 { font-size: clamp(2rem, 6vw, 3.75rem); }
+.legal-text { white-space: pre-wrap; }
+.analytics-notice, .analytics-settings {
+  color: var(--ink);
+  background: #fffaf5;
+  border: 1px solid #d5c8be;
+  border-radius: 16px;
+  padding: 14px 18px;
+}
+.analytics-notice {
+  position: fixed;
+  z-index: 20;
+  right: 16px;
+  bottom: 18px;
+  max-width: min(390px, calc(100vw - 32px));
+  box-shadow: 0 8px 26px #42253224;
+}
+.analytics-settings { max-width: 720px; margin: 0 auto 24px; }
+.analytics-notice p, .analytics-settings p { margin: 0 0 9px; }
+.analytics-notice div, .analytics-settings div { display: flex; gap: 8px; flex-wrap: wrap; }
+.analytics-notice a { text-decoration: underline; }
+.analytics-notice .button, .analytics-settings .button { min-height: 38px; padding: 8px 12px; }
+@media (max-width: 767px) {
+  .analytics-notice { bottom: calc(70px + env(safe-area-inset-bottom)); }
+  .analytics-settings { margin-inline: 16px; }
+}

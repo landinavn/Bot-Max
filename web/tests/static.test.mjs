@@ -7,7 +7,8 @@ import { routes, routeFor, validateCatalogue } from "../src/site.ts";
 import { products } from "../src/catalog.ts";
 import { site } from "../src/config.ts";
 import { head, indexable, robots, sitemap } from "../src/seo.ts";
-import { attribution } from "../src/analytics.ts";
+import { attribution, botUrl, maxGoal } from "../src/analytics.ts";
+import { readReleaseConfig } from "../scripts/release-config.mjs";
 const htmlFor = (r) =>
   fs.readFileSync(
     r.path === "/" ? "dist/index.html" : `dist${r.path}/index.html`,
@@ -20,9 +21,9 @@ const sourceLines = text => {
  return lines.slice(1);
 };
 
-test("19 routes prerender real content and unique public SEO without JavaScript", () => {
-  assert.equal(routes.length, 19);
-  const publicRoutes = routes.filter((r) => r.kind !== "private");
+test("18 routes prerender real content and unique public SEO without JavaScript", () => {
+  assert.equal(routes.length, 18);
+  const publicRoutes = routes;
   assert.equal(
     new Set(publicRoutes.map((r) => r.title)).size,
     publicRoutes.length,
@@ -65,32 +66,30 @@ test("all internal navigation and media resolve to generated files/anchors", () 
     }
   }
 });
-test("product modes fail closed and preserve verified pricing provenance", () => {
+test("all offerings point to MAX and keep reviewed December pricing", () => {
   validateCatalogue();
   assert.equal(products.length, 9);
-  assert.ok(products.every((p) => p.mode === "max_redirect"));
   assert.equal(site.maxUrl, "https://max.ru/se14596751_1_bot");
-  assert.equal(new URL(site.maxUrl).search, "");
   assert.throws(() => validateCatalogue([...products, products[0]]));
-  assert.throws(() =>
-    validateCatalogue([
-      { ...products[0], mode: "web_enabled", webPath: "/create" },
-    ]),
-  );
-  assert.throws(() => validateCatalogue([{ ...products[0], mode: "invalid" }]));
-  assert.throws(() =>
-    validateCatalogue([
-      { ...products[0], pricing: { source: "", reviewedAt: "" } },
-    ]),
-  );
-  assert.ok(products.every((p) => p.pricing.reviewedAt === "2026-11-26"));
+  assert.throws(() => validateCatalogue([{ ...products[0], pricing: { source: "", reviewedAt: "" } }]));
+  assert.ok(products.every(p => p.pricing.display.reviewedAt === "2026-12-01"));
+  for (const route of routes.filter(r => r.kind === "product")) {
+    const html = htmlFor(route);
+    const links = [...html.matchAll(/href="([^"]*)"[^>]*data-max=/g)].map(match => new URL(match[1]));
+    assert.ok(links.length >= 2, route.path);
+    assert.ok(links.every(link => link.origin + link.pathname === site.maxUrl), route.path);
+    assert.ok(html.includes(route.product.pricing.display.label), route.path);
+  }
+  for (const pathname of ["/login", "/account", "/signup", "/__account-test", "/api/v1", "/blog"]) {
+    assert.equal(routeFor(pathname).kind, "notfound");
+  }
 });
 test("preview stays unindexed; production SEO excludes unfinished/private routes", () => {
   assert.equal(robots("preview"), "User-agent: *\nDisallow: /\n");
   assert.ok(!sitemap("preview").includes("<url>"));
   for (const r of routes) {
     assert.equal(indexable(r, "preview"), false);
-    if (r.noindex || r.kind === "private")
+    if (r.noindex)
       assert.equal(indexable(r, "production"), false);
   }
   assert.ok(sitemap("production").includes("/postcards"));
@@ -99,7 +98,6 @@ test("preview stays unindexed; production SEO excludes unfinished/private routes
   assert.ok(
     head(routeFor("/account"), "production").includes("noindex,nofollow"),
   );
-  assert.equal(site.readyForIndexing, false);
   assert.ok(
     fs
       .readFileSync("src/prerender.tsx", "utf8")
@@ -123,6 +121,26 @@ test("UTM keeps campaign slugs only, excluding arbitrary user text and secrets",
     ),
     {},
   );
+});
+test("MAX attribution uses the existing payload and exact product-page goals", () => {
+  const values = attribution("?utm_source=yandex&utm_medium=cpc&utm_campaign=1234&yclid=12345678");
+  assert.equal(values.utm_campaign, "1234");
+  const dest = new URL(botUrl("ded-moroz", values));
+  assert.equal(dest.origin + dest.pathname, site.maxUrl);
+  assert.equal(dest.searchParams.get("start"), "yandex_ads?yclid=12345678");
+  assert.deepEqual([...dest.searchParams.keys()], ["start"]);
+  assert.equal(new URL(botUrl("ded-moroz")).searchParams.get("start"), "ded_moroz");
+  assert.equal(botUrl(undefined, attribution("?yclid=1&yclid=2")), site.maxUrl);
+  assert.equal(botUrl(undefined, attribution("?utm_source=yandex&utm_medium=organic")), site.maxUrl);
+  assert.equal(new URL(botUrl(undefined, attribution("?utm_source=yandex&utm_medium=cpc"))).searchParams.get("start"), "yandex_ads");
+  const productPages = routes.filter(route => route.kind === "product");
+  assert.equal(new Set(productPages.map(route => maxGoal(route.path))).size, 10);
+  assert.equal(maxGoal("/photosessions/new-year/", "photosessions"), "max_click_photosessions_new_year");
+  assert.equal(maxGoal("/prices", "postcards"), "max_click_postcards");
+});
+test("public configuration requires legal inputs and never invents a counter", () => {
+  assert.deepEqual(readReleaseConfig(undefined, "preview"), {});
+  assert.throws(() => readReleaseConfig(undefined, "production"), /Production indexing is blocked/);
 });
 test("bundle contains no API credentials or fake transactional calls", () => {
   const files = fs.readdirSync("dist/assets").filter((p) => p.endsWith(".js"));
@@ -197,8 +215,8 @@ test('release keeps provenance private, unique and bound to every public file', 
   }finally{fs.rmSync(temporary,{recursive:true,force:true});}
   assert.equal(checkPublic(process.cwd()).length,65);
   const result=checkDist(process.cwd());
-  assert.equal(result.html,20);
-  assert.equal(result.files.length,89);
+  assert.equal(result.html,routes.length+1);
+  assert.equal(result.files.length,88);
   for(const name of ['media/works/manifest.json','media/README.md','media/logo/README.md','.vite/manifest.json'])
     assert.ok(!result.files.includes(name),name+' must not be public');
 });

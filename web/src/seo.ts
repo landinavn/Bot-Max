@@ -15,7 +15,6 @@ export function indexable(route: Route, mode: BuildMode) {
   return (
     mode === "production" &&
     !route.noindex &&
-    route.kind !== "private" &&
     route.kind !== "notfound"
   );
 }
@@ -27,7 +26,7 @@ export function head(route: Route, mode: BuildMode) {
 export function robots(mode: BuildMode) {
   return mode === "preview"
     ? "User-agent: *\nDisallow: /\n"
-    : `User-agent: *\nAllow: /\nDisallow: /account\nDisallow: /login\nDisallow: /blog\nDisallow: /gallery\nSitemap: ${site.origin}/sitemap.xml\n`;
+    : `User-agent: *\nAllow: /\nSitemap: ${site.origin}/sitemap.xml\n`;
 }
 export function sitemap(mode: BuildMode) {
   return (

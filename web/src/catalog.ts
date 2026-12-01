@@ -1,4 +1,3 @@
-export type ProductMode = "max_redirect" | "web_enabled" | "coming_soon";
 export interface Product {
   id: string;
   path: string;
@@ -9,17 +8,16 @@ export interface Product {
   image: string;
   color: string;
   label: string;
-  mode: ProductMode;
-  webPath?: string;
   uses: string[];
   features: string[];
   steps: string[];
   faq: [string, string][];
-  pricing: { source: string; reviewedAt: string; note: string; display?: { label: string; source: string; reviewedAt: string } };
+  pricing: { source: string; reviewedAt: string; note: string; display: { label: string; source: string; reviewedAt: string } };
 }
-const pricing = (source: string) => ({
+const pricing = (source: string, label: string) => ({
   source,
-  reviewedAt: "2026-11-26",
+  reviewedAt: "2026-12-01",
+  display: { label, source, reviewedAt: "2026-12-01" },
   note: "Цена подтверждается в MAX перед оплатой. Акции и персональные условия могут отличаться.",
 });
 export const products: Product[] = [
@@ -34,7 +32,6 @@ export const products: Product[] = [
     image: "/media/works/musical-card.webp",
     color: "rose",
     label: "Сказать самое важное",
-    mode: "max_redirect",
     uses: [
       "На день рождения близкому человеку",
       "С благодарностью маме или учителю",
@@ -60,7 +57,7 @@ export const products: Product[] = [
         "Да. Укажите поздравление при создании открытки.",
       ],
     ],
-    pricing: pricing("prodamus.py:PACKAGES; handlers.py:generate_with_credits"),
+    pricing: pricing("prodamus.py:PACKAGES; handlers.py:generate_with_credits", "1 генерация — 99 ₽. Пакеты: 3 — 199 ₽, 5 — 299 ₽, 15 — 799 ₽."),
   },
   {
     id: "vision-board",
@@ -73,7 +70,6 @@ export const products: Product[] = [
     image: "/media/works/vision-after.webp",
     color: "cream",
     label: "Мечтать по-крупному",
-    mode: "max_redirect",
     uses: [
       "Вдохновение на 2027 год",
       "Образ путешествия мечты",
@@ -86,7 +82,7 @@ export const products: Product[] = [
     ],
     steps: [
       "Выберите карту желаний в MAX.",
-      "Загрузите фото и опишите мечту.",
+      "Отправьте фото в MAX и опишите мечту.",
       "Получите персональный коллаж.",
     ],
     faq: [
@@ -101,6 +97,7 @@ export const products: Product[] = [
     ],
     pricing: pricing(
       "prodamus.py:PACKAGES; image_service.py:generate_vision_board",
+      "Один кредит — 99 ₽. Доступны пакеты кредитов.",
     ),
   },
   {
@@ -114,7 +111,6 @@ export const products: Product[] = [
     image: "/media/works/family-1.webp",
     color: "sand",
     label: "Увидеть себя по-новому",
-    mode: "max_redirect",
     uses: [
       "Семейный новогодний образ",
       "Мама и дочка",
@@ -141,7 +137,8 @@ export const products: Product[] = [
       ],
     ],
     pricing: pricing(
-      "database.py:PHOTO_TARIFFS; handlers.py:selected_photo_prompts",
+      "database.py:PHOTO_TARIFFS; handlers.py:PHOTO_NY_ALL_TEMPLATES",
+      "От 490 ₽ за 3 фото. Новогодний пакет из 5 фото — 690 ₽ для доступных сюжетов.",
     ),
   },
   {
@@ -155,7 +152,6 @@ export const products: Product[] = [
     image: "/media/works/musical-card.webp",
     color: "plum",
     label: "Добавить чувства",
-    mode: "max_redirect",
     uses: [
       "Благодарность маме",
       "Поздравление с днём рождения",
@@ -182,7 +178,8 @@ export const products: Product[] = [
       ],
     ],
     pricing: pricing(
-      "database.py:MUSICAL_TARIFFS; musical_orders.py:prepare_upsell",
+      "database.py:MUSICAL_TARIFFS",
+      "Музыкальная открытка — 299 ₽. Дополнение к готовой открытке — 149 ₽.",
     ),
   },
   {
@@ -196,7 +193,6 @@ export const products: Product[] = [
     image: "/media/works/mother-cartoon.webp",
     color: "peach",
     label: "Подарить свой саундтрек",
-    mode: "max_redirect",
     uses: [
       "Искреннее поздравление",
       "Добрый дружеский розыгрыш",
@@ -222,7 +218,7 @@ export const products: Product[] = [
         "Текст показывается на согласование перед генерацией песни.",
       ],
     ],
-    pricing: pricing("database.py:AUDIO_TARIFFS; song_review.py"),
+    pricing: pricing("database.py:AUDIO_TARIFFS; song_review.py", "«Песня по фану» — 159 ₽, «Песня в подарок» — 290 ₽."),
   },
   {
     id: "animation",
@@ -235,7 +231,6 @@ export const products: Product[] = [
     image: "/media/works/animation-family-portrait-horizontal.webp",
     color: "sage",
     label: "Вернуться к мгновению",
-    mode: "max_redirect",
     uses: [
       "Любимый семейный снимок",
       "Фотография в подарок",
@@ -261,7 +256,7 @@ export const products: Product[] = [
         "Результат — отдельный творческий видеоролик. Условия хранения исходных файлов уточняются перед заказом.",
       ],
     ],
-    pricing: pricing("database.py:ANIMATION_TARIFFS; animation_orders.py"),
+    pricing: pricing("database.py:ANIMATION_TARIFFS; animation_orders.py", "Одна фотография — 249 ₽, при первом запуске — 199 ₽. Пакеты из 3 и 5 фото — 599 ₽ и 899 ₽."),
   },
   {
     id: "cartoons",
@@ -274,7 +269,6 @@ export const products: Product[] = [
     image: "/media/works/mother-cartoon.webp",
     color: "rose",
     label: "Оказаться в своей сказке",
-    mode: "max_redirect",
     uses: [
       "Мультфильм в подарок маме",
       "Поздравление с днём рождения",
@@ -300,7 +294,7 @@ export const products: Product[] = [
         "Такие запросы рассматриваются как индивидуальный творческий заказ.",
       ],
     ],
-    pricing: pricing("database.py:CARTOON_TARIFFS; mother_story.py"),
+    pricing: pricing("database.py:CARTOON_TARIFFS; mother_story.py", "Мульт-открытка — 390 ₽, минутная история для мамы — 590 ₽."),
   },
   {
     id: "ded-moroz",
@@ -313,7 +307,6 @@ export const products: Product[] = [
     image: "/media/works/santa-family.webp",
     color: "wine",
     label: "Самое ожидаемое чудо",
-    mode: "max_redirect",
     uses: [
       "Поздравление одному ребёнку",
       "Общее поздравление для 2–6 детей",
@@ -344,7 +337,8 @@ export const products: Product[] = [
       ],
     ],
     pricing: pricing(
-      "ded_moroz_sales.py:price_at/family_price_at; black_friday.py",
+      "ded_moroz_sales.py:price_at/family_price_at",
+      "В декабре 2026 года — 1 990 ₽ за поздравление для одного ребёнка или для 2–6 детей.",
     ),
   },
   {
@@ -358,7 +352,6 @@ export const products: Product[] = [
     image: "",
     color: "cream",
     label: "Придумать что-то своё",
-    mode: "max_redirect",
     uses: [
       "Авторский сюжет",
       "Необычный творческий подарок",
@@ -384,7 +377,7 @@ export const products: Product[] = [
         "Нет. Заявка передаётся для индивидуального рассмотрения.",
       ],
     ],
-    pricing: pricing("handlers.py:custom_order_menu/custom_submit"),
+    pricing: pricing("handlers.py:custom_order_menu/custom_submit", "Индивидуальный расчёт после обсуждения идеи."),
   },
 ];
 export const commonFAQ: [string, string][] = [

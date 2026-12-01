@@ -1,12 +1,13 @@
 import { products } from "./catalog.ts";
 import type { Product } from "./catalog.ts";
 import { site } from "./config.ts";
+import { legalPages } from "./release.ts";
 export interface Route {
   path: string;
   title: string;
   description: string;
   kind:
-    "home" | "product" | "gallery" | "prices" | "blog" | "private" | "notfound";
+    "home" | "product" | "gallery" | "prices" | "legal" | "notfound";
   product?: Product;
   noindex?: boolean;
 }
@@ -35,7 +36,6 @@ export const routes: Route[] = [
     description: product.summary + " " + product.intro,
     kind: "product" as const,
     product,
-    noindex: product.mode === "coming_soon",
   })),
   {
     path: "/photosessions/new-year",
@@ -45,6 +45,8 @@ export const routes: Route[] = [
     kind: "product",
     product: {
       ...products.find((p) => p.id === "photosessions")!,
+      path: "/photosessions/new-year",
+      name: "Новогодняя фотосессия",
       heading: "Сохраните это новогоднее тепло.",
       intro:
         "Ёлка, огоньки и ощущение дома. Выберите доступный новогодний сюжет в MAX — для семьи, мамы и дочки или другого праздничного образа.",
@@ -54,9 +56,8 @@ export const routes: Route[] = [
     path: "/gallery",
     title: "Вдохновение и примеры творческих подарков — Нейрофото",
     description:
-      "Реальные примеры открыток, карт желаний, фотосессий, мультфильмов и песен. Посмотрите изображения и включите видео или аудио по запросу.",
+      "Демонстрационные примеры открыток, карт желаний, фотосессий, мультфильмов и песен. Посмотрите изображения и включите видео или аудио по запросу.",
     kind: "gallery",
-    noindex: true,
   },
   {
     path: "/prices",
@@ -65,27 +66,12 @@ export const routes: Route[] = [
       "Как узнать стоимость открыток, песен, нейрофотосессий и видео. Актуальная цена и доступные условия подтверждаются в MAX перед оплатой.",
     kind: "prices",
   },
-  {
-    path: "/blog",
-    title: "Журнал о подарках и мечтах — Нейрофото",
-    description:
-      "Будущие статьи о персональных подарках, фотографиях и творческих идеях. Раздел готовится к публикации.",
-    kind: "blog",
-    noindex: true,
-  },
-  ...[
-    "/login",
-    "/account",
-    "/account/works",
-    "/account/balance",
-    "/account/settings",
-  ].map((path) => ({
+  ...Object.entries(legalPages).map(([path, title]) => ({
     path,
-    title: "Личный кабинет — Нейрофото",
-    description:
-      "Веб-кабинет ещё не подключён. Заказы доступны в действующем MAX-боте.",
-    kind: "private" as const,
-    noindex: true,
+    title: title + " — Нейрофото",
+    description: title + " сервиса «Нейрофото».",
+    kind: "legal" as const,
+    noindex: path !== "/contacts",
   })),
 ];
 export function routeFor(path: string): Route {
@@ -115,15 +101,6 @@ export function validateCatalogue(items: Product[] = products) {
   )
     throw Error("Invalid MAX URL");
   for (const p of items) {
-    if (!["max_redirect", "web_enabled", "coming_soon"].includes(p.mode))
-      throw Error("Invalid mode");
-    if (
-      p.mode === "web_enabled" &&
-      (!site.webOrdering ||
-        !p.webPath?.startsWith("/") ||
-        p.webPath.startsWith("//"))
-    )
-      throw Error("Web ordering is not connected");
     if (!p.pricing.source || !/^\d{4}-\d{2}-\d{2}$/.test(p.pricing.reviewedAt))
       throw Error("Missing pricing provenance");
     if (p.pricing.display && (!p.pricing.display.label.trim() || !p.pricing.display.source.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(p.pricing.display.reviewedAt)))

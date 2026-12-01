@@ -1,0 +1,104 @@
+name: Wish App preview archive
+
+on:
+  pull_request:
+    branches: [feature/web-frontend]
+    types: [opened, reopened, synchronize]
+    paths:
+      - .github/workflows/wish-app-preview.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wish-app-preview-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  archive:
+    name: Verify and package the pinned preview
+    if: >-
+      github.repository == 'landinavn/Bot-Max' &&
+      github.event.number == 297 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'release/wish-information-site'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+        working-directory: web
+    env:
+      WEB_BUILD_MODE: preview
+      SOURCE_SHA: 51832ce9f03b079b9a8973bd55ec3a4aaabbb805
+      ARCHIVE_SHA256: 299a50cbaad4e0cad50c398edd1c0b1338e7a88ef4352628afbbf918ace1b99f
+
+    steps:
+      - name: Check out the approved source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24.22.3
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Build and verify static pages
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node --version)" = v24.22.3
+          unset WISH_RELEASE_CONFIG
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test
+
+      - name: Verify preview and consent flows in Chromium
+        run: |
+          npm exec -- playwright install --with-deps chromium
+          export CHROMIUM_PATH="$(node --input-type=module -e 'import { chromium } from "playwright"; process.stdout.write(chromium.executablePath());')"
+          export WEB_TEST_URL=http://127.0.0.1:4173
+          export WEB_SCREENSHOT_DIR="$RUNNER_TEMP/wish-screenshots"
+          node scripts/serve.mjs > "$RUNNER_TEMP/wish-preview.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 --max-time 2 --fail --silent --show-error \
+            "$WEB_TEST_URL/" > /dev/null
+          npm run test:metrika
+          npm run test:browser
+
+      - name: Package and verify against the expected SHA-256
+        run: |
+          npm run package:preview -- "$RUNNER_TEMP/wish-preview"
+          cd "$RUNNER_TEMP/wish-preview"
+          sha256sum --strict -c wish-app-preview.tar.gz.sha256
+          printf '%s  wish-app-preview.tar.gz\n' "$ARCHIVE_SHA256" | sha256sum --strict -c -
+          tar -tzf wish-app-preview.tar.gz | diff -u wish-app-preview-files.txt -
+          jq -e --arg source "$SOURCE_SHA" --arg digest "$ARCHIVE_SHA256" \
+            '.sourceCommit == $source and .buildMode == "preview" and .archiveSha256 == $digest' \
+            wish-app-preview-metadata.json > /dev/null
+
+      - name: Upload the four verified release files
+        id: artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wish-app-preview-51832ce
+          path: |
+            ${{ runner.temp }}/wish-preview/wish-app-preview.tar.gz
+            ${{ runner.temp }}/wish-preview/wish-app-preview.tar.gz.sha256
+            ${{ runner.temp }}/wish-preview/wish-app-preview-files.txt
+            ${{ runner.temp }}/wish-preview/wish-app-preview-metadata.json
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Publish the download link
+        env:
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          printf '### Wish App preview\n\n[Download the verified archive and its three sidecars](%s)\n\n' \
+            "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Commit: `%s`\n\nArchive SHA-256: `%s`\n' \
+            "$SOURCE_SHA" "$ARCHIVE_SHA256" >> "$GITHUB_STEP_SUMMARY"

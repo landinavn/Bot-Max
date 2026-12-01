@@ -2,7 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {routes} from '../src/site.ts';
+import {routeFor, routes} from '../src/site.ts';
+import {indexable, robots, sitemap} from '../src/seo.ts';
 
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 const mediaExtensions=new Set(['.webp','.png','.ico','.mp4','.mp3','.jpg','.jpeg','.avif']);
@@ -71,7 +72,8 @@ export const secretPatterns=[
   /(?:MAX_BOT_TOKEN|OPENAI_API_KEY|HEYGEN_API_KEY|SMTP_PASSWORD|SECRET_ACCESS_KEY)\s*[:=]\s*["'][^"'\s]{8,}/,
 ];
 
-export function checkDist(webRoot,directory=path.join(webRoot,'dist')){
+export function checkDist(webRoot,directory=path.join(webRoot,'dist'),mode=process.env.WEB_BUILD_MODE??'preview'){
+  if(!['preview','production'].includes(mode))throw Error('Invalid WEB_BUILD_MODE');
   const actual=listFiles(directory);
   const registry=matchMedia(webRoot,directory);
   const htmlFiles=[...routes.map(r=>r.path==='/'?'index.html':r.path.slice(1)+'/index.html'),'404.html'].sort();
@@ -88,10 +90,13 @@ export function checkDist(webRoot,directory=path.join(webRoot,'dist')){
   if(!actual.some(n=>/^assets\/.*\.js$/.test(n))||!actual.some(n=>/^assets\/.*\.css$/.test(n)))throw Error('Missing client assets');
   for(const name of htmlFiles){
     const html=fs.readFileSync(path.join(directory,name),'utf8');
-    if(!html.includes('noindex,nofollow')||(html.match(/<h1[ >]/g)||[]).length!==1)throw Error('Missing SSG content or preview noindex: '+name);
+    const route = routeFor(name === '404.html' ? '/404' : '/' + name.slice(0, -'index.html'.length));
+    const rule = indexable(route, mode) ? 'index,follow' : 'noindex,nofollow';
+    if(!html.includes('<meta name="robots" content="'+rule+'">')||(html.match(/<h1[ >]/g)||[]).length!==1)throw Error('Invalid SSG HTML or robots directive: '+name);
+    if(/<form\b|<input\b[^>]*type="(?:email|file|password)"|href="\/(?:account|login|api|__account-test)(?:[/"?])/.test(html))throw Error('Private feature in build: '+name);
   }
-  if(fs.readFileSync(path.join(directory,'robots.txt'),'utf8')!=='User-agent: *\nDisallow: /\n')throw Error('Preview robots must disallow all');
-  if(fs.readFileSync(path.join(directory,'sitemap.xml'),'utf8').includes('<url>'))throw Error('Preview sitemap must be empty');
+  if(fs.readFileSync(path.join(directory,'robots.txt'),'utf8')!==robots(mode))throw Error('Unexpected robots.txt for '+mode);
+  if(fs.readFileSync(path.join(directory,'sitemap.xml'),'utf8')!==sitemap(mode))throw Error('Unexpected sitemap.xml for '+mode);
   return {files:actual,media:registry.length,html:htmlFiles.length,bytes:actual.reduce((sum,f)=>sum+fs.statSync(path.join(directory,f)).size,0)};
 }
 

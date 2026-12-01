@@ -5,12 +5,12 @@ import { App } from "./App.tsx";
 import { routeFor, routes, validateCatalogue } from "./site.ts";
 import { head, robots, sitemap } from "./seo.ts";
 import type { BuildMode } from "./seo.ts";
-import { site } from "./config.ts";
+import { release } from "./release.ts";
 validateCatalogue();
 const mode = (process.env.WEB_BUILD_MODE ?? "preview") as BuildMode;
 if (!["preview", "production"].includes(mode))
   throw Error("WEB_BUILD_MODE must be preview or production");
-if (mode === "production" && !site.readyForIndexing)
+if (mode === "production" && !(release.operator && (release.contactEmail || release.contactUrl) && release.offer && release.privacy))
   throw Error(
     "Production indexing is blocked: complete owner assets, legal information and release review first.",
   );

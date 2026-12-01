@@ -5,14 +5,12 @@ export const site = {
   maxUrl: "https://max.ru/se14596751_1_bot",
   maxSource: "config.py:DEFAULT_BOT_LINK (main 6cc6c10), проверено 2026-11-26",
   logo: "/media/logo/bot-logo.webp" as string | null,
-  webOrdering: false,
-  readyForIndexing: false,
-  legal: { offer: null, privacy: null, consent: null } as Record<
-    string,
-    string | null
-  >,
-  contacts: null as string | null,
+
 };
+export const imageExamplesNotice = "Представленные изображения являются демонстрационными примерами, созданными с использованием искусственного интеллекта. Изображённые персонажи вымышлены";
+
+export const videoExamplesNotice = "В этом видеопримере показаны вымышленные персонажи, созданные с использованием искусственного интеллекта.";
+
 export const season = {
   enabled: true,
   eyebrow: "Сезон тёплых чудес",
@@ -46,6 +44,7 @@ export interface MediaItem {
   avif?: string;
   webp?: string;
   demo: boolean;
+  fictionalCharacters?: true;
   photoGroup?: "family" | "women" | "children" | "mother-daughter" | "couple";
   presentation?: "collage" | "result" | "video-frame";
 }
@@ -55,6 +54,7 @@ export const media: MediaItem[] = [
     "title": "Пример поздравительной открытки для подруги",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-birthday-friends-before-after.webp",
     "demo": false
@@ -64,6 +64,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для семьи",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-family-before-after.webp",
     "demo": false
@@ -73,6 +74,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для мамы",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-mother-before-after.webp",
     "demo": false
@@ -82,6 +84,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для ребёнка",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-child-before-after.webp",
     "demo": false
@@ -91,6 +94,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для пары",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-couple-before-after.webp",
     "demo": false
@@ -100,6 +104,7 @@ export const media: MediaItem[] = [
     "title": "Новогодняя открытка для внучки · готовая работа",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "result",
     "poster": "/media/works/postcard-new-year-granddaughter.webp",
     "demo": false
@@ -117,6 +122,7 @@ export const media: MediaItem[] = [
     "title": "Карта желаний · финансовая мечта",
     "category": "vision-board",
     "kind": "image",
+    "fictionalCharacters": true,
     "poster": "/media/works/vision-board-financial-dream.webp",
     "demo": false
   },
@@ -125,6 +131,7 @@ export const media: MediaItem[] = [
     "title": "Карта желаний · дом у моря",
     "category": "vision-board",
     "kind": "image",
+    "fictionalCharacters": true,
     "poster": "/media/works/vision-board-seaside-home.webp",
     "demo": false
   },
@@ -133,6 +140,7 @@ export const media: MediaItem[] = [
     "title": "Семейная новогодняя фотосессия · коллекция кадров",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "family",
     "poster": "/media/works/family-1.webp",
     "demo": false
@@ -142,6 +150,7 @@ export const media: MediaItem[] = [
     "title": "Светлая семейная фотосессия · коллекция кадров",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "family",
     "poster": "/media/works/photoshoot-family-light.webp",
     "demo": false
@@ -151,6 +160,7 @@ export const media: MediaItem[] = [
     "title": "Уютная семейная фотосессия · коллекция кадров",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "family",
     "poster": "/media/works/photoshoot-family-cozy.webp",
     "demo": false
@@ -160,6 +170,7 @@ export const media: MediaItem[] = [
     "title": "Мама и дочка · вечерняя элегантность",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "mother-daughter",
     "poster": "/media/works/photoshoot-mother-daughter-elegant.webp",
     "demo": false
@@ -169,6 +180,7 @@ export const media: MediaItem[] = [
     "title": "Мама и дочка · красное и белое",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "mother-daughter",
     "poster": "/media/works/photoshoot-mother-daughter-red.webp",
     "demo": false
@@ -178,6 +190,7 @@ export const media: MediaItem[] = [
     "title": "Детский портрет · маленький праздник",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "children",
     "poster": "/media/works/photoshoot-child-candy.webp",
     "demo": false
@@ -187,6 +200,7 @@ export const media: MediaItem[] = [
     "title": "Индивидуальная фотосессия · в красном",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "women",
     "poster": "/media/works/photoshoot-woman-red.webp",
     "demo": false
@@ -196,6 +210,7 @@ export const media: MediaItem[] = [
     "title": "Мультфильм для мамы · 1 минута",
     "category": "cartoons",
     "kind": "video",
+    "fictionalCharacters": true,
     "poster": "/media/works/mother-cartoon.webp",
     "demo": false,
     "src": "/media/works/mother-cartoon.mp4"
@@ -205,6 +220,7 @@ export const media: MediaItem[] = [
     "title": "Мульт-открытка на день рождения",
     "category": "cartoons",
     "kind": "video",
+    "fictionalCharacters": true,
     "poster": "/media/works/birthday-cartoon.webp",
     "demo": false,
     "src": "/media/works/birthday-cartoon.mp4"
@@ -223,6 +239,7 @@ export const media: MediaItem[] = [
     "title": "Новогодняя музыкальная открытка",
     "category": "musical-postcards",
     "kind": "video",
+    "fictionalCharacters": true,
     "poster": "/media/works/musical-card.webp",
     "demo": false,
     "src": "/media/works/musical-card.mp4"
@@ -241,6 +258,7 @@ export const media: MediaItem[] = [
     "title": "Семейный портрет — пример оживления фотографии, 5 секунд",
     "category": "animation",
     "kind": "video",
+    "fictionalCharacters": true,
     "presentation": "video-frame",
     "poster": "/media/works/animation-family-portrait-vertical.webp",
     "demo": false,
@@ -251,6 +269,7 @@ export const media: MediaItem[] = [
     "title": "Семейные мгновения — пример оживления фотографии, 5 секунд",
     "category": "animation",
     "kind": "video",
+    "fictionalCharacters": true,
     "presentation": "video-frame",
     "poster": "/media/works/animation-family-portrait-horizontal.webp",
     "demo": false,
@@ -267,7 +286,7 @@ export function exampleFor(productId: string) {
 export const seasonalCards = [
   { title: "Дед Мороз", text: "Личное видеопоздравление для 1–6 детей", path: "/ded-moroz", mediaId: "santa", action: "Выбрать поздравление" },
   { title: "Новогодняя фотосессия", text: "Семейные образы и огоньки праздника", path: "/photosessions/new-year", mediaId: "family-3", action: "Выбрать сюжет" },
-  { title: "Новогодние открытки", text: "Ваше фото и тёплые слова для близких", path: "/postcards", mediaId: "ny-card", action: "Создать открытку" },
+  { title: "Новогодние открытки", text: "Ваше фото и тёплые слова для близких", path: "/postcards", mediaId: "ny-card", action: "Посмотреть примеры" },
   { title: "Карта желаний 2027", text: "Ваша фотография в истории о мечте", path: "/vision-board", mediaId: "seaside-home", action: "Навстречу мечте" },
 ];
 export const categoryLabels: Record<Category, string> = {

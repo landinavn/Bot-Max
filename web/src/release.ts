@@ -1,0 +1,22 @@
+export type DocumentContent = { url: string } | { text: string };
+
+export interface ReleaseSettings {
+  operator?: string;
+  contactEmail?: string;
+  contactUrl?: string;
+  offer?: DocumentContent;
+  privacy?: DocumentContent;
+  metrikaCounterId?: string;
+}
+
+declare const __WISH_RELEASE__: ReleaseSettings;
+export const release: ReleaseSettings =
+  typeof __WISH_RELEASE__ === "undefined" ? {} : __WISH_RELEASE__;
+
+export const legalPages = {
+  "/legal/offer": "Публичная оферта",
+  "/legal/privacy": "Политика конфиденциальности",
+  "/legal/cookies": "Cookies и настройки аналитики",
+  "/legal/photo-rules": "Правила работы с фотографиями",
+  "/contacts": "Контакты",
+} as const;

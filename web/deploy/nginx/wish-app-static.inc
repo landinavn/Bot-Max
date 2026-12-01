@@ -16,5 +16,5 @@ add_header Cache-Control "private, no-store" always;
 add_header X-Content-Type-Options "nosniff" always;
 error_page 404 /404.html;
 location / {
-    try_files $uri $uri/ =404;
+    try_files $uri $uri/index.html =404;
 }

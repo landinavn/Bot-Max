@@ -138,8 +138,8 @@ test("MAX attribution uses the existing payload and exact product-page goals", (
   assert.equal(maxGoal("/photosessions/new-year/", "photosessions"), "max_click_photosessions_new_year");
   assert.equal(maxGoal("/prices", "postcards"), "max_click_postcards");
 });
-test("public configuration requires legal inputs and never invents a counter", () => {
-  assert.deepEqual(readReleaseConfig(undefined, "preview"), {});
+test("the protected build uses the release counter and public indexing still requires legal inputs", () => {
+  assert.deepEqual(readReleaseConfig(undefined, "preview"), { metrikaCounterId: "114800673" });
   assert.throws(() => readReleaseConfig(undefined, "production"), /Production indexing is blocked/);
 });
 test("bundle contains no API credentials or fake transactional calls", () => {

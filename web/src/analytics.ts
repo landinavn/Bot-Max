@@ -83,7 +83,11 @@ function startMetrika() {
   }
   metrikaActive = true;
   window.ym(Number(release.metrikaCounterId), "init", {
-    clickmap: false, trackLinks: false, webvisor: false,
+    clickmap: false,
+    trackLinks: false,
+    webvisor: false,
+    ecommerce: false,
+    disableYtm: true,
   });
 }
 
@@ -129,6 +133,9 @@ export function recordMaxClick(link: HTMLAnchorElement, product?: string) {
   link.href = botUrl(product, visit);
   trackEvent("max_redirect", { product });
   if (consent === "allowed" && release.metrikaCounterId) {
-    window.ym?.(Number(release.metrikaCounterId), "reachGoal", maxGoal(location.pathname, product));
+    const counter = Number(release.metrikaCounterId);
+    const goal = maxGoal(location.pathname, product);
+    window.ym?.(counter, "reachGoal", "max_click");
+    if (goal !== "max_click") window.ym?.(counter, "reachGoal", goal);
   }
 }

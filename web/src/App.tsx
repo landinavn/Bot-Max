@@ -1,7 +1,7 @@
 import { Home } from "./showcases.tsx";
 import { useEffect, useState } from "react";
 import { commonFAQ, products } from "./catalog.ts";
-import { media } from "./config.ts";
+import { exampleFor, media } from "./config.ts";
 import type { Route } from "./site.ts";
 import {
   FAQ,
@@ -20,6 +20,7 @@ import type { legalPages } from "./release.ts";
 
 function ProductPage({ route }: { route: Route }) {
   const p = route.product!;
+  const example = exampleFor(p.id);
   const [family, setFamily] = useState(false);
   useEffect(() => {
     if (location.hash === "#family") setFamily(true);
@@ -57,7 +58,7 @@ function ProductPage({ route }: { route: Route }) {
         </div>
         <figure className={"product-main-visual visual-" + p.id}>
           <ProductVisual productId={p.id} eager playable />
-          <figcaption>{p.id === "animation" ? "Пример оживления семейной фотографии" : p.id === "custom-order" ? "" : "Пример работы · ваш результат создаётся по вашим фото и словам"}</figcaption>
+          <figcaption>{p.id === "animation" ? "Пример оживления семейной фотографии" : p.id === "custom-order" ? "" : "Пример работы · ваш результат создаётся по вашим фото и словам"}{example?.kind === "video" && example.fictionalCharacters && " · ИИ"}</figcaption>
         </figure>
       </section>
       {p.id === "ded-moroz" && (

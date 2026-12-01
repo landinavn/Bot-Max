@@ -9,6 +9,8 @@ export const site = {
 };
 export const imageExamplesNotice = "Представленные изображения являются демонстрационными примерами, созданными с использованием искусственного интеллекта. Изображённые персонажи вымышлены";
 
+export const videoExamplesNotice = "В этом видеопримере показаны вымышленные персонажи, созданные с использованием искусственного интеллекта.";
+
 export const season = {
   enabled: true,
   eyebrow: "Сезон тёплых чудес",
@@ -208,6 +210,7 @@ export const media: MediaItem[] = [
     "title": "Мультфильм для мамы · 1 минута",
     "category": "cartoons",
     "kind": "video",
+    "fictionalCharacters": true,
     "poster": "/media/works/mother-cartoon.webp",
     "demo": false,
     "src": "/media/works/mother-cartoon.mp4"
@@ -217,6 +220,7 @@ export const media: MediaItem[] = [
     "title": "Мульт-открытка на день рождения",
     "category": "cartoons",
     "kind": "video",
+    "fictionalCharacters": true,
     "poster": "/media/works/birthday-cartoon.webp",
     "demo": false,
     "src": "/media/works/birthday-cartoon.mp4"
@@ -235,6 +239,7 @@ export const media: MediaItem[] = [
     "title": "Новогодняя музыкальная открытка",
     "category": "musical-postcards",
     "kind": "video",
+    "fictionalCharacters": true,
     "poster": "/media/works/musical-card.webp",
     "demo": false,
     "src": "/media/works/musical-card.mp4"
@@ -253,6 +258,7 @@ export const media: MediaItem[] = [
     "title": "Семейный портрет — пример оживления фотографии, 5 секунд",
     "category": "animation",
     "kind": "video",
+    "fictionalCharacters": true,
     "presentation": "video-frame",
     "poster": "/media/works/animation-family-portrait-vertical.webp",
     "demo": false,
@@ -263,6 +269,7 @@ export const media: MediaItem[] = [
     "title": "Семейные мгновения — пример оживления фотографии, 5 секунд",
     "category": "animation",
     "kind": "video",
+    "fictionalCharacters": true,
     "presentation": "video-frame",
     "poster": "/media/works/animation-family-portrait-horizontal.webp",
     "demo": false,

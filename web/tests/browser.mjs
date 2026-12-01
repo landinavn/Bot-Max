@@ -2,7 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {routes} from '../src/site.ts';
-import { imageExamplesNotice } from '../src/config.ts';
+import { imageExamplesNotice, videoExamplesNotice } from '../src/config.ts';
 const base=process.env.WEB_TEST_URL??'http://127.0.0.1:4173';
 const out=process.env.WEB_SCREENSHOT_DIR??'test-results';
 await mkdir(out,{recursive:true});
@@ -72,10 +72,13 @@ try{
  assert.ok(await page.locator('dialog').getByText(imageExamplesNotice,{exact:true}).isVisible());
  await page.keyboard.press('Escape');assert.ok(await trigger.evaluate(e=>e===document.activeElement));
  await page.getByRole('button',{name:'Оживление',exact:true}).click();assert.equal(await page.locator('.gallery-grid figure').count(),2);assert.equal(await page.locator('video[src]').count(),0);
- assert.equal(await page.locator('main .demo-notice').count(),0);
+ assert.equal(await page.locator('main .demo-notice').count(),1);
+ assert.match(await page.locator('.work-animation-horizontal figcaption').textContent(), / · ИИ$/);
  // Real files: click opt-in loader, then native play without autoplay.
  for(const [category,kind,index=0] of [['Мультфильмы','video'],['Мультфильмы','video',1],['Дед Мороз','video'],['С музыкой','video'],['Песни','audio'],['Оживление','video'],['Оживление','video',1]]){
   await page.getByRole('button',{name:category,exact:true}).click();await page.locator('.gallery-open').nth(index).click();
+  const showsAiNotice=kind==='video'&&category!=='Дед Мороз';
+  assert.equal(await page.locator('dialog').getByText(videoExamplesNotice,{exact:true}).count(),Number(showsAiNotice));
   const before=mediaRequests.length;await page.locator('dialog .media-start').click();
   const player=page.locator('dialog '+kind);assert.equal(await player.getAttribute('autoplay'),null);assert.equal(await player.getAttribute('preload'),'none');await page.waitForFunction(()=>{const e=document.querySelector('dialog video,dialog audio');return e&&!e.paused;});
   const playback=await player.evaluate(async e=>{await e.play();await new Promise(r=>setTimeout(r,200));const result={duration:e.duration,width:e.videoWidth??null,currentTime:e.currentTime,error:e.error?.code??null};e.pause();return result;});

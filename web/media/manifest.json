@@ -61,7 +61,12 @@
     "note": "Frame at 1.0s of the supplied video, not an original before photograph.",
     "width": 480,
     "height": 383,
-    "frameTimeSeconds": 1
+    "frameTimeSeconds": 1,
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "file": "/media/works/animation-family-portrait-horizontal.mp4",
@@ -77,7 +82,12 @@
     "height": 856,
     "durationSeconds": 5.041667,
     "codec": "h264",
-    "sourceBytes": 3229158
+    "sourceBytes": 3229158,
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "file": "/media/works/animation-family-portrait-horizontal.webp",
@@ -91,7 +101,12 @@
     "note": "Frame at 1.0s of the supplied video, not an original before photograph.",
     "width": 1072,
     "height": 856,
-    "frameTimeSeconds": 1
+    "frameTimeSeconds": 1,
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "file": "/media/works/animation-family-portrait-vertical-480.webp",
@@ -105,7 +120,12 @@
     "note": "Frame at 1.0s of the supplied video, not an original before photograph.",
     "width": 480,
     "height": 720,
-    "frameTimeSeconds": 1
+    "frameTimeSeconds": 1,
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "file": "/media/works/animation-family-portrait-vertical.mp4",
@@ -121,7 +141,12 @@
     "height": 1176,
     "durationSeconds": 5.041667,
     "codec": "h264",
-    "sourceBytes": 5310942
+    "sourceBytes": 5310942,
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "file": "/media/works/animation-family-portrait-vertical.webp",
@@ -135,7 +160,12 @@
     "note": "Frame at 1.0s of the supplied video, not an original before photograph.",
     "width": 784,
     "height": 1176,
-    "frameTimeSeconds": 1
+    "frameTimeSeconds": 1,
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "cartoon_example.mp4",
@@ -145,7 +175,12 @@
     "bytes": 2735950,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "",
-    "sha256": "dfb7b9c567fb75b00cdafaf2ef43a5597449c4dcd8c6400d593dbeb134c9fa44"
+    "sha256": "dfb7b9c567fb75b00cdafaf2ef43a5597449c4dcd8c6400d593dbeb134c9fa44",
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "cartoon_example.mp4",
@@ -155,7 +190,12 @@
     "bytes": 33872,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "Frame at 1s, not a separate generated result.",
-    "sha256": "98b0050ab8ff835d36d293c98cdfd6624486c56977b6d5d7946b46fc97876bed"
+    "sha256": "98b0050ab8ff835d36d293c98cdfd6624486c56977b6d5d7946b46fc97876bed",
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "photo_fam_1.webp",
@@ -175,7 +215,12 @@
     "bytes": 5593027,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "",
-    "sha256": "7f4cc59d3095a27c44170b6e3a29a1592ba3ed82b8bfcfc6a9a31712c1eff4db"
+    "sha256": "7f4cc59d3095a27c44170b6e3a29a1592ba3ed82b8bfcfc6a9a31712c1eff4db",
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "den_mama.mp4",
@@ -185,7 +230,12 @@
     "bytes": 73928,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "Frame at 1s, not a separate generated result.",
-    "sha256": "7869a0b2405408a60cb30ba4c3095b5db32fba14b9a88d3c0bfac8ded0f493ef"
+    "sha256": "7869a0b2405408a60cb30ba4c3095b5db32fba14b9a88d3c0bfac8ded0f493ef",
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "den_mama.mp4",
@@ -205,7 +255,12 @@
     "bytes": 888488,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "",
-    "sha256": "3b17b8000c1034d74e2c498ce14e10de7e28ecada13c2260b568576519c86778"
+    "sha256": "3b17b8000c1034d74e2c498ce14e10de7e28ecada13c2260b568576519c86778",
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "musical-card.mp4",
@@ -215,7 +270,12 @@
     "bytes": 150466,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "Frame at 1s, not a separate generated result.",
-    "sha256": "c04a716791492dc345b2c7cb0d35e97e779fae8248c73e0d59c3dc6d6ff3f1f0"
+    "sha256": "c04a716791492dc345b2c7cb0d35e97e779fae8248c73e0d59c3dc6d6ff3f1f0",
+    "characterOrigin": {
+      "status": "fictional-ai",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "file": "/media/works/photoshoot-child-candy-480.webp",
@@ -693,7 +753,12 @@
     "bytes": 1575822,
     "approval": "Uploaded by owner for public Frontend 1.1 use on 2026-11-26.",
     "note": "",
-    "sha256": "580e314b394cdf2b76744e731e19f5d2977611980ded670d3a59065773fde5fb"
+    "sha256": "580e314b394cdf2b76744e731e19f5d2977611980ded670d3a59065773fde5fb",
+    "characterOrigin": {
+      "status": "real-photo-reference",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "ded_moroz_kids.mp4",
@@ -703,7 +768,12 @@
     "bytes": 141582,
     "approval": "Uploaded by owner for public Frontend 1.1 use on 2026-11-26.",
     "note": "Video frame at 8s, shows Santa and children; not a generated replacement.",
-    "sha256": "983bbc38f00abbc36129843574e109b1d240b9b3661eb23a7db5fab3a32ab8c4"
+    "sha256": "983bbc38f00abbc36129843574e109b1d240b9b3661eb23a7db5fab3a32ab8c4",
+    "characterOrigin": {
+      "status": "real-photo-reference",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "after.jpg",
@@ -713,7 +783,12 @@
     "bytes": 209486,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "",
-    "sha256": "4c26dabdcb6e523234981754535e664154b1244af4b5f53f0ee89ea618b48d86"
+    "sha256": "4c26dabdcb6e523234981754535e664154b1244af4b5f53f0ee89ea618b48d86",
+    "characterOrigin": {
+      "status": "real-photo-reference",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "source": "before.jpg",
@@ -723,7 +798,12 @@
     "bytes": 41758,
     "approval": "Owner approved public use on 2026-11-26.",
     "note": "",
-    "sha256": "a77d848f82d51a51c1c43a8fc3132977d5fc5c1a110d2b23d35e003b7039b16d"
+    "sha256": "a77d848f82d51a51c1c43a8fc3132977d5fc5c1a110d2b23d35e003b7039b16d",
+    "characterOrigin": {
+      "status": "real-photo-reference",
+      "evidence": "owner-confirmed",
+      "date": "2026-12-01"
+    }
   },
   {
     "file": "/media/works/vision-board-financial-dream-480.webp",

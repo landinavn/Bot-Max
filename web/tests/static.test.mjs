@@ -201,20 +201,33 @@ test('public media use explicit approvals; no SVG placeholder is presented as a 
   for(const r of routes)assert.ok(!/<(?:img|source)[^>]+(?:src|srcset)="[^"]+\.svg/.test(htmlFor(r)));
 });
 
-test("the fictional-character disclosure is limited to confirmed image examples", async () => {
+test("the fictional-character disclosure matches the owner's media provenance", async () => {
   const { media, imageExamplesNotice } = await import("../src/config.ts");
   const gallery = htmlFor({ path: "/gallery" }).replaceAll("<!-- -->", "");
   const photoRules = htmlFor({ path: "/legal/photo-rules" });
-  assert.ok(gallery.includes(imageExamplesNotice));
+  assert.ok(gallery.includes("Примеры с отметкой «ИИ»"));
   assert.ok(photoRules.includes(imageExamplesNotice));
   const synthetic = media.filter(item => item.fictionalCharacters);
-  assert.equal(synthetic.length, 15);
-  assert.ok(synthetic.every(item => item.kind === "image" && item.id !== "dream"));
-  assert.match(gallery, /<figure class="work-card">.*?<figcaption>[^<]+ · ИИ<\/figcaption><\/figure>/);
-  for (const id of ["dream", "santa", "animation-horizontal"]) {
-    const card = gallery.match(new RegExp('<figure class="work-' + id + '">.*?<\/figure>'))?.[0];
+  assert.equal(synthetic.filter(item => item.kind === "image").length, 15);
+  const fictionalVideos = ["mom", "birthday", "music", "animation-vertical", "animation-horizontal"];
+  assert.deepEqual(synthetic.filter(item => item.kind === "video").map(item => item.id), fictionalVideos);
+  const realReferences = ["dream", "santa"];
+  const registry = JSON.parse(fs.readFileSync("media/manifest.json", "utf8"));
+  for (const id of ["card", ...fictionalVideos, ...realReferences, "song"]) {
+    const card = gallery.match(new RegExp('<figure class="work-' + id + '">.*?</figure>'))?.[0];
     assert.ok(card, id);
-    assert.ok(!card.includes(" · ИИ"), id);
+    const marked = id === "card" || fictionalVideos.includes(id);
+    assert.equal(card.includes(" · ИИ</figcaption>"), marked, id);
+    if (id === "card" || id === "song") continue;
+    const item = media.find(item => item.id === id);
+    for (const asset of [item.src, item.poster, id === "dream" ? "/media/works/vision-before.webp" : undefined].filter(Boolean)) {
+      const provenance = registry.find(entry => entry.file === asset);
+      assert.deepEqual(provenance?.characterOrigin, {
+        status: marked ? "fictional-ai" : "real-photo-reference",
+        evidence: "owner-confirmed",
+        date: "2026-12-01",
+      }, asset);
+    }
   }
 });
 

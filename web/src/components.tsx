@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { products } from "./catalog.ts";
 import type { Product } from "./catalog.ts";
-import { categoryLabels, media, site, exampleFor, imageExamplesNotice } from "./config.ts";
+import { categoryLabels, media, site, exampleFor, imageExamplesNotice, videoExamplesNotice } from "./config.ts";
 import type { Category, MediaItem } from "./config.ts";
 import { responsiveMedia } from "./responsive-media.ts";
 import { botUrl, recordMaxClick, trackEvent } from "./analytics.ts";
@@ -245,7 +245,7 @@ export function MediaPlayer({ item, eager = false }: { item: MediaItem; eager?: 
   </div>;
 }
 export function WorkCaption({ item }: { item: MediaItem }) {
-  return <>{item.title}</>;
+  return <>{item.title}{item.fictionalCharacters && " · ИИ"}</>;
 }
 export function Gallery({ compact = false, items = media, photoFilters = false, showCategories = true, layout = "" }: {
   compact?: boolean; items?: MediaItem[]; photoFilters?: boolean; showCategories?: boolean; layout?: string;
@@ -258,11 +258,13 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
   const trigger = useRef<HTMLButtonElement | null>(null);
   const filtered = items.filter(item => (category === "all" || item.category === category) && (group === "all" || item.photoGroup === group));
   const shown = compact ? filtered.slice(0, 4) : filtered;
+  const showsAiVideo = shown.some(item => item.kind === "video" && item.fictionalCharacters);
   const groups = [["all", "Все"], ["family", "Семейные"], ["women", "Индивидуальные"], ["children", "Детские"], ["mother-daughter", "Мама и дочка"], ["couple", "Для пары"]].filter(([key]) => key === "all" || items.some(i=>i.photoGroup===key));
   function close() { dialog.current?.close(); setChosen(null); trigger.current?.focus(); }
   return <>
-    {shown.some(item => item.fictionalCharacters) && <p className="demo-notice">
-      <strong>Фотопримеры с отметкой «ИИ»</strong><br />{imageExamplesNotice}
+    {((showCategories && showsAiVideo) || shown.some(item => item.kind === "image" && item.fictionalCharacters)) && <p className="demo-notice">
+      <strong>{showsAiVideo ? "Примеры с отметкой «ИИ»" : "Фотопримеры с отметкой «ИИ»"}</strong><br />
+      {showsAiVideo ? "Персонажи в примерах с этой отметкой вымышлены и созданы с использованием искусственного интеллекта." : imageExamplesNotice}
     </p>}
     {showCategories && <div className="gallery-filters" role="group" aria-label="Категории галереи">
       {(Object.keys(categoryLabels) as Category[]).map(key=><button key={key} aria-pressed={category===key} className={category===key?"active":""} onClick={()=>setCategory(key)}>{categoryLabels[key]}</button>)}
@@ -277,7 +279,7 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
           <Picture src={item.poster} alt={item.title} sizes={layout.includes("postcard") ? "(max-width: 767px) 92vw, 46vw" : showCategories ? "(max-width: 430px) 90vw, (max-width: 767px) 45vw, 30vw" : item.id === "mother-daughter" ? "(max-width: 767px) 78vw, 60vw" : "(max-width: 767px) 78vw, 30vw"}/>
           <span className="media-kind">{item.kind==="image"?"Рассмотреть":item.kind==="video"?"▶ Смотреть видео":"♫ Слушать"}</span>
         </button>
-        <figcaption><WorkCaption item={item}/>{item.fictionalCharacters && " · ИИ"}</figcaption>
+        <figcaption><WorkCaption item={item}/></figcaption>
       </figure>)}
     </div>
     {layout.includes("photo-rail") && <div className="rail-controls" aria-label="Прокрутка примеров">
@@ -288,13 +290,15 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
     <dialog ref={dialog} className="lightbox" aria-labelledby="lightbox-title" onCancel={()=>{setChosen(null);trigger.current?.focus();}} onClick={e=>{if(e.target===e.currentTarget)close();}}>
       <button className="close-dialog" onClick={close} aria-label="Закрыть просмотр">×</button>
       {chosen && <div><h2 id="lightbox-title">{chosen.title}</h2><MediaPlayer key={chosen.id} item={chosen}/>
-        {chosen.fictionalCharacters && <p className="demo-notice">{imageExamplesNotice}</p>}</div>}
+        {chosen.fictionalCharacters && <p className="demo-notice">{chosen.kind === "video" ? videoExamplesNotice : imageExamplesNotice}</p>}</div>}
     </dialog>
   </>;
 }
 export function Comparison() {
   const [position, setPosition] = useState(50);
   const [kind, setKind] = useState("dream");
+  const alternativeId = { card: "card", photo: "family", cartoon: "mom", animation: "animation-horizontal" }[kind];
+  const alternative = media.find(item => item.id === alternativeId);
   const choices = [ ["card", "Открытка"], ["photo", "Нейрофотосессия"], ["dream", "Карта желаний"], ["cartoon", "Мультфильм"], ["animation", "Оживление фотографии"] ];
   return <div className="comparison-layout">
     <div className="comparison-copy"><p className="eyebrow">Из фотографии — в новую историю</p><h2>Знакомое лицо.<br/><em>Новые возможности.</em></h2>
@@ -311,9 +315,9 @@ export function Comparison() {
         <span className="compare-label before">До</span><span className="compare-label after">После</span>
         <div className="compare-divider" aria-hidden="true"><span>↔</span></div>
         <input type="range" min="0" max="100" value={position} aria-label="Сравнить исходник и результат" aria-valuetext={`${position}% исходника`} onChange={e=>setPosition(Number(e.target.value))}/>
-      </div> : <div className="comparison-alternative">
-        <MediaPlayer key={kind} item={media.find(item => item.id === ({ card:"card", photo:"family", cartoon:"mom", animation:"animation-horizontal" }[kind]))!} />
-        <p className="small-note">{kind === "animation" ? "Посмотрите пример оживления семейной фотографии." : "Посмотрите готовую работу — ваш подарок создадим по вашим фотографиям и словам."}</p>
+      </div> : alternative && <div className="comparison-alternative">
+        <MediaPlayer key={kind} item={alternative} />
+        <p className="small-note">{kind === "animation" ? "Посмотрите пример оживления семейной фотографии." : "Посмотрите готовую работу — ваш подарок создадим по вашим фотографиям и словам."}{alternative.kind === "video" && alternative.fictionalCharacters && " · ИИ"}</p>
         {kind === "animation" && <a className="button button-outline" href="/animation">Об оживлении фото</a>}
       </div>}
     </div>

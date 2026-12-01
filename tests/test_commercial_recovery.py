@@ -188,6 +188,8 @@ def test_configuration_enables_one_product_without_enabling_other_workers(live, 
     with pytest.raises(MediaUnavailable):
         recovery.require_invoice('photo_order')
     assert recovery.event_product('song_review:approve', {'cartoon_flow': True}) == 'cartoon'
+    assert recovery.event_product('avatar_ok_1', {}) == 'cartoon'
+    assert recovery.event_product('', {'animation_order_id': 'synthetic'}) == 'animation'
 
 
 async def test_packages_and_already_issued_payment_are_independent(live, credit_db, sales_payments, monkeypatch):

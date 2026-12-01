@@ -111,7 +111,7 @@ _ACTION_GROUPS = (
         'retry_video_song_audio', 'mother_music_broadcast_start', 'audio_video_teacher'}),
     ('animation', ('animate_', 'animation_'), {'cat_animation', 'cat_animate', 'upsell_animate', 'upsell_video'}),
     ('custom_order', ('custom_',), {'cat_cartoon_long'}),
-    ('cartoon', ('cartoon_', 'mother_', 'restore_cartoon_'), {'cat_cartoon', 'promo_cartoon', 'confirm_video_2'}),
+    ('cartoon', ('cartoon_', 'mother_', 'restore_cartoon_', 'avatar_', 'theme_'), {'cat_cartoon', 'promo_cartoon', 'confirm_video_2'}),
     ('song', ('audio_', 'gift_', 'song_product_', 'song_review:', 'song_setup:'), {'cat_audio', 'upsell_song_discount'}),
     ('postcards', ('newyear_', 'mode_'), {'postcard_retry'}),
 )
@@ -147,6 +147,12 @@ def event_product(payload, state):
         if payload in exact or payload.startswith(prefixes):
             return product
     if not payload or payload == 'more' or payload.startswith('more:'):
+        if state.get('animation_order_id'):
+            return 'animation'
+        if any(key.startswith('custom_') for key in state):
+            return 'custom_order'
+        if state.get('newyear_session'):
+            return 'postcards'
         from media_policy import infer_product
         return infer_product(state)
     return None

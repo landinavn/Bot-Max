@@ -791,6 +791,10 @@ class Worker:
             await update(key,preview_sent=1,preview_mid=mid,preview_version=row['version'])
             if needs_help:await update(key,status='manual',error='audio_ready:duration_limit')
         elif state=='video_queued':
+            from legacy_media import active, is_bucket_url
+            if active() and row.get('video_id'):
+                await update(key, status='polling')
+                return
             self.settings.ready(self.config,avatar_known=bool(await read('SELECT look_id FROM ded_moroz_avatar WHERE look_id IS NOT NULL')),stage='video')
             sources={'audio_path':row['approved_audio_path'] or row['audio_path']}
             if row['photo_path'] or not family.is_family(row['details']):sources['photo_path']=row['photo_path']
@@ -804,6 +808,8 @@ class Worker:
                     raise ValueError('Утверждённая озвучка не укладывается в 70 секунд с заставкой.')
             avatar=await self.avatar()
             if not avatar:return
+            if is_bucket_url(approved_url):
+                approved_url = await self.assets.publish(sources['audio_path'])
             if not await transition(key,user,'video_queued','video_submitting'):return
             video=await self.heygen.create_video(avatar,approved_url,'dm-video-'+key)
             await update(key,video_id=video,status='polling')

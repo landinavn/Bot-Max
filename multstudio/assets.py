@@ -170,13 +170,15 @@ class Assets:
             from contextlib import closing
             from legacy_media import active, put_owned
             content_type=mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
-            with closing(_storage_client(config)) as client, path.open('rb') as source:
-                if active():
+            client = _storage_client(config)
+            if active():
+                with closing(client), path.open('rb') as source:
                     put_owned(client, config, key, body=source, mime=content_type, size=path.stat().st_size,
                               checksum=self.checksum(path))
-                elif image_url:
-                    client.put_object(Bucket=config.storage_bucket,Key=key,Body=source.read(),ContentType=content_type)
-                else:
+            elif image_url:
+                client.put_object(Bucket=config.storage_bucket,Key=key,Body=path.read_bytes(),ContentType=content_type)
+            else:
+                with path.open('rb') as source:
                     client.put_object(Bucket=config.storage_bucket,Key=key,Body=source,ContentType=content_type)
         await asyncio.to_thread(upload)
         if image_url:

@@ -617,6 +617,17 @@ def _prepare_newyear_reference(data: bytes) -> bytes:
         raise UnsupportedPhotoFormatError("Фото повреждено или слишком большое.") from exc
 
 
+def _validate_newyear_style_reference(data: bytes) -> None:
+    _photo_format(data)
+    try:
+        with Image.open(BytesIO(data)) as source:
+            if source.width * source.height > 25_000_000:
+                raise UnsupportedPhotoFormatError("Референс слишком большой.")
+            source.verify()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise UnsupportedPhotoFormatError("Референс повреждён или слишком большой.") from exc
+
+
 def _crop_newyear_card(data: bytes) -> bytes:
     with Image.open(BytesIO(data)) as source:
         width, height = source.size
@@ -708,7 +719,9 @@ async def _generate_image_bytes(
                     prepared = await asyncio.to_thread(_prepare_newyear_reference, data)
                     image_input.append((f"identity-{index}.jpg", prepared, "image/jpeg"))
                 if local_style_reference is not None:
-                    image_input.append(("christmas-style.jpg", local_style_reference, "image/jpeg"))
+                    filename, mime = _photo_format(local_style_reference)
+                    extension = filename.rsplit(".", 1)[1]
+                    image_input.append((f"christmas-style.{extension}", local_style_reference, mime))
             else:
                 photo_bytes = await _download_photo(session, photo_url)
                 filename, mime_type = _photo_format(photo_bytes)
@@ -791,7 +804,7 @@ async def _generate_image_bytes(
     return images
 
 
-def _storage_client(config: Config):
+def _storage_client(config: Config, *, private_only: bool = False):
     """Подготовка хранилища до платного запроса генерации."""
     from private_media import generation_policy
     generation_policy(config)
@@ -801,6 +814,8 @@ def _storage_client(config: Config):
         private=PrivateMedia(config)
         try: private.preflight()
         finally: private.close()
+        if private_only:
+            return None
     if not config.storage_bucket:
         raise GenerationNotConfigured("Задайте STORAGE_BUCKET.")
     if not config.storage_access_key_id or not config.storage_secret_access_key:
@@ -866,7 +881,10 @@ async def _generate_and_store(
         await asyncio.to_thread(_postcard_font, 16)
     client = None
     try:
-        client = await asyncio.to_thread(_storage_client, config)
+        if postcard_mode == "newyear_card" and private_enabled(config):
+            await asyncio.to_thread(_storage_client, config, private_only=True)
+        else:
+            client = await asyncio.to_thread(_storage_client, config)
         kwargs = {"prompt_override": prompt_override} if prompt_override is not None else {}
         if style_reference_url is not None:
             kwargs['style_reference_url'] = style_reference_url
@@ -982,7 +1000,7 @@ async def generate_newyear_card(
     try:
         reference = await asyncio.to_thread(load_style_reference, template)
         if reference is not None:
-            reference = await asyncio.to_thread(_prepare_newyear_reference, reference)
+            await asyncio.to_thread(_validate_newyear_style_reference, reference)
     except (OSError, ValueError, UnsupportedPhotoFormatError) as exc:
         raise GenerationNotConfigured("Референс новогоднего сюжета недоступен.") from exc
     prompt = build_prompt(template, group, len(photo_urls), has_style_reference=reference is not None)

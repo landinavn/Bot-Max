@@ -16,6 +16,7 @@ from PIL import Image, ImageChops
 import database
 import handlers
 import image_service
+from test_private_media import private_env
 from newyear_card_flow import NewYearCardStates
 from newyear_cards import (
     CardGroup,
@@ -176,7 +177,8 @@ async def test_reference_roles_reach_existing_image_transport_in_order(tmp_path,
     )
     assert result == [RESULT]
     request = edit.await_args.kwargs
-    assert [item[0] for item in request["image"]] == ["identity-1.jpg", "identity-2.jpg", "christmas-style.jpg"]
+    assert [item[0] for item in request["image"]] == ["identity-1.jpg", "identity-2.jpg", "christmas-style.png"]
+    assert request["image"][-1] == ("christmas-style.png", style, "image/png")
     assert request["size"] == "1024x1536"
     assert "magnificent glowing Christmas tree" in request["prompt"]
     assert "С Новым годом!" not in request["prompt"]
@@ -306,3 +308,80 @@ async def test_cards_do_not_accept_photos_or_start_in_group_chats(credit_db):
     assert await context.get_data() == {}
     generator.assert_not_awaited()
     assert OPEN_EVENT not in await database.get_all_counters()
+
+
+def test_installer_preserves_original_bytes_and_rejects_replacement(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+    import install_newyear_references as installer
+
+    archive = tmp_path / 'originals.zip'
+    directory = tmp_path / 'refs'
+    original = {key: photo_bytes(color) for key, color in zip(TEMPLATES, ('blue', 'green', 'red'))}
+    manifest = {key: (f'upload-{index}.png', sha256(data).hexdigest())
+                for index, (key, data) in enumerate(original.items())}
+    monkeypatch.setattr(installer, 'ORIGINALS', manifest)
+    with ZipFile(archive, 'w') as archive_file:
+        for key, data in original.items():
+            archive_file.writestr(manifest[key][0], data)
+    assert installer.install(archive, directory) == 3
+    assert installer.install(archive, directory) == 3
+    assert {key: (directory / f'{key}.png').read_bytes() for key in original} == original
+
+    (directory / 'luxury_tree.png').write_bytes(b'existing different reference')
+    with pytest.raises(ValueError, match='другой файл'):
+        installer.install(archive, directory)
+    assert (directory / 'luxury_tree.png').read_bytes() == b'existing different reference'
+
+    with ZipFile(archive, 'w') as archive_file:
+        for key, data in original.items():
+            archive_file.writestr(manifest[key][0], data + b'altered')
+    fresh = tmp_path / 'fresh'
+    with pytest.raises(ValueError, match='SHA-256'):
+        installer.install(archive, fresh)
+    assert not fresh.exists()
+
+
+@pytest.mark.usefixtures('credit_db')
+async def test_newyear_private_reads_and_uploads_use_postcards_owner_scope(private_env, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from config import Config
+    from media_policy import current_policy
+    import private_media as pm
+
+    original_config, s3, owner, store = private_env
+    source = store.put(photo_bytes('blue'), 'image/png', owner, operation_id='newyear-synthetic-source')
+    config = replace(original_config, private_media_enabled=False, private_media_products=frozenset({'postcards'}),
+                     image_api_key='synthetic-key', image_model='synthetic-model')
+    monkeypatch.setattr(Config, 'from_env', classmethod(lambda cls:config))
+    monkeypatch.setenv('PRIVATE_MEDIA_PRODUCTS', 'postcards')
+    monkeypatch.setenv('PRIVATE_MEDIA_ENABLED', 'false')
+    monkeypatch.setenv('NEWYEAR_CARD_REFERENCES_DIR', str(tmp_path))
+    style = photo_bytes('gold')
+    (tmp_path / 'stage_stars.png').write_bytes(style)
+    response = httpx.Response(200, json={"data":[{"b64_json":base64.b64encode(photo_bytes('black')).decode()}]})
+    edit = AsyncMock(return_value=SimpleNamespace(http_response=response))
+
+    @asynccontextmanager
+    async def client(config):
+        yield SimpleNamespace(images=SimpleNamespace(with_raw_response=SimpleNamespace(edit=edit)))
+
+    monkeypatch.setattr(image_service, '_image_api_client', client)
+    context = MemoryContext(chat_id=321, user_id=1)
+    await context.update_data(mode='newyear_card', newyear_template='stage_stars', newyear_photos=[source])
+    event = make_event(sender=1)
+    event.bot.upload_media = AsyncMock(return_value=AttachmentUpload(type='image', payload={'token':'mock'}))
+
+    async def generate(event, data):
+        assert current_policy().product == 'postcards' and current_policy().mode == 'private'
+        assert pm.current_access().owner == owner.owner
+        result, = await image_service.generate_newyear_card((source,), 'stage_stars', CardGroup(1, 'children'))
+        assert pm.is_private(result)
+        await image_service.upload_image_for_max(event.bot, result)
+        return result
+
+    result = await pm.MediaScopeMiddleware()(generate, event, {'_memory_context':context})
+    assert s3.puts == 2
+    event.bot.upload_media.assert_awaited_once()
+    assert edit.await_args.kwargs['image'][-1] == ('christmas-style.png', style, 'image/png')
+    with pytest.raises(pm.MediaAccessDenied):
+        store.read(result, pm.Access(pm.Owner('max', '2')))

@@ -115,9 +115,10 @@ async def create_order(user_id,code):
                 return dict(existing)
         amount,credits,title,_,_=PACKAGES[code]
         key=f'promo_{code}_{user_id}_{uuid4().hex}'
+        template=await database.newyear_template_for_checkout(db,user_id)
         await db.execute('''INSERT INTO payment_orders(order_id,user_id,credits,amount_kopecks,product_name,
-            package_id,promo_campaign_id,promo1111_expires_at) VALUES (?,?,?,?,?,?,?,?)''',
-            (key,user_id,credits,amount,title,package,'1111_2026',DEADLINE))
+            package_id,promo_campaign_id,promo1111_expires_at,newyear_card_template) VALUES (?,?,?,?,?,?,?,?,?)''',
+            (key,user_id,credits,amount,title,package,'1111_2026',DEADLINE,template))
         await db.commit()
     return dict(await database.get_payment_order(key))
 

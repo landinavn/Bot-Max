@@ -70,8 +70,8 @@ class HeyGenAdapter:
         return url
 
     async def create_avatar(self, url, key):
-        from private_media import provider_input
-        provider_input(url, 'heygen-avatar')
+        from legacy_media import vendor_input
+        url = await vendor_input(url, 'heygen-avatar')
         https_url(url)
         data=await self.request('POST','/v3/avatars',payload={
             'type':'photo','name':'Ded Moroz','file':{'type':'url','url':url}},idempotency=key)
@@ -85,8 +85,8 @@ class HeyGenAdapter:
         return data.get('avatar_item',data)
 
     async def create_video(self, avatar_id, audio_url, key):
-        from private_media import provider_input
-        provider_input(audio_url, 'heygen-video')
+        from legacy_media import vendor_input
+        audio_url = await vendor_input(audio_url, 'heygen-video')
         https_url(audio_url)
         data=await self.request('POST','/v3/videos',payload={
             'type':'avatar','avatar_id':self.identifier(avatar_id),'audio_url':audio_url,

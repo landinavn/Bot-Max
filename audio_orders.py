@@ -53,9 +53,16 @@ class PaidAudioWorker:
         keyboard.row(home_button())
         text = ('🎧 Полная песня уже доступна. Ниже — фрагмент и кнопка скачивания MP3.' if unlocked else
                 '🎧 Ваша песня готова! Послушайте фрагмент. Если всё нравится, оплатите доступ к полному MP3 без защиты, минусовке и тексту.')
-        await self.notify(order['user_id'],
-            text + '\n\nМинусовка пока недоступна; полный трек и текст выдаются автоматически.\n\n' + order['preview_url'],
-            attachments=[keyboard.as_markup()])
+        from legacy_media import is_bucket_url
+        attachments = [keyboard.as_markup()]
+        preview = order['preview_url']
+        text += '\n\nМинусовка пока недоступна; полный трек и текст выдаются автоматически.'
+        if is_bucket_url(preview):
+            from media_service import upload_audio_for_max
+            attachments.insert(0, await upload_audio_for_max(self.bot, preview))
+        else:
+            text += '\n\n' + preview
+        await self.notify(order['user_id'], text, attachments=attachments)
 
     @staticmethod
     def result_actions(keyboard, order):
@@ -88,7 +95,10 @@ class PaidAudioWorker:
     async def notify(self, user_id, text, **kwargs):
         from private_media import client_text
         text = client_text(text)
-        await self.bot.send_message(user_id=user_id, text=text, **kwargs)
+        sent = await self.bot.send_message(user_id=user_id, text=text, **kwargs)
+        from commercial_recovery import active
+        if active() and sent is None:
+            raise RuntimeError('MAX не подтвердил отправку сообщения об аудиозаказе.')
 
     @order_scope('get_audio_order')
     async def process(self, order_id):
@@ -143,12 +153,14 @@ class PaidAudioWorker:
             keyboard = InlineKeyboardBuilder()
             for index, track in enumerate(tracks):
                 from private_media import is_private
-                if is_private(track['audioUrl']):
+                from commercial_recovery import active
+                if active() or is_private(track['audioUrl']):
                     from media_service import upload_audio_for_max
                     media = await upload_audio_for_max(self.bot, track['audioUrl'])
                     sent = await self.bot.send_message(user_id=order['user_id'], text=f"🎵 Вариант {index + 1}: {track['title']}", attachments=[media])
                     if sent is None: raise RuntimeError('MAX did not confirm private audio delivery')
-                text += f"\n\nВариант {index + 1}: {track['title']}\n{track['audioUrl']}"
+                if not active():
+                    text += f"\n\nВариант {index + 1}: {track['title']}\n{track['audioUrl']}"
                 keyboard.row(CallbackButton(text=f'Скачать вариант {index + 1}', payload=f'audio_paid_download:{order_id}:{index}'))
             self.result_actions(keyboard, order)
             await self.notify(order['user_id'], text, attachments=[keyboard.as_markup()])

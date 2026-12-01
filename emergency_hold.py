@@ -134,7 +134,8 @@ class EmergencyHoldMiddleware:
 
         callback = event.callback if isinstance(event, MessageCallback) else None
         payload = getattr(callback, 'payload', None)
-        if isinstance(payload, str) and _download(payload):
+        from legacy_media import DOWNLOAD, active
+        if isinstance(payload, str) and (_download(payload) or (active() and payload.startswith(DOWNLOAD))):
             return await handler(event, data)
         from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
         from audio_orders import SUPPORT_URL

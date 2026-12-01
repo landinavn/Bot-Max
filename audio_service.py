@@ -247,6 +247,10 @@ async def create_audio_preview(audio_url: str, duration: int = 15) -> str:
 
 
 async def _download_legacy_preview(audio_url, source):
+    from legacy_media import is_bucket_url, stream
+    if is_bucket_url(audio_url):
+        await stream(audio_url, source, limit=32 * 1024 * 1024, kind='audio')
+        return
     async with httpx.AsyncClient(timeout=60, trust_env=False, follow_redirects=False) as http:
         async with http.stream('GET', audio_url) as response:
             response.raise_for_status()
@@ -308,6 +312,12 @@ async def _create_audio_preview(audio_url: str, clip_duration: int, *, protected
                 from private_media import store_path,transfer_slot
                 async with transfer_slot():return await asyncio.to_thread(store_path,settings,target,'audio/mpeg',purpose='audio-preview')
             key = f'audio-previews/{uuid4().hex}.mp3'
+            from legacy_media import active, put_owned, locator
+            if active():
+                with target.open('rb') as body:
+                    await asyncio.to_thread(put_owned, client, settings, key, body=body,
+                                            mime='audio/mpeg', size=target.stat().st_size)
+                return locator(settings, key)
             await asyncio.to_thread(client.put_object, Bucket=settings.storage_bucket, Key=key,
                                     Body=target.read_bytes(), ContentType='audio/mpeg')
             base = settings.storage_public_base_url or f"https://storage.yandexcloud.net/{quote(settings.storage_bucket, safe='')}"

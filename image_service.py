@@ -33,6 +33,7 @@ from maxapi.types import AttachmentUpload, InputMedia, InputMediaBuffer, Message
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from config import Config
+import legacy_media
 from legacy_image_storage import enabled as legacy_auth_images, image_key as legacy_image_key
 from max_client import create_max_bot, log_max_error
 from mother_storyboard import AVATAR_PROMPT as MOTHER_AVATAR_PROMPT, BIRTHDAY_DECOR
@@ -499,12 +500,15 @@ async def fix_text_with_ai(text: str) -> str:
     return fixed_text.strip()
 
 
-async def _download_photo(session: aiohttp.ClientSession, photo_url: str) -> bytes:
+async def _download_photo(session: aiohttp.ClientSession, photo_url: str, *, allow_redirects=True) -> bytes:
     if is_private(photo_url):
         from private_media import read_bytes
         return (await read_bytes(photo_url, limit=MAX_PHOTO_BYTES))[0]
+    if legacy_media.is_bucket_url(photo_url):
+        return await legacy_media.read_image(photo_url, MAX_PHOTO_BYTES)
     logger.info("HTTP GET: загрузка изображения.")
-    async with session.get(photo_url, timeout=aiohttp.ClientTimeout(total=60)) as response:
+    options = {} if allow_redirects else {'allow_redirects': False}
+    async with session.get(photo_url, timeout=aiohttp.ClientTimeout(total=60), **options) as response:
         if response.status != 200:
             raise ImageGenerationError(f"Не удалось скачать фото: HTTP {response.status}.")
         data = bytearray()
@@ -556,6 +560,10 @@ async def count_people_in_photo(image_url: str) -> int:
                 if is_private(image_url):
                     from private_media import read_bytes
                     raw, mime = await read_bytes(image_url, limit=MAX_PHOTO_BYTES)
+                    vision_input = 'data:'+mime+';base64,'+base64.b64encode(raw).decode('ascii')
+                elif legacy_media.is_bucket_url(image_url):
+                    raw = await legacy_media.read_image(image_url, MAX_PHOTO_BYTES)
+                    _, mime = _photo_format(raw)
                     vision_input = 'data:'+mime+';base64,'+base64.b64encode(raw).decode('ascii')
                 result = await client.chat.completions.create(model='gpt-4o-mini', temperature=0, max_tokens=10,
                     messages=[{'role': 'user', 'content': [
@@ -832,6 +840,8 @@ def _storage_client(config: Config, *, private_only: bool = False):
                 or parsed.username or parsed.password or parsed.query or parsed.fragment
             ):
                 raise GenerationNotConfigured("Адрес хранилища/CDN должен быть HTTPS URL без секретов.")
+    if legacy_media.active():
+        return legacy_media.signed_legacy_sdk(config)
     # Явные ключи Yandex не зависят от AWS_PROFILE облачного окружения.
     botocore_session = BotocoreSession()
     botocore_session.get_component("config_store").set_config_variable("profile", None)
@@ -850,9 +860,14 @@ def _store_image(client, config: Config, image_path: Path) -> str:
     if private_enabled(config):
         from private_media import store_path
         return store_path(config,image_path,'image/png',purpose='image-output')
-    key = f"vision-boards/{uuid4().hex}.png"
+    from photo_slot_recovery import current_key
+    key = current_key() or f"vision-boards/{uuid4().hex}.png"
     logger.info("Запрос Yandex Object Storage: сохранение изображения (%d байт).", image_path.stat().st_size)
     with image_path.open("rb") as image_file:
+        if legacy_media.active():
+            legacy_media.put_owned(client, config, key, body=image_file, mime='image/png',
+                                   size=image_path.stat().st_size)
+            return legacy_media.locator(config, key)
         client.put_object(
             Bucket=config.storage_bucket, Key=key, Body=image_file, ContentType="image/png"
         )
@@ -915,7 +930,7 @@ async def _generate_and_store(
                 result_url = await asyncio.to_thread(_store_image, client, config, image_path)
             if not is_private(result_url) and urlsplit(result_url).scheme != "https":
                 raise ImageGenerationError("Хранилище вернуло ссылку без HTTPS.")
-            if legacy_auth_images() and not is_private(result_url):
+            if not legacy_media.active() and legacy_auth_images() and not is_private(result_url):
                 key = legacy_image_key(config, result_url)
                 if key is not None:
                     metadata = await asyncio.to_thread(client.head_object, Bucket=config.storage_bucket, Key=key)
@@ -933,7 +948,7 @@ async def _generate_and_store(
                         try: await asyncio.to_thread(service.stat, result_url, access)
                         finally: await asyncio.to_thread(service.close)
                         continue
-                    if legacy_auth_images() and legacy_image_key(config, result_url) is not None:
+                    if legacy_media.is_bucket_url(result_url) or (legacy_auth_images() and legacy_image_key(config, result_url) is not None):
                         continue  # Checked through the writer's authenticated S3 connection above.
                     logger.info("HTTP HEAD: проверка публичной ссылки изображения.")
                     async with session.head(result_url) as response:
@@ -1703,7 +1718,9 @@ async def upload_image_for_max(bot: Bot, image_url: str) -> AttachmentUpload:
     _validate_inputs(image_url, "poster")
     from legacy_image_storage import read_delivery, uses_attachment
     try:
-        if uses_attachment(image_url):
+        if legacy_media.is_bucket_url(image_url):
+            data = await legacy_media.read_image(image_url, MAX_PHOTO_BYTES)
+        elif uses_attachment(image_url):
             data = await asyncio.to_thread(read_delivery, image_url, MAX_PHOTO_BYTES)
         else:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:

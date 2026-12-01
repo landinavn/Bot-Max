@@ -16,6 +16,11 @@ REPEAT_TEXTS={
 REPEAT_CALLBACKS={'music_card':'promo_music_card','cartoon':'promo_cartoon','photo':'promo_photo'}
 
 
+def product_available(category):
+    from commercial_recovery import allowed
+    return allowed({'music_card': 'musical_card', 'photo': 'photosession', 'cartoon': 'cartoon'}.get(category))
+
+
 async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=None):
     if user_id==admin_user_id:
         return False
@@ -34,7 +39,7 @@ async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=No
 
 
 async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
-    if offer['user_id']==admin_user_id:
+    if offer['user_id']==admin_user_id or not product_available(offer['category']):
         return False
     try:
         if not await claim_repeat_offer(offer['delivery_key']):
@@ -68,7 +73,7 @@ class PromoOfferWorker:
 
     async def process(self):
         for user,category,key in await repeat_offers_due(self.admin_user_id):
-            if user!=self.admin_user_id:
+            if user!=self.admin_user_id and product_available(category):
                 await grant_repeat_offer(user,category,key)
         for offer in await pending_repeat_offers():
             await deliver_repeat_offer(self.bot,offer,admin_user_id=self.admin_user_id)

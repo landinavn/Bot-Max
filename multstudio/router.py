@@ -80,8 +80,9 @@ def create_router(admin_id, settings, assets):
         builder = InlineKeyboardBuilder()
         for title,payload in buttons:
             builder.row(CallbackButton(text=title,payload='studio:'+payload))
+        from private_media import download_button
         for title,url in links:
-            builder.row(LinkButton(text=title,url=url))
+            builder.row(download_button(text=title, url=url))
         editor=getattr(event.bot,'edit_message',None)
         body=getattr(getattr(event,'message',None),'body',None)
         if replace and len(text)<=3500 and callable(editor) and getattr(body,'mid',None):

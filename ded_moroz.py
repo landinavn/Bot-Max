@@ -131,7 +131,9 @@ class Settings:
 
     def ready(self,config,*,avatar_known=False,stage='audio'):
         if stage not in ('audio','video'):raise ValueError('Неизвестный этап подготовки.')
-        if not config.storage_bucket or not config.storage_public_base_url:raise ValueError('Настройте Yandex Cloud STORAGE_BUCKET и STORAGE_PUBLIC_BASE_URL.')
+        from legacy_media import active
+        if not config.storage_bucket or (not active() and not config.storage_public_base_url):
+            raise ValueError('Настройте Yandex Cloud STORAGE_BUCKET и STORAGE_PUBLIC_BASE_URL.')
         if stage=='audio':
             if not self.heygen_key:raise ValueError('Задайте HEYGEN_API_KEY.')
             HeyGenTTSAdapter.identifier(self.voice_id)

@@ -242,6 +242,10 @@ class ProdamusPayments:
         require_operations_open()
         from service_recovery import require_invoice
         require_invoice('promo1111')
+        from commercial_recovery import require, require_credits
+        require_credits()
+        if code == '799':
+            require('animation')
         from promo1111 import create_order, save_link, open_now, EXPIRED
         order=await create_order(user_id,code)
         if order['payment_link']:
@@ -265,6 +269,8 @@ class ProdamusPayments:
         from service_recovery import require_invoice
         user = int(data['_param_user_id']) if data.get('_param_user_id') else None
         require_invoice('credit_transport', data.get('order_id'), user)
+        from commercial_recovery import require_invoice as require_commercial_invoice
+        require_commercial_invoice(data.get('order_id'))
         await guard_invoice_order(data.get('order_id'), user)
         query = urlencode(flatten_fields(data), quote_via=quote)
         # Не повторяем запрос автоматически: Prodamus мог создать ссылку до таймаута.

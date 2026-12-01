@@ -1674,6 +1674,9 @@ async def _init_repeat_promos(db):
     await db.execute("""CREATE TABLE IF NOT EXISTS photo_results(
         order_id TEXT NOT NULL,slot INTEGER NOT NULL,image_url TEXT NOT NULL,
         delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(order_id,slot))""")
+    await db.execute("""CREATE TABLE IF NOT EXISTS commercial_photo_slots(
+        order_id TEXT NOT NULL, slot INTEGER NOT NULL, object_key TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(order_id, slot))""")
     for table in ('musical_orders','cartoon_orders','photo_orders'):
         async with db.execute(f'PRAGMA table_info({table})') as cursor:
             columns={row[1] for row in await cursor.fetchall()}

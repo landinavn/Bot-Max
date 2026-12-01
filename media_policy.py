@@ -188,6 +188,10 @@ def checkout_policy(product,*,user='user_id',operation='order_id',getter=None):
         async def wrapped(*args,**kwargs):
             from emergency_hold import require_operations_open
             require_operations_open()
+            from service_recovery import enabled as selective_recovery, require_invoice
+            if selective_recovery():
+                args_by_name = signature.bind(*args, **kwargs).arguments
+                require_invoice(function.__name__, args_by_name.get(operation), args_by_name.get(user))
             if not configured():return await function(*args,**kwargs)
             values=signature.bind(*args,**kwargs).arguments
             uid=values[user];key=values.get(operation)
@@ -253,6 +257,10 @@ def invoice_guard(function):
     async def wrapped(*args,**kwargs):
         from emergency_hold import require_operations_open
         require_operations_open()
+        from service_recovery import enabled as selective_recovery, require_invoice
+        if selective_recovery():
+            args_by_name = signature.bind(*args, **kwargs).arguments
+            require_invoice(function.__name__, args_by_name.get('order_id'), args_by_name.get('user_id'))
         if configured():
             values=signature.bind(*args,**kwargs).arguments
             key=values.get('order_id')

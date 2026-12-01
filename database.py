@@ -50,6 +50,8 @@ AD_SOURCE_LABELS = {
 async def init_db() -> None:
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute("BEGIN IMMEDIATE")
+        from postcard_recovery_db import SCHEMA as POSTCARD_RECOVERY_SCHEMA
+        await db.execute(POSTCARD_RECOVERY_SCHEMA)
         await db.execute("""CREATE TABLE IF NOT EXISTS service_notice_recipients (
             notice_key TEXT NOT NULL,
             user_id INTEGER NOT NULL,
@@ -293,6 +295,15 @@ async def init_db() -> None:
             await db.execute("UPDATE payment_orders SET package_id = 'package_' || credits")
         if "promo_campaign_id" not in order_columns:
             await db.execute("ALTER TABLE payment_orders ADD COLUMN promo_campaign_id TEXT")
+        if "newyear_card_template" not in order_columns:
+            await db.execute("ALTER TABLE payment_orders ADD COLUMN newyear_card_template TEXT")
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS newyear_card_intents (
+                user_id INTEGER PRIMARY KEY,
+                template TEXT NOT NULL,
+                selected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
         await db.execute("DROP INDEX IF EXISTS one_promo_order_per_user")
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS one_promo_order_per_campaign "
@@ -557,6 +568,10 @@ async def add_credits(
         if payment_order_id is not None:
             await _record_sale_counters(db, 'credit', dict(order))
             await increment_purchases(user_id, connection=db)
+            from newyear_cards import PURCHASE_EVENT, TEMPLATES, event_key
+            template = order["newyear_card_template"]
+            if template in TEMPLATES:
+                await increment_counter(event_key(PURCHASE_EVENT, template), user_id=user_id, connection=db)
             if not promo_code and order["credits"] in (1, 3, 5, 15):
                 await increment_counter(f"buy_{order['credits']}", user_id=user_id, connection=db)
             if order["package_id"] == "promo_3":
@@ -595,11 +610,12 @@ async def create_payment_order(
                 existing = await cursor.fetchone()
             if existing:
                 return existing[0]
+        template = await newyear_template_for_checkout(db, user_id)
         await db.execute(
             """INSERT INTO payment_orders
-               (order_id, user_id, credits, amount_kopecks, product_name, package_id, promo_campaign_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (order_id, user_id, credits, amount_kopecks, product_name, "promo_3" if promo else f"package_{credits}", campaign_id),
+               (order_id, user_id, credits, amount_kopecks, product_name, package_id, promo_campaign_id, newyear_card_template)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (order_id, user_id, credits, amount_kopecks, product_name, "promo_3" if promo else f"package_{credits}", campaign_id, template),
         )
         await friday.apply(db, 'payment_orders', order_id, eligible=not promo)
         await db.commit()
@@ -632,28 +648,32 @@ async def deduct_credit(
     """Атомарно списать кредит и при необходимости учесть новую генерацию."""
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
-        if allow_promo_images:
-            cursor=await db.execute('UPDATE users SET promo_image_balance=promo_image_balance-1 WHERE user_id=? AND promo_image_balance>0',(user_id,))
-            if cursor.rowcount:
-                await increment_counter('use_promo_image_credit',user_id=user_id,connection=db)
-                if count_generation:
-                    await increment_generations(user_id,connection=db,event_name=generation_event)
-                await db.commit()
-                return True
-        cursor = await db.execute(
-            """UPDATE users SET balance = balance - 1,
-               promo_expires_at = CASE WHEN ? AND free_trial_used = 1 AND total_generations = 0
-                   AND total_purchases = 0 AND balance = 1 AND promo_expires_at IS NULL
-                   THEN ? ELSE promo_expires_at END
-               WHERE user_id = ? AND balance >= 1""",
-            (count_generation, _now_ts() + PROMO_SECONDS, user_id),
-        )
-        charged = cursor.rowcount == 1
-        if charged and count_generation:
-            await increment_generations(user_id, connection=db, event_name=generation_event)
+        charged = await _deduct_credit(db, user_id, count_generation=count_generation,
+                                       generation_event=generation_event, allow_promo_images=allow_promo_images)
         await db.commit()
         return charged
 
+
+async def _deduct_credit(db, user_id, *, count_generation, generation_event, allow_promo_images):
+    if allow_promo_images:
+        cursor=await db.execute('UPDATE users SET promo_image_balance=promo_image_balance-1 WHERE user_id=? AND promo_image_balance>0',(user_id,))
+        if cursor.rowcount:
+            await increment_counter('use_promo_image_credit',user_id=user_id,connection=db)
+            if count_generation:
+                await increment_generations(user_id,connection=db,event_name=generation_event)
+            return True
+    cursor = await db.execute(
+        """UPDATE users SET balance = balance - 1,
+           promo_expires_at = CASE WHEN ? AND free_trial_used = 1 AND total_generations = 0
+               AND total_purchases = 0 AND balance = 1 AND promo_expires_at IS NULL
+               THEN ? ELSE promo_expires_at END
+           WHERE user_id = ? AND balance >= 1""",
+        (count_generation, _now_ts() + PROMO_SECONDS, user_id),
+    )
+    charged = cursor.rowcount == 1
+    if charged and count_generation:
+        await increment_generations(user_id, connection=db, event_name=generation_event)
+    return charged
 
 async def mark_free_trial_used(user_id: int) -> None:
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
@@ -719,6 +739,31 @@ async def increment_counter(
         async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
             await increment_counter(event_name, user_id=user_id, connection=db)
             await db.commit()
+
+
+async def newyear_template_for_checkout(db: aiosqlite.Connection, user_id: int) -> str | None:
+    async with db.execute(
+        """SELECT template FROM newyear_card_intents
+           WHERE user_id = ? AND selected_at >= datetime('now', '-24 hours')""",
+        (user_id,),
+    ) as cursor:
+        row = await cursor.fetchone()
+    return row[0] if row else None
+
+
+async def record_newyear_card_activity(user_id: int, template: str, *, group=None) -> None:
+    from newyear_cards import CHOOSE_EVENT, SUCCESS_EVENT, TEMPLATES, event_key
+    if template not in TEMPLATES:
+        raise ValueError("Неизвестный шаблон новогодней открытки.")
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        await db.execute(
+            """INSERT INTO newyear_card_intents(user_id, template) VALUES (?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET template = excluded.template, selected_at = CURRENT_TIMESTAMP""",
+            (user_id, template),
+        )
+        key = event_key(CHOOSE_EVENT if group is None else SUCCESS_EVENT, template, group)
+        await increment_counter(key, user_id=user_id, connection=db)
+        await db.commit()
 
 
 async def get_all_counters(admin_id: int | None = None) -> dict[str, int]:

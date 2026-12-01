@@ -34,6 +34,8 @@ from maxapi.types import (
 )
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard, home_button
+from newyear_card_flow import OPEN_PAYLOAD as OPEN_NEWYEAR_CARDS, register_newyear_cards
+from newyear_cards import report as newyear_cards_report
 
 from config import Config, DEFAULT_BOT_LINK, validate_bot_link
 from mothers_day import (TITLE as MOTHER_TITLE, MUSIC_TITLE as MOTHER_MUSIC_TITLE, DETAILS_PROMPT as MOTHER_DETAILS_PROMPT,
@@ -98,7 +100,7 @@ from image_service import (
     GenerationTimeoutError,
     UnsupportedPhotoFormatError,
     generate_vision_boards,
-    generate_postcards,
+    generate_postcards, generate_newyear_card,
     generate_cartoon_avatar, generate_photosession_frame, NY_FAMILY_THREE_PROMPTS, NY_FAMILY_PHOTOSESSION_PROMPTS,
     NY_PHOTOSESSION_PROMPTS_BY_TARIFF,
     NY_RED_WOMAN_HEAD_POSES,
@@ -855,8 +857,9 @@ def packages_keyboard(*, promo: bool = False, promo1111_active: bool = False):
 
 
 async def purchase_keyboard(user_id: int | None):
+    from service_recovery import enabled as selective_recovery
     return packages_keyboard(promo=user_id is not None and await is_promo_active(user_id),
-                             promo1111_active=await promo1111.eligible(user_id))
+                             promo1111_active=not selective_recovery() and await promo1111.eligible(user_id))
 
 
 class PosterStates(StatesGroup):
@@ -1080,6 +1083,7 @@ def create_router(
     video_generator: Callable[[dict], Awaitable[str]] | None = None,
     avatar_generator: Callable[[str, str], Awaitable[str]] | None = None,
     cartoon_video_generator: Callable[[str, str], Awaitable[str]] | None = None,
+    newyear_card_generator=generate_newyear_card,
 ) -> Router:
     default_card_video = video_generator is None
     avatar_generator = avatar_generator or generate_cartoon_avatar
@@ -1833,7 +1837,9 @@ def create_router(
         woman_red_stats = await get_photo_template_stats('woman_red', admin_id=admin_user_id)
         birthday_girl_stats = await get_photo_template_stats('birthday_girl', admin_id=admin_user_id)
         c = lambda key: counters.get(key, 0)
-        new_year = sum(c(key) for key in ('gen_ny', 'gen_ny_cozy', 'gen_ny_fairytale', 'gen_ny_elegant', 'gen_ny_family'))
+        new_year = sum(c(key) for key in (
+            'gen_ny', 'gen_ny_cozy', 'gen_ny_fairytale', 'gen_ny_elegant', 'gen_ny_family', 'gen_newyear_card',
+        ))
         sources_text = "\n".join(
             f"- {row['label']}: {row['total_users']} польз. / {row['buyers']} покуп. / "
             f"{row['revenue_kopecks'] // 100},{row['revenue_kopecks'] % 100:02d} ₽"
@@ -1853,6 +1859,7 @@ def create_router(
             f"🔄 Вернулись на 2-й день: {activity['total_returned']}\n"
             f"💳 Покупателей: {data['total_paid_users']}\n\n"
         )+mother_stats_text(c,dm_counters,mother_paid)+"🎵 Настройки и создание песен:\n"+song_settings_report)
+        await stats_reply(event, newyear_cards_report(counters))
         await stats_reply(event,
             "💰 ПРОДАЖИ:\n"
             "🛍 Пакеты кредитов:\n"
@@ -4572,6 +4579,8 @@ def create_router(
         if screen in ('cat_audio','cat_photo'):
             await promo_image_credit_notice(event)
         filenames, text, buttons = CATEGORY_MENUS[screen]
+        if screen in {"cat_cards", "sub_ny"}:
+            buttons = (*buttons[:-1], ("🎄 Новогодние открытки", OPEN_NEWYEAR_CARDS), buttons[-1])
         interest_event = {"cat_photo": "click_photo", "cat_audio": "click_audio",
                           "cat_meditation": "click_meditation"}.get(screen)
         user_id = event.get_ids()[1]
@@ -5539,9 +5548,10 @@ def create_router(
     async def buy(event: MessageCreated) -> None:
         if is_bot_message(event):
             return
+        from service_recovery import enabled as selective_recovery
         await _reply(event,
             friday.menu_text(PACKAGES_TEXT)+(('\n\n🔥 Акция 11.11 — до 23:59 11 ноября по Москве. Генерации и подарки не сгорают.')
-                           if await promo1111.eligible(event.get_ids()[1]) else ''),
+                           if not selective_recovery() and await promo1111.eligible(event.get_ids()[1]) else ''),
             attachments=[await purchase_keyboard(event.get_ids()[1])],
         )
 
@@ -5625,6 +5635,13 @@ def create_router(
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
         await _reply(event, "Сбор данных отменён.", attachments=[main_keyboard()])
+
+    register_newyear_cards(
+        router, reply=_reply, navigation=navigation_keyboard, purchase=purchase_keyboard,
+        generation_locks=generation_locks, admin_user_id=admin_user_id,
+        generator=newyear_card_generator, upload_image=upload_image_for_max,
+        on_generation=lambda user_id: send_offline_conversion(user_id, goal_id="bot_generation"),
+    )
 
     # Команды /start, /buy и /cancel должны обрабатываться раньше ожидания фото.
     router.message_created(PosterStates.waiting_for_card_role_info)(collect_card_role_info)

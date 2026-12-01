@@ -51,3 +51,24 @@ async def log_max_error(exc: Exception, logger) -> None:
     if type(status) is not int:
         status = getattr(exc, 'code', None)
     secure.event('request_failed', level=logging.ERROR, product='max', http_status=status, error=exc)
+
+
+async def log_max_transport(stage, operation):
+    """Record one normal SDK result without logging response data or retrying."""
+    from safe_logging import get_logger
+
+    logger = get_logger(__name__)
+    try:
+        result = await operation()
+    except Exception as error:
+        status = getattr(error, 'status', None)
+        if type(status) is not int:
+            status = getattr(error, 'code', None)
+        logger.event('request_failed', level=logging.WARNING, product='max', stage=stage,
+                     http_status=status, error=error)
+        return None
+    if result is None:
+        logger.event('invalid_response', level=logging.WARNING, product='max', stage=stage)
+    else:
+        logger.event('completed', product='max', stage=stage)
+    return result

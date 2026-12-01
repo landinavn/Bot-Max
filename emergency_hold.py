@@ -41,6 +41,9 @@ def require_generation_open():
                 or policy.mode != 'private' or policy.owner_namespace != 'max'
                 or policy.owner_id != owner):
             raise MediaUnavailable(HOLD_MESSAGE)
+    else:
+        from service_recovery import require_reviewed_generation
+        require_reviewed_generation()
 
 
 def pilot_ready(config, user_id):
@@ -143,7 +146,7 @@ class EmergencyHoldMiddleware:
         actor = callback.user if callback is not None else (
             getattr(event, 'user', None) or getattr(message, 'sender', None)
         )
-        if user_id is None or getattr(actor, 'is_bot', False):
+        if type(user_id) is not int or user_id < 1 or getattr(actor, 'is_bot', False):
             return
         body = getattr(message, 'body', None)
         recipient = getattr(message, 'recipient', None)
@@ -159,7 +162,15 @@ class EmergencyHoldMiddleware:
                 logger.event('request_failed', product='image', error=error)
                 await event.bot.send_message(user_id=user_id, text='Пилот остановлен. Проверьте сохранённый результат перед любым повтором.')
             return
+        from max_client import log_max_transport
+        stage = 'hold_bot_started' if isinstance(event, BotStarted) else ('hold_callback' if callback else 'hold_message')
+        logger.event('started', product='max', stage=stage)
         if callback is not None:
-            await event.ack(notification='Создание и новые заказы временно приостановлены.')
+            if await log_max_transport('hold_ack', lambda: event.ack(
+                    notification='Создание и новые заказы временно приостановлены.')) is None:
+                return
         keyboard = InlineKeyboardBuilder().row(LinkButton(text='Поддержка', url=SUPPORT_URL)).as_markup()
-        await event.bot.send_message(user_id=user_id, text=HOLD_MESSAGE, attachments=[keyboard])
+        if getattr(recipient, 'chat_type', None) in ('chat', 'channel'):
+            return
+        await log_max_transport('hold_notice', lambda: event.bot.send_message(
+            user_id=user_id, text=HOLD_MESSAGE, attachments=[keyboard]))

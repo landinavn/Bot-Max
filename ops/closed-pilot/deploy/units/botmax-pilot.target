@@ -1,0 +1,4 @@
+[Unit]
+Description=Bot-Max closed synthetic pilot
+Wants=botmax-pilot-netns.service botmax-pilot-signer.service botmax-pilot-max.service botmax-pilot-web.service botmax-pilot-controller.service botmax-pilot-cabinet.service botmax-pilot-ui.service botmax-pilot-proxy.socket
+After=botmax-pilot-netns.service botmax-pilot-signer.service botmax-pilot-max.service botmax-pilot-web.service botmax-pilot-controller.service botmax-pilot-cabinet.service botmax-pilot-ui.service botmax-pilot-proxy.socket

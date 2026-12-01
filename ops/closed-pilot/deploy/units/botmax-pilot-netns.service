@@ -1,0 +1,9 @@
+[Unit]
+Description=Bot-Max pilot loopback-only network namespace
+PartOf=botmax-pilot.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /opt/botmax-pilot/app/ops/closed-pilot/deploy/netns.sh start
+ExecStop=/bin/sh /opt/botmax-pilot/app/ops/closed-pilot/deploy/netns.sh stop

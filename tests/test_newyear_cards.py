@@ -17,6 +17,8 @@ import database
 import handlers
 import image_service
 from test_private_media import private_env
+from test_commercial_recovery import live
+from test_sales_stats import deliver_webhook, sales_payments
 from newyear_card_flow import NewYearCardStates
 from newyear_cards import (
     CardGroup,
@@ -98,9 +100,13 @@ def photo_bytes(color, shape=(96, 144)):
 
 
 async def selected(router, context, template=TEMPLATE, *, count=3, age="adult_or_mixed"):
-    menu = await tap(router, context, OPEN_EVENT)
-    assert payloads(menu) == [*(f"newyear_template:{key}" for key in TEMPLATES), "back_to_cards"]
+    menu = await tap(router, context, "sub_ny")
+    assert payloads(menu) == ['mode_ny', 'mode_ny_family', 'mode_ny_cozy', 'mode_ny_fairytale', 'mode_ny_elegant',
+                              *(f"newyear_template:{key}" for key in TEMPLATES), "back_to_cards"]
     picked = await tap(router, context, f"newyear_template:{template}")
+    notice = picked.bot.send_message.await_args.kwargs['text']
+    assert handlers.PHOTO_GUIDANCE in notice and 'от 1 до 6 человек' in notice
+    assert payloads(picked)[-1] == 'sub_ny'
     done = payloads(picked)[0]
     await tap(router, context, done)
     assert await context.get_state() == NewYearCardStates.photos
@@ -111,8 +117,8 @@ async def selected(router, context, template=TEMPLATE, *, count=3, age="adult_or
         sha256(url.encode()).hexdigest() for url in (FIRST, SECOND)
     }
     await tap(router, context, done)
-    invalid = await message(router, context, "collect_newyear_group", text="13")
-    assert "от 1 до 12" in invalid.bot.send_message.await_args.kwargs["text"]
+    invalid = await message(router, context, "collect_newyear_group", text="7")
+    assert "от 1 до 6" in invalid.bot.send_message.await_args.kwargs["text"]
     group = await message(router, context, "collect_newyear_group", text=str(count))
     age_action = next(p for p in payloads(group) if p.startswith(f"newyear_age:{age}:"))
     ready = await tap(router, context, age_action)
@@ -143,7 +149,7 @@ def test_each_scene_respects_identity_and_group(count, age, expected):
         assert "natural, warm smiles" in prompt
 
 
-@pytest.mark.parametrize("count", [0, -1, 13, True, "2"])
+@pytest.mark.parametrize("count", [0, -1, 7, True, "2"])
 def test_invalid_people_counts_do_not_reach_image_provider(count):
     with pytest.raises(ValueError):
         CardGroup(count, "children")
@@ -249,21 +255,32 @@ async def test_router_launch_retry_and_repeat_use_exact_credit_counts(credit_db,
     assert counters["gen_newyear_card"] == 2
 
 
-async def test_no_credit_resume_and_stats_admin_view(credit_db, monkeypatch):
+async def test_no_credit_resume_and_stats_admin_view(credit_db, monkeypatch, sales_payments):
+    from test_emergency_hold import make_message
+
+    await database.mark_free_trial_used(USER)
     generator = AsyncMock(return_value=[RESULT])
     monkeypatch.setattr(handlers, "upload_image_for_max", AsyncMock(return_value=AttachmentUpload(
         type="image", payload={"token": "mock-image"},
     )))
-    router = handlers.create_router(newyear_card_generator=generator, admin_user_id=999)
+    router = handlers.create_router(newyear_card_generator=generator, admin_user_id=999, payments=sales_payments)
     context = MemoryContext(chat_id=321, user_id=USER)
     await selected(router, context, "luxury_tree", count=2, age="teen")
     pending = await message(router, context, "collect_newyear_caption", text="С Новым годом! 🎄")
     generator.assert_not_awaited()
     assert "buy_1" in payloads(pending)
     resume = next(p for p in payloads(pending) if ":retry:" in p)
-    await database.create_payment_order("newyear-package", USER, 1, 9900, "Одна генерация")
-    assert await database.add_credits(USER, 1, payment_order_id="newyear-package", provider_payment_id="paid-once")
-    assert not await database.add_credits(USER, 1, payment_order_id="newyear-package", provider_payment_id="paid-once")
+    sale = await tap(router, context, 'buy_1')
+    assert resume in payloads(sale)
+    issued = sales_payments._request_payment_link.await_args.args[0]['order_id']
+    order = await database.get_payment_order(issued)
+    assert (await deliver_webhook(sales_payments, order)).status == 200
+    assert (await deliver_webhook(sales_payments, order)).status == 200
+    assert (await database.get_user(USER))['balance'] == 1
+    start = make_event()
+    await function(router, 'start')(make_message(start.bot, '/start', user=USER), context)
+    assert resume in payloads(start)
+    assert (await context.get_data())['newyear_photos'] == [FIRST, SECOND]
     await tap(router, context, resume)
     assert generator.await_args.kwargs["card_text"] == "С Новым годом! 🎄"
     assert (await database.get_user(USER))["balance"] == 0
@@ -303,8 +320,9 @@ async def test_cards_do_not_accept_photos_or_start_in_group_chats(credit_db):
     router = handlers.create_router(newyear_card_generator=generator)
     context = MemoryContext(chat_id=321, user_id=USER)
     opened = await tap(router, context, OPEN_EVENT, chat_type="chat")
-    assert "личный чат" in opened.bot.send_message.await_args.kwargs["text"]
+    assert "newyear_template:stage_stars" in payloads(opened)
     await tap(router, context, "newyear_template:stage_stars", chat_type="chat")
+    assert await context.get_state() != NewYearCardStates.photos
     assert await context.get_data() == {}
     generator.assert_not_awaited()
     assert OPEN_EVENT not in await database.get_all_counters()
@@ -422,3 +440,116 @@ async def test_closed_legacy_card_reuses_owner_result_after_upload_failure(credi
     assert source not in str(delivered.bot.send_message.await_args_list)
     delivered.bot.upload_media.assert_awaited_once()
     generator.assert_awaited_once()
+
+
+@pytest.mark.parametrize('template', tuple(TEMPLATES))
+async def test_commercial_newyear_generates_and_redelivers_with_mixed_case_metadata(
+    template, credit_db, live, tmp_path, monkeypatch,
+):
+    from private_media import Access, Owner, media_scope
+    import legacy_media
+
+    _, store = live
+    monkeypatch.setenv('BOTMAX_LEGACY_AUTH_IMAGES', 'true')
+    monkeypatch.setenv('NEWYEAR_CARD_REFERENCES_DIR', str(tmp_path))
+    monkeypatch.setattr(handlers, 'EXAMPLES_DIR', tmp_path / 'unused-examples')
+    style = photo_bytes('blue')
+    (tmp_path / f'{template}.png').write_bytes(style)
+    head = store.head_object
+
+    def mixed_case_head(**kwargs):
+        response = head(**kwargs)
+        response['Metadata'] = {name.title(): value for name, value in response['Metadata'].items()}
+        return response
+
+    monkeypatch.setattr(store, 'head_object', mixed_case_head)
+    result_image = photo_bytes('green')
+    edit = AsyncMock(return_value=SimpleNamespace(http_response=httpx.Response(
+        200, json={'data': [{'b64_json': base64.b64encode(result_image).decode()}]},
+    )))
+
+    @asynccontextmanager
+    async def openai_stub(config):
+        yield SimpleNamespace(images=SimpleNamespace(with_raw_response=SimpleNamespace(edit=edit)))
+
+    download = image_service._download_photo
+
+    async def max_download(session, url, **kwargs):
+        if url == FIRST:
+            return photo_bytes('red')
+        return await download(session, url, **kwargs)
+
+    monkeypatch.setattr(image_service, '_download_photo', max_download)
+    monkeypatch.setattr(image_service, '_image_api_client', openai_stub)
+    upload = AsyncMock(side_effect=[RuntimeError('synthetic MAX upload failure'),
+                                    AttachmentUpload(type='image', payload={'token': 'postcard'})])
+    create = make_event
+
+    def with_upload(**kwargs):
+        event = create(**kwargs)
+        event.bot.upload_media = upload
+        return event
+
+    monkeypatch.setitem(globals(), 'make_event', with_upload)
+    await database.add_credits(USER, 1)
+    context = MemoryContext(chat_id=321, user_id=USER)
+    router = handlers.create_router()
+    with media_scope(Access(Owner('max', str(USER)))):
+        menu = await tap(router, context, 'sub_ny')
+        assert f'newyear_template:{template}' in payloads(menu)
+        chosen = await tap(router, context, f'newyear_template:{template}')
+        await message(router, context, 'collect_newyear_photos', photos=(FIRST,))
+        ref, = (await context.get_data())['newyear_photos']
+        assert legacy_media.is_bucket_url(ref)
+        await tap(router, context, payloads(chosen)[0])
+        count = await message(router, context, 'collect_newyear_group', text='6')
+        ready = await tap(router, context, next(p for p in payloads(count) if 'adult_or_mixed' in p))
+        failed = await tap(router, context, next(p for p in payloads(ready) if ':generate:' in p))
+        assert await context.get_state() == NewYearCardStates.delivery
+        assert (await database.get_user(USER))['balance'] == 0
+        result = (await context.get_data())['newyear_result']
+        delivered = await tap(router, context, next(p for p in payloads(failed) if ':deliver:' in p))
+    assert await context.get_state() == NewYearCardStates.delivered
+    assert (await context.get_data())['newyear_result'] == result
+    assert (await database.get_user(USER))['balance'] == 0
+    assert edit.await_args.kwargs['image'][-1] == ('christmas-style.png', style, 'image/png')
+    assert 'exactly 6 distinct people' in edit.await_args.kwargs['prompt']
+    edit.assert_awaited_once()
+    assert upload.await_count == 2
+    assert any(p.startswith(legacy_media.DOWNLOAD) for p in payloads(delivered))
+    assert 'storage.yandexcloud' not in str(delivered.bot.send_message.await_args_list)
+
+
+async def test_newyear_rejects_seventh_photo_and_preserves_successful_uploads(credit_db, monkeypatch):
+    import newyear_card_flow
+
+    photos = tuple(f'https://photos.example/{index}.png' for index in range(7))
+    retain = AsyncMock(side_effect=[photos[0], TimeoutError('synthetic'), *photos[1:6]])
+    monkeypatch.setattr(newyear_card_flow, 'retain_image_url', retain)
+    router = handlers.create_router()
+    context = MemoryContext(chat_id=321, user_id=USER)
+    await tap(router, context, 'newyear_template:stage_stars')
+    overflow = await message(router, context, 'collect_newyear_photos', photos=photos)
+    assert 'до 6 фото' in overflow.bot.send_message.await_args.kwargs['text']
+    retain.assert_not_awaited()
+    failed = await message(router, context, 'collect_newyear_photos', photos=photos[:2])
+    assert 'недостающие фото' in failed.bot.send_message.await_args.kwargs['text']
+    assert (await context.get_data())['newyear_photos'] == [photos[0]]
+    await message(router, context, 'collect_newyear_photos', photos=photos[:6])
+    assert (await context.get_data())['newyear_photos'] == list(photos[:6])
+
+
+async def test_newyear_admin_generates_without_credit(credit_db, monkeypatch):
+    await database.mark_free_trial_used(USER)
+    generator = AsyncMock(return_value=[RESULT])
+    uploader = AsyncMock(return_value=AttachmentUpload(type='image', payload={'token': 'admin-postcard'}))
+    monkeypatch.setattr(handlers, 'upload_image_for_max', uploader)
+    router = handlers.create_router(newyear_card_generator=generator, admin_user_id=USER)
+    context = MemoryContext(chat_id=321, user_id=USER)
+    ready = await selected(router, context)
+    assert (await database.get_user(USER))['balance'] == 0
+    await tap(router, context, ready)
+    generator.assert_awaited_once()
+    uploader.assert_awaited_once()
+    assert (await database.get_user(USER))['balance'] == 0
+    assert await context.get_state() == NewYearCardStates.delivered

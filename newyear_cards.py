@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 MAX_REFERENCES = 6
-MAX_PEOPLE = 12
+MAX_PEOPLE = 6
 REFERENCE_DIRECTORY = Path(__file__).with_name("newyear-card-references")
 REFERENCE_LIMIT = 12 * 1024 * 1024
 OPEN_EVENT = "open_newyear_cards_section"

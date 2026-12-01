@@ -34,7 +34,8 @@ from maxapi.types import (
 )
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard, home_button
-from newyear_card_flow import OPEN_PAYLOAD as OPEN_NEWYEAR_CARDS, register_newyear_cards
+from newyear_card_flow import TEMPLATE_PAYLOAD, checkout_continuation, register_newyear_cards
+from newyear_cards import OPEN_EVENT as OPEN_NEWYEAR_CARDS, TEMPLATES as NEWYEAR_CARD_TEMPLATES
 from newyear_cards import report as newyear_cards_report
 
 from config import Config, DEFAULT_BOT_LINK, validate_bot_link
@@ -2482,6 +2483,14 @@ def create_router(
         await record_first_start(user_id, payload, timestamp_ms=timestamp_ms)
         await save_yclid(user_id, extract_yclid(payload))
         trial_granted = await grant_free_trial(user_id)
+        message = getattr(event, 'message', None)
+        if not payload and (isinstance(event, BotStarted) or (
+                isinstance(event, MessageCreated) and getattr(getattr(message, 'recipient', None), 'chat_type', None) == 'dialog')):
+            continuation = await checkout_continuation(context)
+            if continuation:
+                await _reply(event, 'Фото и настройки открытки сохранены. Когда оплата подтвердится, нажмите «Продолжить открытку».',
+                             attachments=[navigation_keyboard((continuation, ('🏠 Главный экран', 'back_to_main')))])
+                return
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
         from commercial_recovery import allowed
@@ -4596,7 +4605,7 @@ def create_router(
         async with lock:
             await run_selected_video(event, context)
 
-    @router.message_callback(F.callback.payload.in_({*CATEGORY_MENUS, "back_to_cards"}))
+    @router.message_callback(F.callback.payload.in_({*CATEGORY_MENUS, "back_to_cards", OPEN_NEWYEAR_CARDS}))
     async def category_menu(event: MessageCallback, context: MemoryContext) -> None:
         if event.message is None:
             await event.ack(notification="Меню недоступно. Отправьте /start.")
@@ -4604,15 +4613,19 @@ def create_router(
         await event.ack(notification="Открываю…")
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
-        screen = "cat_cards" if event.callback.payload == "back_to_cards" else event.callback.payload
+        payload = event.callback.payload
+        screen = {"back_to_cards": "cat_cards", OPEN_NEWYEAR_CARDS: "sub_ny"}.get(payload, payload)
         if screen in ('cat_audio','cat_photo'):
             await promo_image_credit_notice(event)
         filenames, text, buttons = CATEGORY_MENUS[screen]
-        if screen in {"cat_cards", "sub_ny"}:
-            buttons = (*buttons[:-1], ("🎄 Новогодние открытки", OPEN_NEWYEAR_CARDS), buttons[-1])
+        if screen == 'sub_ny':
+            newyear_buttons = tuple((scene.title, TEMPLATE_PAYLOAD + key) for key, scene in NEWYEAR_CARD_TEMPLATES.items())
+            buttons = (*buttons[:-1], *newyear_buttons, buttons[-1])
         interest_event = {"cat_photo": "click_photo", "cat_audio": "click_audio",
                           "cat_meditation": "click_meditation"}.get(screen)
         user_id = event.get_ids()[1]
+        if screen == 'sub_ny' and event.message.recipient.chat_type == 'dialog' and user_id is not None:
+            await increment_counter(OPEN_NEWYEAR_CARDS, user_id=user_id)
         if interest_event is not None and user_id is not None:
             await increment_counter(interest_event, user_id=user_id)
         await send_menu_examples(event, filenames)
@@ -5610,7 +5623,7 @@ def create_router(
                      attachments=[await purchase_keyboard(user_id)])
 
     @router.message_callback(F.callback.payload.in_({'buy_promo_111','buy_promo_333','buy_promo_799'}))
-    async def buy_promo1111(event: MessageCallback):
+    async def buy_promo1111(event: MessageCallback, context: MemoryContext | None = None):
         await event.ack(notification='Создаю ссылку…')
         user_id=event.get_ids()[1]
         if event.message is None or user_id is None: return
@@ -5623,9 +5636,13 @@ def create_router(
             try:
                 code=event.callback.payload.removeprefix('buy_promo_')
                 link=await payments.create_promo1111_payment_link(user_id,code)
+                keyboard = InlineKeyboardBuilder().row(LinkButton(text=f'Оплатить {code} ₽', url=link))
+                continuation = await checkout_continuation(context)
+                if continuation:
+                    keyboard.row(CallbackButton(text=continuation[0], payload=continuation[1]))
                 await _reply(event,f'🔥 Акция 11.11: {promo1111.PACKAGES[code][2]} — {code} ₽. '
                              'Оплата доступна до 23:59 11 ноября по Москве. Купленное можно использовать позже.',
-                    attachments=[InlineKeyboardBuilder().row(LinkButton(text=f'Оплатить {code} ₽',url=link)).as_markup()])
+                    attachments=[keyboard.as_markup()])
             except ValueError as exc:
                 await _reply(event,str(exc))
             except Exception:
@@ -5633,7 +5650,7 @@ def create_router(
                 await _reply(event,'Не удалось получить ссылку оплаты. Попробуйте ещё раз позже.')
 
     @router.message_callback(F.callback.payload.in_({"buy_1", "buy_3", "buy_3_promo", "buy_promo_149", "buy_5", "buy_15"}))
-    async def buy_callback(event: MessageCallback) -> None:
+    async def buy_callback(event: MessageCallback, context: MemoryContext | None = None) -> None:
         if event.message is None:
             await event.ack(notification="Сообщение удалено. Отправьте /buy.")
             return
@@ -5666,13 +5683,14 @@ def create_router(
             return
         if not promo:
             amount=friday.price(amount)
-        keyboard = InlineKeyboardBuilder().row(
-            LinkButton(text=f"Оплатить {amount // 100} ₽", url=link)
-        ).as_markup()
+        keyboard = InlineKeyboardBuilder().row(LinkButton(text=f"Оплатить {amount // 100} ₽", url=link))
+        continuation = await checkout_continuation(context)
+        if continuation:
+            keyboard.row(CallbackButton(text=continuation[0], payload=continuation[1]))
         notice = "Скидка больше недоступна. Предлагаю обычный тариф.\n" if promo_requested and not promo else ""
         await _reply(event,
             notice + f"Для оплаты пакета «{title} — {amount // 100} ₽» перейдите по ссылке:\n{link}",
-            attachments=[keyboard],
+            attachments=[keyboard.as_markup()],
         )
 
     @router.message_created(Command("cancel"))
@@ -5684,7 +5702,7 @@ def create_router(
         await _reply(event, "Сбор данных отменён.", attachments=[main_keyboard()])
 
     register_newyear_cards(
-        router, reply=_reply, navigation=navigation_keyboard, purchase=purchase_keyboard,
+        router, reply=_reply, navigation=navigation_keyboard, purchase=purchase_keyboard, photo_request=photo_request,
         generation_locks=generation_locks, admin_user_id=admin_user_id,
         generator=newyear_card_generator, upload_image=upload_image_for_max,
         on_generation=lambda user_id: send_offline_conversion(user_id, goal_id="bot_generation"),

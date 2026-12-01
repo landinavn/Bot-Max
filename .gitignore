@@ -10,3 +10,5 @@ __pycache__/
 *.sqlite3-wal
 *.sqlite3-shm
 studio_files/
+
+/newyear-card-references/

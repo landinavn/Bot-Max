@@ -35,6 +35,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 from config import Config
 from max_client import create_max_bot, log_max_error
 from mother_storyboard import AVATAR_PROMPT as MOTHER_AVATAR_PROMPT, BIRTHDAY_DECOR
+from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt, load_style_reference
 
 MAX_PHOTO_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1_000_000
@@ -331,9 +332,13 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         raise ImageGenerationError("Размер открытки слишком мал для поздравления.")
     font, stroke, spacing, wrapped, (left, top, right, bottom), text_runs, icons = fitted
     x = width * 0.05 - left if modern else (width - (right - left)) / 2 - left
-    y = height * (0.5 if modern else 0.89) - (bottom - top) / 2 - top
+    newyear = mode == "newyear_card"
+    text_center = 0.5 if modern else 0.13 if newyear else 0.89
+    y = height * text_center - (bottom - top) / 2 - top
     region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
               if modern else (0, int(height * 0.78), width, height))
+    if newyear:
+        region = (0, 0, width, max(1, int(height * 0.25)))
     brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
     light_background = brightness >= 150
     text_style = dict(font=font, fill="#2C3E50" if light_background else "#FFFFFF",
@@ -597,13 +602,42 @@ def _photosession_style_references(style_reference_url=None, style_reference_url
     return references
 
 
+def _prepare_newyear_reference(data: bytes) -> bytes:
+    _photo_format(data)
+    try:
+        with Image.open(BytesIO(data)) as source:
+            if source.width * source.height > 25_000_000:
+                raise UnsupportedPhotoFormatError("Фото слишком большое. Уменьшите его и отправьте заново.")
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+            with BytesIO() as output:
+                image.convert("RGB").save(output, format="JPEG", quality=94)
+                return output.getvalue()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise UnsupportedPhotoFormatError("Фото повреждено или слишком большое.") from exc
+
+
+def _crop_newyear_card(data: bytes) -> bytes:
+    with Image.open(BytesIO(data)) as source:
+        width, height = source.size
+        units = min(width // 3, height // 4)
+        if units == 0:
+            raise ImageGenerationError("Изображение слишком маленькое для открытки.")
+        image = ImageOps.fit(source.convert("RGB"), (3 * units, 4 * units), method=Image.Resampling.LANCZOS)
+        with BytesIO() as output:
+            image.save(output, format="PNG")
+            return output.getvalue()
+
+
 async def _generate_image_bytes(
     photo_url: str, sphere: str, config: Config, count: int = 1, *, prompt_override: str | None = None,
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
-    image_size: str = '1024x1536'
+    image_size: str = '1024x1536', identity_reference_urls: tuple[str, ...] | None = None,
+    local_style_reference: bytes | None = None,
 ) -> list[bytes]:
     from private_media import generation_policy
-    generation_policy(config,photo_url,style_reference_url,*(style_reference_urls or ()))
+    generation_policy(config, photo_url, style_reference_url, *(style_reference_urls or ()),
+                      *(identity_reference_urls or ()))
     if image_size not in ('1024x1536', '1536x1024'):
         raise ValueError('Неподдерживаемый формат кадра.')
     if not config.image_api_key or not config.image_model:
@@ -667,16 +701,25 @@ async def _generate_image_bytes(
     references = _photosession_style_references(style_reference_url, style_reference_urls)
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            photo_bytes = await _download_photo(session, photo_url)
-            style_images = [await _download_photo(session, url) for url in references]
-        filename, mime_type = _photo_format(photo_bytes)
-        image_input = (filename, photo_bytes, mime_type)
-        if style_images:
-            style_files = []
-            for index, style_bytes in enumerate(style_images):
-                style_name, style_mime = _photo_format(style_bytes)
-                style_files.append((f'style-{index}-' + style_name, style_bytes, style_mime))
-            image_input = [image_input, *style_files]
+            if identity_reference_urls is not None:
+                image_input = []
+                for index, url in enumerate((photo_url, *identity_reference_urls), start=1):
+                    data = await _download_photo(session, url)
+                    prepared = await asyncio.to_thread(_prepare_newyear_reference, data)
+                    image_input.append((f"identity-{index}.jpg", prepared, "image/jpeg"))
+                if local_style_reference is not None:
+                    image_input.append(("christmas-style.jpg", local_style_reference, "image/jpeg"))
+            else:
+                photo_bytes = await _download_photo(session, photo_url)
+                filename, mime_type = _photo_format(photo_bytes)
+                image_input = (filename, photo_bytes, mime_type)
+                if references:
+                    style_files = []
+                    for index, url in enumerate(references):
+                        style_bytes = await _download_photo(session, url)
+                        style_name, style_mime = _photo_format(style_bytes)
+                        style_files.append((f'style-{index}-' + style_name, style_bytes, style_mime))
+                    image_input = [image_input, *style_files]
         logger.info("HTTP POST OpenAI Images API: генерация %d изображений.", count)
         logger.info(
             "Отправляю запрос с моделью: %s, качество: %s",
@@ -805,9 +848,12 @@ async def _generate_and_store(
     photo_url: str, sphere: str, count: int = 1, *, prompt_override: str | None = None,
     postcard_text: str | None = None, postcard_mode: str | None = None, preview_watermark: bool = False,
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
-    image_size: str | None = None
+    image_size: str | None = None, identity_reference_urls: tuple[str, ...] | None = None,
+    local_style_reference: bytes | None = None,
 ) -> list[str]:
     _validate_inputs(photo_url, sphere if prompt_override is None else "Открытка")
+    for url in identity_reference_urls or ():
+        _validate_inputs(url, "Открытка")
     _photosession_style_references(style_reference_url, style_reference_urls)
     if image_size is not None and image_size not in ('1024x1536', '1536x1024'):
         raise ValueError('Неподдерживаемый формат кадра.')
@@ -828,9 +874,14 @@ async def _generate_and_store(
             kwargs['style_reference_urls'] = tuple(style_reference_urls)
         if image_size is not None:
             kwargs['image_size'] = image_size
+        if identity_reference_urls is not None:
+            kwargs['identity_reference_urls'] = identity_reference_urls
+            kwargs['local_style_reference'] = local_style_reference
         images = await _generate_image_bytes(photo_url, sphere, config, count=count, **kwargs)
         result_urls = []
         for image_bytes in images:
+            if postcard_mode == "newyear_card":
+                image_bytes = await asyncio.to_thread(_crop_newyear_card, image_bytes)
             if postcard_text is not None:
                 image_bytes = await asyncio.to_thread(add_text_to_image, image_bytes, postcard_text, mode=postcard_mode)
             if preview_watermark:
@@ -920,6 +971,26 @@ async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme
     )
     kwargs = {'preview_watermark': True} if preview else {}
     return await _generate_and_store(photo_url, "Открытка", prompt_override=prompt, postcard_text=card_text, postcard_mode=mode, **kwargs)
+
+@generation_scope("postcards")
+async def generate_newyear_card(
+    photo_urls: tuple[str, ...], template: str, group: CardGroup, *, card_text: str | None = None,
+) -> list[str]:
+    """Use ordered customer images and one optional site-controlled style reference."""
+    if not isinstance(photo_urls, tuple) or not 1 <= len(photo_urls) <= MAX_REFERENCES:
+        raise ValueError(f"Отправьте от 1 до {MAX_REFERENCES} фотографий.")
+    try:
+        reference = await asyncio.to_thread(load_style_reference, template)
+        if reference is not None:
+            reference = await asyncio.to_thread(_prepare_newyear_reference, reference)
+    except (OSError, ValueError, UnsupportedPhotoFormatError) as exc:
+        raise GenerationNotConfigured("Референс новогоднего сюжета недоступен.") from exc
+    prompt = build_prompt(template, group, len(photo_urls), has_style_reference=reference is not None)
+    return await _generate_and_store(
+        photo_urls[0], "Открытка", prompt_override=prompt, postcard_text=card_text,
+        postcard_mode="newyear_card", identity_reference_urls=photo_urls[1:], local_style_reference=reference,
+    )
+
 
 
 PHOTOSESSION_BODY_ANATOMY_REQUIREMENT = (

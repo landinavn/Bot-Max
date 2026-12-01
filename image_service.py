@@ -45,6 +45,7 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 logger = get_logger(__name__)
 
 FONT_PATH = Path(__file__).resolve().parent / "font.ttf"
+NEWYEAR_FONT_PATH = FONT_PATH.parent / "fonts" / "newyear" / "CormorantGaramond-Light.ttf"
 EMOJI_FONT_PATH = Path(__file__).resolve().parent / "NotoColorEmoji.ttf"
 MAX_THEME_INFO_LENGTH = 500
 FACE_ORIENTATION_REQUIREMENT = (
@@ -129,11 +130,12 @@ POSTCARD_PROMPTS = {
 MAX_CARD_TEXT_LENGTH = 200
 
 
-def _postcard_font(size: int):
+def _postcard_font(size: int, *, newyear: bool = False):
+    path = NEWYEAR_FONT_PATH if newyear else FONT_PATH
     try:
-        return ImageFont.truetype(str(FONT_PATH), size=size)
+        return ImageFont.truetype(str(path), size=size)
     except OSError as exc:
-        raise GenerationNotConfigured("Не удалось загрузить шрифт font.ttf для открытки.") from exc
+        raise GenerationNotConfigured(f"Не удалось загрузить шрифт {path.name} для открытки.") from exc
 
 
 def add_preview_watermark(image_bytes: bytes) -> bytes:
@@ -302,9 +304,9 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         image.save(buffer, format="PNG")
         return buffer.getvalue()
     width, height = image.size
-    draw = ImageDraw.Draw(image)
     modern = mode == "mode_modern_card"
     newyear = mode == "newyear_card"
+    draw = ImageDraw.Draw(image, "RGBA" if newyear else None)
     if modern:
         # Короткие строки как в скрапбукинге, включая очень длинные слова.
         text = "\n".join(
@@ -320,7 +322,7 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         max_height = text_bottom - zone_top
     align = "left" if modern else "center"
     low, high = 1, max(1, height // (24 if modern else 15))
-    probe = _postcard_font(high)
+    probe = _postcard_font(high, newyear=newyear)
     missing = probe.getmask("\U0010FFFF")
     for char in text:
         if _EMOJI_RE.fullmatch(char) and char not in "\u200d\ufe0e\ufe0f":
@@ -332,10 +334,11 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
     spaces = {ord(key): "\u2003" for key in emoji_slots}
     while low <= high:
         size = (low + high) // 2
-        font = _postcard_font(size)
-        stroke = max(1, size // 25)
+        font = _postcard_font(size, newyear=newyear)
+        stroke = 0 if newyear else max(1, size // 25)
+        shadow = min(2, max(1, size // 36)) if newyear else 0
         spacing = max(1, size // (3 if modern else 5))
-        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke,
+        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke - shadow,
                                   spaces=spaces, break_long_words=newyear)
         if emoji_slots:
             box, text_runs, icons = _color_emoji_layout(wrapped, draw, font, emoji_slots, spaces, spacing, stroke, align)
@@ -343,37 +346,41 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
             box = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing,
                                           stroke_width=stroke, align=align)
             text_runs, icons = (), ()
-        if box[2] - box[0] <= max_width and box[3] - box[1] <= max_height:
-            fitted = (font, stroke, spacing, wrapped, box, text_runs, icons)
+        if box[2] + shadow - box[0] <= max_width and box[3] + shadow - box[1] <= max_height:
+            fitted = (font, stroke, shadow, spacing, wrapped, box, text_runs, icons)
             low = size + 1
         else:
             high = size - 1
     if fitted is None:
         raise ImageGenerationError("Размер открытки слишком мал для поздравления.")
-    font, stroke, spacing, wrapped, (left, top, right, bottom), text_runs, icons = fitted
-    x = width * 0.05 - left if modern else (width - (right - left)) / 2 - left
+    font, stroke, shadow, spacing, wrapped, (left, top, right, bottom), text_runs, icons = fitted
+    x = width * 0.05 - left if modern else (width - (right + shadow - left)) / 2 - left
     if newyear:
-        y = text_bottom - bottom
-        region = (0, zone_top, width, height)
+        y = text_bottom - bottom - shadow
+        layers = ((shadow, dict(fill=(36, 24, 14, 180))), (0, dict(fill="#E8C77A")))
     else:
         text_center = 0.5 if modern else 0.89
         y = height * text_center - (bottom - top) / 2 - top
         region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
                   if modern else (0, int(height * 0.78), width, height))
-    brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
-    light_background = brightness >= 150
-    text_style = dict(font=font, fill="#2C3E50" if light_background else "#FFFFFF",
-                      stroke_width=stroke, stroke_fill="white" if light_background else "black")
+        brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
+        light_background = brightness >= 150
+        layers = ((0, dict(fill="#2C3E50" if light_background else "#FFFFFF",
+                           stroke_width=stroke, stroke_fill="white" if light_background else "black")),)
+    for offset, style in layers:
+        if emoji_slots:
+            for line_x, baseline, line in text_runs:
+                draw.text((round(x + line_x + offset), round(y + baseline + offset)),
+                          line, font=font, anchor="ls", **style)
+        else:
+            draw.multiline_text((round(x + offset), round(y + offset)), wrapped,
+                                font=font, align=align, spacing=spacing, **style)
     if emoji_slots:
-        for line_x, baseline, line in text_runs:
-            draw.text((round(x + line_x), round(y + baseline)), line, anchor="ls", **text_style)
         for icon_x, icon_y, glyph, size in icons:
             icon = ImageOps.contain(glyph, (size, size), Image.Resampling.LANCZOS)
             position = (round(x + icon_x + (size - icon.width) / 2),
                         round(y + icon_y + (size - icon.height) / 2))
             image.paste(icon, position, icon)
-    else:
-        draw.multiline_text((round(x), round(y)), wrapped, align=align, spacing=spacing, **text_style)
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()

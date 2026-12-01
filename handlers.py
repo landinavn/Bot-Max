@@ -380,12 +380,18 @@ RABBIT_EXAMPLE_FILE = r"кролик.png"
 NEW_PHOTO_EXAMPLE_FILES = (
     r"Леденец.webp", r"кролик1.webp", r"мама+дочка.webp",
 )
+NEWYEAR_RESULT_EXAMPLE_FILES = (
+    "newyear-card-results/grand_staircase.jpg",
+    "newyear-card-results/stage_stars.jpg",
+    "newyear-card-results/luxury_tree.jpg",
+)
 START_EXAMPLE_FILES = (
     r"i (1).webp",
     r"i (29).webp",
     r"i (28).webp",
     r"i (27).webp",
     *NEW_PHOTO_EXAMPLE_FILES,
+    *NEWYEAR_RESULT_EXAMPLE_FILES,
 )
 
 MOM_DAUGHTER_EXAMPLE_FILE = r"Мама+дочка3.png"
@@ -438,7 +444,8 @@ CATEGORY_MENUS = {
         ),
     ),
     "cat_cards": (
-        (r"i (28).webp", r"i (22).webp", r"i (25).webp", r"i (29).webp", r"i (27).webp", r"i (21).webp"),
+        (r"i (28).webp", r"i (22).webp", r"i (25).webp", r"i (29).webp", r"i (27).webp", r"i (21).webp",
+         *NEWYEAR_RESULT_EXAMPLE_FILES),
         (
             "Привет! Я создаю волшебные открытки с твоим лицом или лицом близкого человека для любого "
             "праздника.\n"
@@ -460,7 +467,8 @@ CATEGORY_MENUS = {
         ),
     ),
     "sub_ny": (
-        (r"i (28).webp", r"i (22).webp", r"i (23).webp", r"i (24).webp", r"i (25).webp"),
+        (r"i (28).webp", r"i (22).webp", r"i (23).webp", r"i (24).webp", r"i (25).webp",
+         *NEWYEAR_RESULT_EXAMPLE_FILES),
         (
             "🎄 Новый год\n"
             "\n"
@@ -2438,6 +2446,8 @@ def create_router(
             try:
                 path = EXAMPLES_DIR / filename
                 if not path.is_file():
+                    if filename in NEWYEAR_RESULT_EXAMPLE_FILES:
+                        continue
                     raise FileNotFoundError(filename)
                 image = await event.bot.upload_media(InputMedia(path=str(path), type=UploadType.IMAGE))
                 if not isinstance(image.payload.token, str) or not image.payload.token.strip():

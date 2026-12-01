@@ -52,12 +52,15 @@ TEMPLATES = {
     ),
     "grand_staircase": CardTemplate(
         "Парадная лестница",
-        "Use a grand white marble staircase with a burgundy carpet runner, polished brass stair rods, "
-        "ornate golden railings and large gold Christmas ornaments. Pair burgundy velvet with gold "
-        "floral embroidery and ivory shirting, or emerald satin with a dark red sash. Capture joyful, "
-        "balanced movement on the steps. Stagger a group naturally with feet supported by visible steps.",
+        "Use a luxurious grand white marble staircase with a burgundy carpet runner, matte gold railings "
+        "and matte gold architectural details. Light the palace with warm, refined, softly diffused lighting. "
+        "Keep the stairs and railings free of Christmas ornaments, baubles, garlands, tinsel, glitter and "
+        "any sparkling decorations. These interior requirements take precedence over decorative elements "
+        "in the style reference. Preserve the formal palace atmosphere and festive clothing: burgundy "
+        "velvet with gold floral embroidery and ivory shirting, or emerald satin with a dark red sash. "
+        "Capture joyful, balanced movement on the steps. Stagger a group naturally with feet supported by visible steps.",
         "Leave the lower landing or the quiet lower part of the carpet runner clear below the participants' feet. "
-        "Keep ornaments, bright brass rods and high-contrast railings outside the bottom band.",
+        "Keep railings and decorative architecture outside the bottom band.",
     ),
 }
 
@@ -108,7 +111,12 @@ class CardGroup:
     @property
     def composition(self):
         if self.people_count == 1:
-            return "Compose a solo portrait and adapt the pose to one person. Do not create a companion."
+            return (
+                "Compose a solo portrait and adapt the pose to one person. Do not create a companion. "
+                "Both arms hang naturally and freely along the sides of the body. Relaxed shoulders, "
+                "natural hands and fingers. Do not clasp hands in front of the body, cross arms or hide "
+                "hands behind the back."
+            )
         if self.people_count == 2:
             return "Compose a pair portrait. Use a look or gesture between them if natural for the relationship."
         if self.people_count <= 4:

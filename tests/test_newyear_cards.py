@@ -252,16 +252,52 @@ async def test_prompt_only_fallback(monkeypatch, tmp_path):
     assert "No separate style image is supplied" in request["prompt_override"]
 
 
-@pytest.mark.parametrize("bottom,top,foreground,outline", [
-    ("#f0e2cd", "#362a40", (44, 62, 80), (255, 255, 255)),
-    ("#362a40", "#f0e2cd", (255, 255, 255), (0, 0, 0)),
+def test_solo_hands_are_relaxed_for_every_template():
+    pose = (
+        "Both arms hang naturally and freely along the sides of the body. Relaxed shoulders, "
+        "natural hands and fingers. Do not clasp hands in front of the body, cross arms or hide "
+        "hands behind the back."
+    )
+    for template in TEMPLATES:
+        assert pose in build_prompt(template, CardGroup(1, "adult_or_mixed"), 1, has_style_reference=True)
+        for count in (2, 3, 6):
+            assert pose not in build_prompt(template, CardGroup(count, "adult_or_mixed"), 1, has_style_reference=True)
+    assert "look or gesture between them" in CardGroup(2, "adult_or_mixed").composition
+    assert "natural perspective" in CardGroup(6, "adult_or_mixed").composition
+
+
+def test_staircase_interior_overrides_reference_decorations():
+    prompt = build_prompt("grand_staircase", CardGroup(2, "adult_or_mixed"), 1, has_style_reference=True)
+    assert "burgundy carpet runner, matte gold railings and matte gold architectural details" in prompt
+    assert "warm, refined, softly diffused lighting" in prompt
+    assert "free of Christmas ornaments, baubles, garlands, tinsel, glitter and any sparkling decorations" in prompt
+    assert "take precedence over decorative elements in the style reference" in prompt
+    assert "formal palace atmosphere and festive clothing" in prompt
+    assert "large gold Christmas ornaments" not in prompt
+
+
+def test_newyear_light_font_supports_cyrillic_and_other_cards_keep_bold_font():
+    newyear_font = image_service._postcard_font(64, newyear=True)
+    usual_font = image_service._postcard_font(64)
+    assert newyear_font.getname() == ("Cormorant Garamond", "Light")
+    assert usual_font.getname() == ("DejaVu Sans", "Bold")
+    missing_glyph = bytes(newyear_font.getmask("\U0010FFFF"))
+    for letter in "ЖёЯй":
+        glyph = newyear_font.getmask(letter)
+        assert any(glyph) and bytes(glyph) != missing_glyph
+        assert sum(glyph) < sum(usual_font.getmask(letter))
+
+
+@pytest.mark.parametrize("bottom,top", [
+    ("#f0e2cd", "#362a40"),
+    ("#362a40", "#f0e2cd"),
 ])
-def test_greeting_fits_bottom_of_final_crop_with_colored_emoji(bottom, top, foreground, outline):
-    source = Image.new("RGB", (480, 720), bottom)
+def test_greeting_fits_bottom_of_final_crop_with_colored_emoji(bottom, top):
+    source = Image.new("RGB", (1023, 1536), bottom)
     draw = ImageDraw.Draw(source)
-    draw.rectangle((0, 0, 479, 510), fill=top)
+    draw.rectangle((0, 0, 1022, 1120), fill=top)
     # Synthetic stand-ins for the tree tip, people and tree base within the prompt's safe frame.
-    landmarks = ((239, 51), (145, 240), (239, 510))
+    landmarks = ((511, 108), (300, 490), (511, 1120))
     for point in landmarks:
         draw.point(point, fill="gold")
     buffer = BytesIO()
@@ -272,9 +308,9 @@ def test_greeting_fits_bottom_of_final_crop_with_colored_emoji(bottom, top, fore
     long_text = long_text[:image_service.MAX_CARD_TEXT_LENGTH]
     assert len(long_text) == 200
     with Image.open(BytesIO(cropped)) as clean:
-        assert clean.size == (480, 640)
+        assert clean.size == (1023, 1364)
         zone_top = clean.height - clean.height * TEXT_ZONE_PERCENT // 100
-        assert all(clean.getpixel((x, y - 40)) == (255, 215, 0) for x, y in landmarks)
+        assert all(clean.getpixel((x, y - 86)) == (255, 215, 0) for x, y in landmarks)
         blue_pixels = []
         for text in ("С Новым годом! 💙", long_text):
             rendered = image_service.add_text_to_image(cropped, text, mode="newyear_card")
@@ -287,8 +323,8 @@ def test_greeting_fits_bottom_of_final_crop_with_colored_emoji(bottom, top, fore
                 assert box[0] >= clean.width * 0.05 and box[2] <= clean.width * 0.95
                 region = decorated.crop(box)
                 colors = {color: count for count, color in region.getcolors(maxcolors=region.width * region.height)}
-                assert foreground in colors
-                assert outline in colors
+                assert (232, 199, 122) in colors  # #E8C77A gold on both backgrounds.
+                assert (0, 0, 0) not in colors
                 blue_pixels.append(sum(count for (r, g, b), count in colors.items()
                                        if b > 180 and r < 70 and 80 < g < 180))
         assert blue_pixels[0] > blue_pixels[1] > 0

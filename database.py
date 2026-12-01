@@ -50,6 +50,8 @@ AD_SOURCE_LABELS = {
 async def init_db() -> None:
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute("BEGIN IMMEDIATE")
+        from postcard_recovery_db import SCHEMA as POSTCARD_RECOVERY_SCHEMA
+        await db.execute(POSTCARD_RECOVERY_SCHEMA)
         await db.execute("""CREATE TABLE IF NOT EXISTS service_notice_recipients (
             notice_key TEXT NOT NULL,
             user_id INTEGER NOT NULL,
@@ -646,28 +648,32 @@ async def deduct_credit(
     """Атомарно списать кредит и при необходимости учесть новую генерацию."""
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
-        if allow_promo_images:
-            cursor=await db.execute('UPDATE users SET promo_image_balance=promo_image_balance-1 WHERE user_id=? AND promo_image_balance>0',(user_id,))
-            if cursor.rowcount:
-                await increment_counter('use_promo_image_credit',user_id=user_id,connection=db)
-                if count_generation:
-                    await increment_generations(user_id,connection=db,event_name=generation_event)
-                await db.commit()
-                return True
-        cursor = await db.execute(
-            """UPDATE users SET balance = balance - 1,
-               promo_expires_at = CASE WHEN ? AND free_trial_used = 1 AND total_generations = 0
-                   AND total_purchases = 0 AND balance = 1 AND promo_expires_at IS NULL
-                   THEN ? ELSE promo_expires_at END
-               WHERE user_id = ? AND balance >= 1""",
-            (count_generation, _now_ts() + PROMO_SECONDS, user_id),
-        )
-        charged = cursor.rowcount == 1
-        if charged and count_generation:
-            await increment_generations(user_id, connection=db, event_name=generation_event)
+        charged = await _deduct_credit(db, user_id, count_generation=count_generation,
+                                       generation_event=generation_event, allow_promo_images=allow_promo_images)
         await db.commit()
         return charged
 
+
+async def _deduct_credit(db, user_id, *, count_generation, generation_event, allow_promo_images):
+    if allow_promo_images:
+        cursor=await db.execute('UPDATE users SET promo_image_balance=promo_image_balance-1 WHERE user_id=? AND promo_image_balance>0',(user_id,))
+        if cursor.rowcount:
+            await increment_counter('use_promo_image_credit',user_id=user_id,connection=db)
+            if count_generation:
+                await increment_generations(user_id,connection=db,event_name=generation_event)
+            return True
+    cursor = await db.execute(
+        """UPDATE users SET balance = balance - 1,
+           promo_expires_at = CASE WHEN ? AND free_trial_used = 1 AND total_generations = 0
+               AND total_purchases = 0 AND balance = 1 AND promo_expires_at IS NULL
+               THEN ? ELSE promo_expires_at END
+           WHERE user_id = ? AND balance >= 1""",
+        (count_generation, _now_ts() + PROMO_SECONDS, user_id),
+    )
+    charged = cursor.rowcount == 1
+    if charged and count_generation:
+        await increment_generations(user_id, connection=db, event_name=generation_event)
+    return charged
 
 async def mark_free_trial_used(user_id: int) -> None:
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:

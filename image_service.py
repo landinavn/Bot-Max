@@ -782,6 +782,9 @@ async def _generate_image_bytes(
                     raise ValueError("Invalid base64 type")
                 image_bytes = base64.b64decode(encoded, validate=True)
             else:
+                from service_recovery import generation_approved
+                if generation_approved():
+                    raise ValueError("Reviewed postcard route requires inline image bytes")
                 image_url = item["url"]
                 if not isinstance(image_url, str):
                     raise ValueError("Invalid image URL")
@@ -881,7 +884,8 @@ async def _generate_and_store(
         await asyncio.to_thread(_postcard_font, 16)
     client = None
     try:
-        if postcard_mode == "newyear_card" and private_enabled(config):
+        from service_recovery import generation_approved
+        if private_enabled(config) and (postcard_mode == "newyear_card" or generation_approved()):
             await asyncio.to_thread(_storage_client, config, private_only=True)
         else:
             client = await asyncio.to_thread(_storage_client, config)

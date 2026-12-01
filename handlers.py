@@ -857,8 +857,9 @@ def packages_keyboard(*, promo: bool = False, promo1111_active: bool = False):
 
 
 async def purchase_keyboard(user_id: int | None):
+    from service_recovery import enabled as selective_recovery
     return packages_keyboard(promo=user_id is not None and await is_promo_active(user_id),
-                             promo1111_active=await promo1111.eligible(user_id))
+                             promo1111_active=not selective_recovery() and await promo1111.eligible(user_id))
 
 
 class PosterStates(StatesGroup):
@@ -5547,9 +5548,10 @@ def create_router(
     async def buy(event: MessageCreated) -> None:
         if is_bot_message(event):
             return
+        from service_recovery import enabled as selective_recovery
         await _reply(event,
             friday.menu_text(PACKAGES_TEXT)+(('\n\n🔥 Акция 11.11 — до 23:59 11 ноября по Москве. Генерации и подарки не сгорают.')
-                           if await promo1111.eligible(event.get_ids()[1]) else ''),
+                           if not selective_recovery() and await promo1111.eligible(event.get_ids()[1]) else ''),
             attachments=[await purchase_keyboard(event.get_ids()[1])],
         )
 

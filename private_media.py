@@ -152,7 +152,10 @@ def mutation_policy():
     """Guard direct text/ASR POSTs without changing the legacy configuration path."""
     import os
     from emergency_hold import require_operations_open
+    from service_recovery import enabled as selective_recovery
     require_operations_open()
+    if selective_recovery():
+        raise MediaProviderBlocked('Provider route unavailable during selective recovery')
     if _PRIVATE_DEPENDENCY.get() or current_policy() is not None or os.environ.get('PRIVATE_MEDIA_ENABLED','false').strip().lower()=='true':
         from config import Config
         generation_policy(Config.from_env())
@@ -561,7 +564,10 @@ def provider_input(reference, provider):
     """URL-only vendor fetch/expiry contracts are not proven by this repository."""
     import os
     from emergency_hold import require_operations_open
+    from service_recovery import enabled as selective_recovery
     require_operations_open()
+    if selective_recovery():
+        raise MediaProviderBlocked('Provider route unavailable during selective recovery')
     policy=current_policy()
     if _PRIVATE_DEPENDENCY.get() or is_private(reference) or (policy.mode=='private' if policy else os.environ.get('PRIVATE_MEDIA_ENABLED','false').strip().lower() == 'true'):
         raise MediaProviderBlocked('Private URL input is not approved for this provider')

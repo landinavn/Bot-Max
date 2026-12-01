@@ -240,6 +240,8 @@ class ProdamusPayments:
 
     async def create_promo1111_payment_link(self,user_id,code):
         require_operations_open()
+        from service_recovery import require_invoice
+        require_invoice('promo1111')
         from promo1111 import create_order, save_link, open_now, EXPIRED
         order=await create_order(user_id,code)
         if order['payment_link']:
@@ -260,7 +262,10 @@ class ProdamusPayments:
 
     async def _request_payment_link(self, data: dict) -> str:
         require_operations_open()
-        await guard_invoice_order(data.get('order_id'),int(data['_param_user_id']) if data.get('_param_user_id') else None)
+        from service_recovery import require_invoice
+        user = int(data['_param_user_id']) if data.get('_param_user_id') else None
+        require_invoice('credit_transport', data.get('order_id'), user)
+        await guard_invoice_order(data.get('order_id'), user)
         query = urlencode(flatten_fields(data), quote_via=quote)
         # Не повторяем запрос автоматически: Prodamus мог создать ссылку до таймаута.
         async with aiohttp.ClientSession(

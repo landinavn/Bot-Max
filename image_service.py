@@ -37,7 +37,7 @@ import legacy_media
 from legacy_image_storage import enabled as legacy_auth_images, image_key as legacy_image_key
 from max_client import create_max_bot, log_max_error
 from mother_storyboard import AVATAR_PROMPT as MOTHER_AVATAR_PROMPT, BIRTHDAY_DECOR
-from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt, load_style_reference
+from newyear_cards import CardGroup, MAX_REFERENCES, TEXT_ZONE_PERCENT, build_prompt, load_style_reference
 
 MAX_PHOTO_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1_000_000
@@ -170,14 +170,26 @@ def validate_card_text(text: str) -> None:
         raise ValueError(f"Текст открытки должен содержать от 1 до {MAX_CARD_TEXT_LENGTH} символов.")
 
 
-def _wrap_card_text(text: str, draw, font, max_width: float, *, spaces=None) -> str:
+def _wrap_card_text(text: str, draw, font, max_width: float, *, spaces=None, break_long_words=False) -> str:
+    def measure(value):
+        return draw.textlength(value.translate(spaces) if spaces else value, font=font)
+
     lines = []
     for paragraph in text.split("\n"):
         line = ""
         for word in paragraph.split(" "):
+            if break_long_words and measure(word) > max_width:
+                if line:
+                    lines.append(line)
+                line = ""
+                for char in word:
+                    if line and measure(line + char) > max_width:
+                        lines.append(line)
+                        line = ""
+                    line += char
+                continue
             candidate = line + " " + word if line else word
-            measured = candidate.translate(spaces) if spaces else candidate
-            if line and draw.textlength(measured, font=font) > max_width:
+            if line and measure(candidate) > max_width:
                 lines.append(line)
                 line = word
             else:
@@ -292,6 +304,7 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
     width, height = image.size
     draw = ImageDraw.Draw(image)
     modern = mode == "mode_modern_card"
+    newyear = mode == "newyear_card"
     if modern:
         # Короткие строки как в скрапбукинге, включая очень длинные слова.
         text = "\n".join(
@@ -301,6 +314,10 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         )
     max_width = width * (0.37 if modern else 0.9)
     max_height = height * (0.7 if modern else 0.2)
+    if newyear:
+        zone_top = height - height * TEXT_ZONE_PERCENT // 100
+        text_bottom = height - max(1, round(height * 0.025))
+        max_height = text_bottom - zone_top
     align = "left" if modern else "center"
     low, high = 1, max(1, height // (24 if modern else 15))
     probe = _postcard_font(high)
@@ -318,7 +335,8 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         font = _postcard_font(size)
         stroke = max(1, size // 25)
         spacing = max(1, size // (3 if modern else 5))
-        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke, spaces=spaces)
+        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke,
+                                  spaces=spaces, break_long_words=newyear)
         if emoji_slots:
             box, text_runs, icons = _color_emoji_layout(wrapped, draw, font, emoji_slots, spaces, spacing, stroke, align)
         else:
@@ -334,13 +352,14 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         raise ImageGenerationError("Размер открытки слишком мал для поздравления.")
     font, stroke, spacing, wrapped, (left, top, right, bottom), text_runs, icons = fitted
     x = width * 0.05 - left if modern else (width - (right - left)) / 2 - left
-    newyear = mode == "newyear_card"
-    text_center = 0.5 if modern else 0.13 if newyear else 0.89
-    y = height * text_center - (bottom - top) / 2 - top
-    region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
-              if modern else (0, int(height * 0.78), width, height))
     if newyear:
-        region = (0, 0, width, max(1, int(height * 0.25)))
+        y = text_bottom - bottom
+        region = (0, zone_top, width, height)
+    else:
+        text_center = 0.5 if modern else 0.89
+        y = height * text_center - (bottom - top) / 2 - top
+        region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
+                  if modern else (0, int(height * 0.78), width, height))
     brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
     light_background = brightness >= 150
     text_style = dict(font=font, fill="#2C3E50" if light_background else "#FFFFFF",

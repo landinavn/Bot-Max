@@ -7,6 +7,7 @@ from pathlib import Path
 
 MAX_REFERENCES = 6
 MAX_PEOPLE = 6
+TEXT_ZONE_PERCENT = 24
 REFERENCE_DIRECTORY = Path(__file__).with_name("newyear-card-references")
 REFERENCE_LIMIT = 12 * 1024 * 1024
 OPEN_EVENT = "open_newyear_cards_section"
@@ -32,18 +33,22 @@ TEMPLATES = {
         "Golden stars descend around the subjects, with subtle reflections on the stage floor. "
         "Wardrobe options include a burgundy velvet tuxedo with black satin lapels, a dress shirt and bow tie, "
         "or ivory tulle with an emerald velvet sash and gold shoes. Capture joyful wonder, with open "
-        "recognizable faces even when someone glances up at the stars.",
-        "Leave softly lit dark velvet behind the upper-center text zone. Concentrate the shower of "
-        "stars off-center and below that zone so it stays calm and legible.",
+        "recognizable faces. Anyone looking at the stars can glance upward with their eyes, keeping the head mostly upright.",
+        "Leave gently lit, uncluttered stage flooring at the bottom, below the participants' feet. "
+        "Keep falling stars and bright reflections out of that area.",
     ),
     "luxury_tree": CardTemplate(
         "У роскошной ёлки",
-        "Show an elegant palace interior with dark marble columns, a magnificent glowing Christmas tree, "
-        "warm gold points of light and a few gift boxes. Use deep emerald velvet tailoring, a white "
-        "shirt and bow tie, or a festive gold dress with a layered skirt. Give people relaxed poses and "
-        "warm, delighted expressions. Frame full bodies when possible, or near full bodies for a larger group.",
-        "Set the tree slightly off-center or back in the room so a dark, uncluttered upper-center "
-        "area of the interior remains readable. Keep the brightest lights away from that area.",
+        "Faithfully reproduce the glass Christmas tree in the original style reference. Match its glass "
+        "material, transparent faceted construction, tapered silhouette, crystalline decorations and warm "
+        "golden illumination. Do not replace it with a fir or any other evergreen tree. Center the glass tree "
+        "directly behind the person or group, with the entire tree visible from tip to base in the final crop. "
+        "Remove all presents and gift boxes. Match the reference's marble palace interior, composition, "
+        "clothing and lighting as closely as possible: deep emerald velvet tailoring with a white shirt and "
+        "bow tie, or a gold dress with a layered skirt. Adapt the placement of the participants to the group "
+        "while preserving the central composition and the construction of the tree.",
+        "Leave a clear band of natural marble floor at the bottom, below the feet and the base of the tree. "
+        "Keep strong reflections and decorations outside that band.",
     ),
     "grand_staircase": CardTemplate(
         "Парадная лестница",
@@ -51,8 +56,8 @@ TEMPLATES = {
         "ornate golden railings and large gold Christmas ornaments. Pair burgundy velvet with gold "
         "floral embroidery and ivory shirting, or emerald satin with a dark red sash. Capture joyful, "
         "balanced movement on the steps. Stagger a group naturally with feet supported by visible steps.",
-        "Leave a dark architectural opening across the upper center. Keep the gold ornaments and "
-        "high-contrast railings outside that clear area.",
+        "Leave the lower landing or the quiet lower part of the carpet runner clear below the participants' feet. "
+        "Keep ornaments, bright brass rods and high-contrast railings outside the bottom band.",
     ),
 }
 
@@ -66,9 +71,11 @@ SHARED_PROMPT = (
     "Preserve each person's facial features, eye and hair color, hairstyle, skin tone and individual "
     "characteristics. Preserve their realistic age, height relationships, anatomy and natural body "
     "proportions. A person's appearance never comes from the style reference. Each distinct person "
-    "appears exactly once, even if pictured in multiple inputs. Show clear, recognizable faces and "
-    "natural, warm smiles with lively, genuine festive emotions. Use photorealistic, high-resolution "
-    "editorial photography, realistic skin texture and detailed fabrics."
+    "appears exactly once, even if pictured in multiple inputs. Do not copy the expression, head tilt or pose "
+    "from the personal photographs. Show clear, recognizable faces and natural, warm smiles with lively, "
+    "genuine festive emotions: joy, delight or wonder. Keep heads mostly upright without pronounced tilt. "
+    "Keep the same appearance and facial features when changing expression or pose. "
+    "Use photorealistic, high-resolution editorial photography, realistic skin texture and detailed fabrics."
 )
 
 NEGATIVE_PROMPT = (
@@ -145,11 +152,12 @@ def build_prompt(template: str, group: CardGroup, identity_count: int, *, has_st
         scene.scene,
         group.wardrobe,
         (
-            "Compose for a vertical 3:4 final crop. Keep heads, faces and feet well inside the center crop. "
-            "Reserve a clean, contrast-friendly band in the upper center of the final crop for text "
-            "that the customer may add later. Integrate the open area into natural lighting and background. "
-            "Leave it free of faces, props and busy decoration. Do not paint a white cloud, panel, banner, "
-            "text box or frame. Render no text, even in the reserved area. " + scene.text_zone
+            "Compose for a vertical 3:4 final center crop. In the source image, keep every person and all "
+            "important scene elements inside the central 86% of the image height and clear of the side edges. "
+            "Keep heads, faces and feet well inside the final crop. Extend the natural floor below the subjects "
+            f"so the bottom {TEXT_ZONE_PERCENT}% of the final crop remains a clean, contrast-friendly band for "
+            "the greeting. Keep the entire band free of people, props and busy decoration. Do not paint a white "
+            "cloud, panel, banner, text box or frame. Render no text, even in the reserved area. " + scene.text_zone
         ),
         NEGATIVE_PROMPT,
     ))

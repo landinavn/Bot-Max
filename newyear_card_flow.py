@@ -34,7 +34,6 @@ from newyear_cards import (
 )
 from private_media import MediaError, download_button, is_private, retain_image_url
 from promo1111 import image_balance
-from result_navigation import result_keyboard
 from safe_logging import get_logger
 
 
@@ -42,6 +41,14 @@ logger = get_logger(__name__)
 TEMPLATE_PAYLOAD = "newyear_template:"
 ACTION_PAYLOAD = "newyear_action:"
 AGE_PAYLOAD = "newyear_age:"
+HOME_BUTTON = ("🏠 Главная страница", "back_to_main")
+PHOTO_PROMPT = (
+    "На открытке могут быть от 1 до 6 человек. Подойдёт одно общее фото или несколько отдельных. "
+    "Можно загрузить до 6 фотографий. Затем напишите поздравление для открытки. /cancel — отмена.\n\n"
+    "📸 Отправьте четкое фото, где хорошо видно лицо (анфас, при дневном свете). "
+    "Вы можете загрузить как одного человека, так и целую семью! "
+    "Без темных очков и сильных теней — так нейросеть сохранит максимальное сходство!"
+)
 AGE_CHOICES = (
     ("Только дети", "children"),
     ("Есть подростки, без взрослых", "teen"),
@@ -101,7 +108,7 @@ async def checkout_continuation(context):
 
 
 def register_newyear_cards(
-    router, *, reply, navigation, purchase, photo_request, generation_locks, admin_user_id, generator, upload_image,
+    router, *, reply, navigation, purchase, generation_locks, admin_user_id, generator, upload_image,
     on_generation: Callable[[int], Awaitable[None]],
 ):
     async def metric(user_id, event, data=None, group=None, *, error=None):
@@ -110,9 +117,6 @@ def register_newyear_cards(
             await database.increment_counter(key, user_id=user_id)
         except Exception as exc:
             logger.event("request_failed", product="postcards", error=exc)
-
-    def back():
-        return ("⬅️ К шаблонам", "sub_ny")
 
     @router.message_callback(F.callback.payload.in_({TEMPLATE_PAYLOAD + key for key in TEMPLATES}))
     async def choose_newyear_template(event: MessageCallback, context: MemoryContext):
@@ -139,14 +143,7 @@ def register_newyear_cards(
                 await database.record_newyear_card_activity(user_id, template)
             except Exception as exc:
                 logger.event("request_failed", product="postcards", error=exc)
-            await reply(
-                event, photo_request(
-                    f"🎄 {TEMPLATES[template].title}\n\n"
-                    f"На открытке могут быть от 1 до {MAX_PEOPLE} человек. Подойдёт одно общее фото или несколько "
-                    f"отдельных. Можно загрузить до {MAX_REFERENCES} фотографий, которыми вы вправе пользоваться.\n\n"
-                    "Когда загрузите все фото, нажмите «Фото загружены». /cancel — отмена."),
-                attachments=[navigation((("Фото загружены", _action("photos", session)), back()))],
-            )
+            await reply(event, PHOTO_PROMPT)
 
     @router.message_created(NewYearCardStates.photos)
     async def collect_newyear_photos(event: MessageCreated, context: MemoryContext):
@@ -188,8 +185,12 @@ def register_newyear_cards(
                 seen.add(key)
             await context.update_data(newyear_photos=photos, newyear_seen=sorted(seen))
             notice = "Не удалось сохранить все фото. Отправьте недостающие фото ещё раз.\n" if failed else ""
+            buttons = []
+            if photos:
+                buttons.append(("Фото загружены", _action("photos", data["newyear_action"])))
+            buttons.append(HOME_BUTTON)
             await reply(event, notice + f"Фото получено: {len(photos)} из {MAX_REFERENCES}.",
-                        attachments=[navigation((("Фото загружены", _action("photos", data["newyear_action"])), back()))])
+                        attachments=[navigation(buttons)])
 
     @router.message_created(NewYearCardStates.count)
     async def collect_newyear_group(event: MessageCreated, context: MemoryContext):
@@ -207,7 +208,7 @@ def register_newyear_cards(
             await context.set_state(NewYearCardStates.age)
             choices = tuple((label, AGE_PAYLOAD + kind + ":" + data["newyear_action"]) for label, kind in AGE_CHOICES)
             await reply(event, "Кто будет на открытке? Выберите возрастную группу.",
-                        attachments=[navigation((*choices, back()))])
+                        attachments=[navigation((*choices, HOME_BUTTON))])
 
     @router.message_callback(F.callback.payload.startswith(AGE_PAYLOAD))
     async def choose_newyear_age(event: MessageCallback, context: MemoryContext):
@@ -228,8 +229,8 @@ def register_newyear_cards(
             await context.set_state(NewYearCardStates.ready)
             await reply(event,
                         "Можно создать открытку без надписи или прислать поздравление "
-                        f"до {MAX_CARD_TEXT_LENGTH} символов. Бот разместит его в свободной зоне сверху.",
-                        attachments=[navigation((("Создать без надписи", _action("generate", token)), back()))])
+                        f"до {MAX_CARD_TEXT_LENGTH} символов. Бот разместит его внизу открытки.",
+                        attachments=[navigation((("Создать без надписи", _action("generate", token)), HOME_BUTTON))])
 
     async def deliver(event, context, data):
         url = data["newyear_result"]
@@ -241,7 +242,9 @@ def register_newyear_cards(
                 buttons.row(repeat)
             else:
                 buttons.row(download_button(text="Скачать", url=url), repeat)
-            keyboard = result_keyboard(buttons)
+            home_text, home_payload = HOME_BUTTON
+            buttons.row(CallbackButton(text=home_text, payload=home_payload))
+            keyboard = buttons.as_markup()
             with owned_delivery(url, event.get_ids()[1]):
                 image = await upload_image(event.bot, url)
             current = await context.get_data()
@@ -255,7 +258,7 @@ def register_newyear_cards(
             current = await context.get_data()
             if current.get("newyear_session") == data["newyear_session"]:
                 await reply(event, "Открытка готова. Повторите отправку без новой генерации и списания.",
-                            attachments=[navigation((("Повторить отправку", _action("deliver", token)), back()))])
+                            attachments=[navigation((("Повторить отправку", _action("deliver", token)), HOME_BUTTON))])
             return
         current = await context.get_data()
         if current.get("newyear_session") == data["newyear_session"]:
@@ -269,7 +272,7 @@ def register_newyear_cards(
             await context.update_data(newyear_caption=text, newyear_waiting_payment=True)
             await reply(event, "Для этой открытки нужна одна генерация. Выберите пакет и затем продолжите.",
                         attachments=[await purchase(user_id), navigation(
-                            (("Продолжить открытку", _action(action, data["newyear_action"])), back()))])
+                            (("Продолжить открытку", _action(action, data["newyear_action"])), HOME_BUTTON))])
             return
         session = data["newyear_session"]
         token = _token()
@@ -301,10 +304,10 @@ def register_newyear_cards(
             if error in {"moderation", "invalid_image"}:
                 await context.update_data(newyear_photos=[], newyear_seen=[])
                 await context.set_state(NewYearCardStates.photos)
-                buttons = (("Фото загружены", _action("photos", token)), back())
+                buttons = (HOME_BUTTON,)
             else:
                 await context.set_state(NewYearCardStates.ready)
-                buttons = (("Повторить", _action("retry", token)), back())
+                buttons = (("Повторить", _action("retry", token)), HOME_BUTTON)
             await reply(event, notice + " Кредит не списан.", attachments=[navigation(buttons)])
             return
         current = await context.get_data()

@@ -34,6 +34,7 @@ from maxapi.types import (
 )
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard, home_button
+from newyear_card_flow import HOME_BUTTON as NEWYEAR_HOME_BUTTON
 from newyear_card_flow import TEMPLATE_PAYLOAD, checkout_continuation, register_newyear_cards
 from newyear_cards import OPEN_EVENT as OPEN_NEWYEAR_CARDS, TEMPLATES as NEWYEAR_CARD_TEMPLATES
 from newyear_cards import report as newyear_cards_report
@@ -2489,7 +2490,7 @@ def create_router(
             continuation = await checkout_continuation(context)
             if continuation:
                 await _reply(event, 'Фото и настройки открытки сохранены. Когда оплата подтвердится, нажмите «Продолжить открытку».',
-                             attachments=[navigation_keyboard((continuation, ('🏠 Главный экран', 'back_to_main')))])
+                             attachments=[navigation_keyboard((continuation, NEWYEAR_HOME_BUTTON))])
                 return
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
@@ -5702,7 +5703,7 @@ def create_router(
         await _reply(event, "Сбор данных отменён.", attachments=[main_keyboard()])
 
     register_newyear_cards(
-        router, reply=_reply, navigation=navigation_keyboard, purchase=purchase_keyboard, photo_request=photo_request,
+        router, reply=_reply, navigation=navigation_keyboard, purchase=purchase_keyboard,
         generation_locks=generation_locks, admin_user_id=admin_user_id,
         generator=newyear_card_generator, upload_image=upload_image_for_max,
         on_generation=lambda user_id: send_offline_conversion(user_id, goal_id="bot_generation"),

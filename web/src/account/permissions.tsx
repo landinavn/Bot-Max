@@ -143,8 +143,8 @@ export function Permissions({ api }: { api: AccountApi }) {
           <h2>{names[permission]}</h2>
           <Status>{stateLabels[item.state]}</Status>
           <div className="account-actions">
-            {document && <button className="text-link" onClick={() => show(document)} disabled={busy}>Документ · {names[permission]}</button>}
-            {withdraw && !document && <button className="text-link" onClick={() => show(withdraw)} disabled={busy}>Документ для отзыва · {names[permission]}</button>}
+            {document && <button className="text-link" onClick={() => show(document)} disabled={busy} aria-label={"Документ · " + names[permission]}>Читать документ</button>}
+            {withdraw && !document && <button className="text-link" onClick={() => show(withdraw)} disabled={busy} aria-label={"Документ для отзыва · " + names[permission]}>Документ для отзыва</button>}
             {withdraw && document && !sameDocument(withdraw, document) &&
               <button className="text-link" onClick={() => show(withdraw)} disabled={busy}>Версия для отзыва</button>}
           </div>

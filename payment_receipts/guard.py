@@ -1,5 +1,6 @@
 """Transactional permit checks for explicitly guarded synthetic targets."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -80,9 +81,15 @@ async def permit_write(db, permit, audience, operation, receipt, order_num, bind
     identity, target, key_path, key_pin = guard
     if target != audience or not isinstance(permit, str) or not receipt or not order_num:
         raise PaymentAuthorizationError('A payment permit is required')
-    secret = checked_key(key_path, key_pin)
     claims = (identity, audience, operation, receipt, order_num, binding)
-    if not hmac.compare_digest(mac(secret, 'target-write', claims), permit):
+    if key_pin.startswith('ed25519:'):
+        from .ed25519 import verify
+
+        valid = await asyncio.to_thread(verify, Path(key_path), key_pin, claims, permit)
+    else:
+        secret = checked_key(key_path, key_pin)
+        valid = hmac.compare_digest(mac(secret, 'target-write', claims), permit)
+    if not valid:
         raise PaymentAuthorizationError('Payment permit does not match the target write')
     receipt_key = digest((audience, receipt))
     write_binding = digest(claims)

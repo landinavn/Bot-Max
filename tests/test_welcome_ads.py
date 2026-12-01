@@ -17,6 +17,7 @@ EXPECTED_BUTTONS = [
     ('🔮 Карты желаний','cat_vision'), ('🎁 Открытки','cat_cards'),
     ('🎵 Музыкальная открытка','cat_video'), ('🎬 Мульт-открытка','cat_cartoon'),
     ('✨ Оживление фотографий','cat_animate'), ('🎅 Поздравление Деда Мороза','cat_ded_moroz'),
+    ('🎅 Поздравление для нескольких детей','cat_ded_moroz_family'),
     ('👑 Ручная работа','custom_order'), ('🎵 Аудиопесни','cat_audio'),
     ('📸 Нейрофотосессии','cat_photo'),
 ]
@@ -158,8 +159,9 @@ async def test_stats_shows_eight_labels_and_clicks(credit_db):
     await credit_db.increment_counter('click_ded_moroz',user_id=101)
     e=message_event('/stats')
     await call_handler(create_router(admin_user_id=456),'stats',e)
-    text='\n'.join(c.args[0] for c in e.message.answer.await_args_list)
+    messages = [call.args[0] for call in e.message.answer.await_args_list]
+    assert all(0 < len(message) < 4000 for message in messages)
+    text = '\n'.join(messages)
     assert '🔥 Клики по кнопке акции 11.11: 1' in text
     assert '📍 Рекламные метки:' in text and '- Дед Мороз: 1' in text
     for label in handlers.AD_SOURCE_LABELS.values():assert '- '+label+': 1' in text
-    assert len(text)<4000

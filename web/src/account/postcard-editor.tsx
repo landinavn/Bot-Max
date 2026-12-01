@@ -295,7 +295,7 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
     finally { setBusy(""); }
   }
 
-  function decision(item: Confirmation, action: Action) {
+  function decision(item: Confirmation, action: Action, panel?: HTMLDetailsElement | null) {
     return run("Сохраняем решение…", async () => {
       const document = action === "revoke" ? item.withdrawal_document : item.document;
       if (!document) throw new ApiError("document_changed");
@@ -307,6 +307,10 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
         photo + "/permissions/" + (action === "revoke" ? "withdraw" : "decision"), { challenge: challenge.challenge },
       );
       setPerms(response.items);
+      if (panel && response.items.some(updated => updated.permission === item.permission && updated.allowed)) {
+        panel.open = false;
+        panel.querySelector("summary")?.focus({ preventScroll: true });
+      }
       if (action === "revoke") { setWish(""); setSaved(""); }
     });
   }
@@ -330,20 +334,32 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
   return <div className="account-stack">
     {error && <p role="alert" className="account-error">{error}</p>}
     {busy && <p role="status">{busy}</p>}
-    {perms?.map(item => <details key={item.permission} className="account-confirm">
-      <summary>{labels[item.permission]} · {item.allowed ? "подтверждено" :
-        item.last_action === "decline" ? "отклонено" : item.last_action === "revoke" ? "отозвано" : "нужно решение"}</summary>
-      {item.document && <div className="account-stack">
-        <p>{item.document.version} · {item.document.text}</p>
-        {!item.allowed && canEdit && <div className="account-actions">
-          <button className="button secondary" disabled={!!busy}
-            onClick={() => decision(item, item.permission === "terms_acceptance" ? "accept" : "grant")}>Подтвердить</button>
-          <button className="text-link" disabled={!!busy} onClick={() => decision(item, "decline")}>Отклонить</button>
-        </div>}
-      </div>}
-      {item.withdrawal_document && <button className="text-link" disabled={!!busy}
-        onClick={() => decision(item, "revoke")}>Отозвать</button>}
-    </details>)}
+    {perms && <div className="account-consents" aria-label="Согласия для фотографии">
+      {perms.map(item => <details key={item.permission} className="account-confirm account-consent">
+        <summary>{labels[item.permission]} · <span>{item.allowed ? "подтверждено" :
+          item.last_action === "decline" ? "отклонено" : item.last_action === "revoke" ? "отозвано" : "нужно решение"}</span></summary>
+        <div className="account-consent-body">
+          {item.document && <>
+            <p className="account-consent-version">Версия {item.document.version}</p>
+            <p className="account-consent-text">{item.document.text}</p>
+            {!item.allowed && canEdit && <div className="account-actions">
+              <button className="button secondary" disabled={!!busy}
+                onClick={event => {
+                  const panel = event.currentTarget.closest("details");
+                  void decision(item, item.permission === "terms_acceptance" ? "accept" : "grant", panel);
+                }}>Подтвердить</button>
+              <button className="text-link" disabled={!!busy} onClick={() => decision(item, "decline")}>Отклонить</button>
+            </div>}
+          </>}
+          {item.withdrawal_document && <details className="account-consent-withdrawal">
+            <summary>Документ для отзыва</summary>
+            <p className="account-consent-version">Версия {item.withdrawal_document.version}</p>
+            <p className="account-consent-text">{item.withdrawal_document.text}</p>
+            <button className="text-link" disabled={!!busy} onClick={() => decision(item, "revoke")}>Отозвать</button>
+          </details>}
+        </div>
+      </details>)}
+    </div>}
     {approved && !draft.photo_ready && canEdit && <form className="account-form" onSubmit={event => {
       event.preventDefault(); if (!busy) sendFile();
     }}>

@@ -1,7 +1,9 @@
 """Authorized cabinet projection of canonical checkout and settlement facts."""
 
+from asyncio import Lock
 from hashlib import sha256
 from hmac import digest
+from weakref import WeakValueDictionary
 
 from accounts.storage import connect
 from entitlements.repository import one
@@ -17,11 +19,16 @@ class CoreCheckout:
             raise ValueError('The cabinet requires a guarded Payment Core TEST scope')
         self.scope = scope
         self.path = cabinet_path
+        self._issue_locks = WeakValueDictionary()
 
     async def create(self, owner, package, command):
         await self.scope._verify_scope()
         try:
-            return await self.scope.web.create(owner, package=package, command=command)
+            # Same-process retries should see the completed attempt. The durable
+            # checkout claim remains the authority across processes and crashes.
+            lock = self._issue_locks.setdefault((owner, command), Lock())
+            async with lock:
+                return await self.scope.web.create(owner, package=package, command=command)
         except CheckoutConflict as error:
             code = 'idempotency_conflict' if self.scope.web.issue_enabled else 'web_sales_paused'
             raise APIError(409, code) from error

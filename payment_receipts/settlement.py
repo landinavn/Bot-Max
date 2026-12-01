@@ -1,5 +1,6 @@
 """Settlement through the existing webhook, exclusively in a provisioned test scope."""
 
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 import sqlite3
@@ -66,7 +67,7 @@ async def _one(db, query, values=()):
 
 
 class SyntheticSettlement:
-    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True, witness=None, web_accounts=False):
+    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True, witness=None, web_accounts=False, split=None):
         self.root = directory.absolute()
         self.form = ProdamusForm(MERCHANT, FORM_HOST, secret)
         self.clock = clock
@@ -76,12 +77,18 @@ class SyntheticSettlement:
         self.max_path = self.root / 'max-synthetic.sqlite3'
         if web_accounts and witness is None:
             raise ValueError('Integrated Web requires its independent payment witness')
+        if split is not None and (witness is None or web_accounts):
+            raise ValueError('Split rehearsal needs its own witnessed MAX and Web targets')
+        self.split = split
         self.web_accounts = web_accounts
         self.rights_path = (self.root.parent / 'accounts.sqlite3' if web_accounts
                             else self.root / 'web-rights-synthetic.sqlite3')
+        if split is not None:
+            self.max_path = split.max.database
+            self.rights_path = split.web.database
         self.checkout_path = self.rights_path if web_accounts else self.root / 'web-orders-synthetic.sqlite3'
         self.registry = (ReceiptRegistry(self.root, clock=clock) if witness is None
-                         else MandatoryRegistry(self.root, witness, clock=clock, checkout_path=self.checkout_path))
+                         else MandatoryRegistry(self.root, witness, clock=clock, checkout_path=self.checkout_path, split=split))
         self.web = WebCheckoutService(
             WebCheckoutStore(self.checkout_path), SyntheticPayform(), secret,
             clock=clock, issue_enabled=web_links,
@@ -93,9 +100,9 @@ class SyntheticSettlement:
         self.identifier = PaymentIdentifier(self.form, self.orders)
 
     @classmethod
-    async def provision(cls, directory: Path, secret: str, *, clock=time.time, witness=None, web_accounts=False, web_links=True):
+    async def provision(cls, directory: Path, secret: str, *, clock=time.time, witness=None, web_accounts=False, web_links=True, split=None):
         """One-time setup. Opening a scope and accepting webhooks never create it."""
-        scope = cls(directory, secret, clock=clock, witness=witness, web_accounts=web_accounts, web_links=web_links)
+        scope = cls(directory, secret, clock=clock, witness=witness, web_accounts=web_accounts, web_links=web_links, split=split)
         if web_accounts:
             verify_private_file(scope.rights_path)
             async with aiosqlite.connect(scope.rights_path.as_uri() + '?mode=ro', uri=True) as db:
@@ -120,7 +127,8 @@ class SyntheticSettlement:
                         await db.execute(statement)
                 if witness is not None and path in scope.target_paths.values():
                     audience = 'max' if path == scope.max_path else 'web'
-                    await install_target_guard(db, identity, audience, witness.key_path, witness.key_pin)
+                    public = (witness.key_path, witness.key_pin) if split is None else (split.public_key, split.public_pin)
+                    await install_target_guard(db, identity, audience, *public)
                     new_private_file(Path(str(path) + '.mandatory'))
                 await db.commit()
         return scope
@@ -138,7 +146,10 @@ class SyntheticSettlement:
         if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
             raise RegistryUnavailable('Invalid synthetic payment scope')
         for path in self.database_paths:
-            verify_private_file(path)
+            if self.split is not None and path in self.target_paths.values():
+                self.split.verify_target('max' if path == self.max_path else 'web')
+            else:
+                verify_private_file(path)
             async with aiosqlite.connect(path.as_uri() + '?mode=ro', uri=True) as db:
                 marker = await _one(db, 'SELECT identity FROM synthetic_payment_scope')
                 if self.witness is None and await target_guard(db) is not None:
@@ -322,10 +333,16 @@ class SyntheticSettlement:
             permit = await self.registry.authorize_target(
                 reference, 'max', 'photo_recovery', reference.provider_payment_id, job['order_num'], job['snapshot'],
             )
-            await payment_recovery.fulfill_authorized_recovery(
-                self.max_path, user_id=request['owner'], receipt=reference.provider_payment_id,
-                order_number=request['order_number'], photo_order=request['order_num'], permit=permit,
-            )
+            if self.split is None:
+                await payment_recovery.fulfill_authorized_recovery(
+                    self.max_path, user_id=request['owner'], receipt=reference.provider_payment_id,
+                    order_number=request['order_number'], photo_order=request['order_num'], permit=permit,
+                )
+            else:
+                await self.split.apply('max', {'type': 'photo_recovery', 'owner': request['owner'],
+                    'order_num': request['order_num'], 'order_number': request['order_number'],
+                    'receipt': reference.provider_payment_id, 'permit': permit})
+
         await self.registry.verify_targets(self.target_paths, publish='max')
         await self.registry.finish(reference)
 
@@ -340,58 +357,69 @@ class SyntheticSettlement:
 
     async def apply_max(self, order, native, reference, marker):
         receipt = reference.provider_payment_id
-        verify_private_file(self.max_path)
-
-        async def verify(db, row):
-            actual = await _one(db, 'SELECT identity FROM synthetic_payment_scope')
-            if not actual or actual[0] != marker:
-                raise RegistryUnavailable('Wrong synthetic MAX database')
-            latest = _legacy_identity(order.product, row)
-            if latest.identity != order:
-                raise SettlementConflict('MAX order changed')
-            amount = f'{order.amount_kopecks // 100}.{order.amount_kopecks % 100:02d}'
-            validate_saved_payment({
-                'sum': amount, 'currency': order.currency,
-                'products': [{'name': order.product_name, 'price': amount, 'quantity': '1'}],
-            }, latest.legacy_max, self.form.hostname)
-            for table, product in MAX_TABLES.items():
-                used = await _one(db, f'SELECT order_id FROM {table} WHERE provider_payment_id=?', (receipt,))
-                if used and (product, used[0]) != (order.product, order.order_num):
-                    raise SettlementConflict('Native receipt already used')
-            recovery = await _one(
-                db, 'SELECT photo_order_id FROM payment_recoveries WHERE provider_payment_id=?', (receipt,),
-            )
-            if recovery and (order.product, order.order_num) != ('photo', recovery[0]):
-                raise SettlementConflict('Native recovery receipt already used')
-
-        if native['status'] != 'pending' and not (
-            native['status'] in MAX_PAID_STATES and native['provider_payment_id'] == receipt
-        ):
-            raise SettlementConflict('MAX order is not available')
-        kwargs = {'database_path': self.max_path, 'check_order': verify}
+        permit = None
         if self.witness is not None:
-            kwargs['payment_permit'] = await self.registry.authorize_target(
+            permit = await self.registry.authorize_target(
                 reference, 'max', order.product, receipt, order.order_num, order.snapshot,
             )
-        if order.product == 'credits':
-            await database.add_credits(
-                int(order.owner), native['credits'], payment_order_id=order.order_num,
-                provider_payment_id=receipt, **kwargs,
-            )
-        else:
-            await MAX_WRITERS[order.product](order.order_num, receipt, **kwargs)
+        if self.split is not None:
+            await self.split.apply('max', {'type': 'order', 'product': order.product, 'order_num': order.order_num,
+                                          'receipt': receipt, 'snapshot': order.snapshot, 'permit': permit})
+            return
+        verify_private_file(self.max_path)
+        await apply_native_payment(self.max_path, order, native, receipt, marker, permit, self.form.hostname)
 
     async def apply_web(self, order, job, reference):
         intent = await self.web.store.issued_intent(order.order_num)
         if not intent or (intent.order, intent.binding) != (order, job['entitlement']):
             raise SettlementConflict('Web entitlement does not match the recorded attempt')
-        verify_private_file(self.rights_path)
         event, command = web_grant_event(order, intent, job, reference)
         permit = None
         if self.witness is not None:
             permit = await self.registry.authorize_target(reference, 'web', 'entitlement', event.external_id,
                                                           order.order_num, grant_binding(event, command))
-        await self.ledger.grant(event, idempotency_key=command, payment_permit=permit)
+        if self.split is not None:
+            await self.split.apply('web', {'type': 'grant', 'event': asdict(event), 'command': command, 'permit': permit})
+        else:
+            verify_private_file(self.rights_path)
+            await self.ledger.grant(event, idempotency_key=command, payment_permit=permit)
+
+
+async def apply_native_payment(path, order, native, receipt, marker, permit, form_host):
+    async def verify(db, row):
+        actual = await _one(db, 'SELECT identity FROM synthetic_payment_scope')
+        if not actual or actual[0] != marker:
+            raise RegistryUnavailable('Wrong synthetic MAX database')
+        latest = _legacy_identity(order.product, row)
+        if latest.identity != order:
+            raise SettlementConflict('MAX order changed')
+        amount = f'{order.amount_kopecks // 100}.{order.amount_kopecks % 100:02d}'
+        validate_saved_payment({
+            'sum': amount, 'currency': order.currency,
+            'products': [{'name': order.product_name, 'price': amount, 'quantity': '1'}],
+        }, latest.legacy_max, form_host)
+        for table, product in MAX_TABLES.items():
+            used = await _one(db, f'SELECT order_id FROM {table} WHERE provider_payment_id=?', (receipt,))
+            if used and (product, used[0]) != (order.product, order.order_num):
+                raise SettlementConflict('Native receipt already used')
+        recovery = await _one(
+            db, 'SELECT photo_order_id FROM payment_recoveries WHERE provider_payment_id=?', (receipt,),
+        )
+        if recovery and (order.product, order.order_num) != ('photo', recovery[0]):
+            raise SettlementConflict('Native recovery receipt already used')
+
+    if native['status'] != 'pending' and not (
+        native['status'] in MAX_PAID_STATES and native['provider_payment_id'] == receipt
+    ):
+        raise SettlementConflict('MAX order is not available')
+    kwargs = {'database_path': path, 'check_order': verify, 'payment_permit': permit}
+    if order.product == 'credits':
+        await database.add_credits(
+            int(order.owner), native['credits'], payment_order_id=order.order_num,
+            provider_payment_id=receipt, **kwargs,
+        )
+    else:
+        await MAX_WRITERS[order.product](order.order_num, receipt, **kwargs)
 
 
 def _entitlement_event(reference):

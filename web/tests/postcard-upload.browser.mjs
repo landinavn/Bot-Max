@@ -47,14 +47,47 @@ async function grants(page) {
   for (const name of ["Обработка данных для черновика", "Обработка фотографии", "Условия создания открытки"]) {
     const row = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: new RegExp("^" + name + " ·") }) }).first();
     await row.locator("summary").click();
+    await row.locator(".account-consent-text").first().waitFor();
+    assert.match(await row.locator(".account-consent-text").first().textContent(), /Тестовый документ/);
     await button(row, "Подтвердить").click();
     await row.locator("summary").getByText(/подтверждено/).waitFor();
+    assert.equal(await row.evaluate(node => node.open), false);
   }
 }
 
 async function fit(page, width) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
     `editor overflow at ${width}px`);
+}
+
+async function previewAccessibility(page, width) {
+  const marker = page.getByLabel("Ваше пожелание");
+  await marker.focus();
+  const measured = await page.evaluate(() => {
+    const field = document.activeElement;
+    field.scrollIntoView({ block: "start" });
+    const target = field.getBoundingClientRect();
+    const header = document.querySelector(".header").getBoundingClientRect();
+    const preview = document.querySelector(".account-postcard-preview");
+    const paragraph = preview.querySelector("p");
+    const rgb = value => value.match(/[0-9.]+/g).slice(0, 3).map(channel => {
+      const c = Number(channel) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    const lum = value => rgb(value).reduce((sum, component, index) =>
+      sum + component * [0.2126, 0.7152, 0.0722][index], 0);
+    const colors = [lum(getComputedStyle(paragraph).color), lum(getComputedStyle(preview).backgroundColor)];
+    return { contrast: (Math.max(...colors) + 0.05) / (Math.min(...colors) + 0.05),
+      headerOverlap: header.bottom > target.top && header.top < target.bottom && header.bottom > 0,
+      font: parseFloat(getComputedStyle(field).fontSize),
+      consentTargets: [...document.querySelectorAll(".account-consent > summary")].map(summary =>
+        summary.getBoundingClientRect().height) };
+  });
+  assert.equal(measured.headerOverlap, false, "Focused editor field is covered by the top menu");
+  assert.ok(measured.contrast >= 4.5, "Postcard text contrast is below WCAG AA");
+  assert.ok(measured.consentTargets.length === 3 && measured.consentTargets.every(height => height >= 44));
+  if (width <= 767) assert.ok(measured.font >= 16);
+  console.log(`Viewport ${width}: contrast ${measured.contrast.toFixed(2)}:1, focus unobstructed`);
 }
 
 try {
@@ -80,7 +113,8 @@ try {
       await page.getByText("Доступные генерации:").getByText("1", { exact: true }).waitFor();
       credit = 1;
     }
-    await page.getByLabel("Оформление").selectOption(provider ? "winter" : "lights");
+    const themeChoice = provider ? "winter" : "lights";
+    await page.getByLabel("Оформление").selectOption(themeChoice);
     await button(page, "Создать черновик").click();
     await page.getByLabel("Чья фотография").selectOption("child");
     await page.getByText(/Для чужих фотографий/).waitFor();
@@ -126,6 +160,7 @@ try {
     await phrase.waitFor();
     assert.equal(await phrase.textContent(), wishes);
     assert.equal(await phrase.locator("b").count(), 0);
+    await previewAccessibility(page, width);
     await fit(page, width);
     if (width === 1440) await page.screenshot({ path: output + "/editor-desktop.png", fullPage: true });
     if (width === 390) await page.screenshot({ path: output + "/editor-mobile.png", fullPage: true });
@@ -145,7 +180,7 @@ try {
     await next.getByText("Открытка готова", { exact: true }).waitFor();
     await next.getByText("Доступные генерации:").getByText(String(credit - 1), { exact: true }).waitFor();
     await next.getByRole("link", { name: "Открыть «Мои работы»" }).click();
-    const theme = provider ? "Морозное утро" : "Тепло зимних огней";
+    const theme = themeChoice === "winter" ? "Морозное утро" : "Тепло зимних огней";
     await button(next, `Открыть работу «Новогодняя открытка · ${theme}»`).click();
     const work = next.locator("dialog img");
     await work.evaluate(photo => photo.decode());

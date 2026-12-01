@@ -678,3 +678,16 @@ async def test_previous_standard_prompt_is_retagged_only_on_requested_new_versio
     assert current['text']==dm.TEMPLATE.format(**details) and current['version']==1
     assert current['photo_path']==row['photo_path']
     worker.tts.generate_speech.assert_not_awaited()
+
+
+async def test_commercial_restart_reuses_saved_heygen_video_id(credit_db, setup_dm, monkeypatch):
+    monkeypatch.setenv('BOTMAX_COMMERCIAL_PRODUCTS', 'ded_moroz')
+    _, _, worker = setup_dm
+    row = await dm.begin(456)
+    await dm.update(row['id'], status='video_queued', video_id='existing_video_synth')
+    await worker.process(await dm.get(row['id']))
+    assert (await dm.get(row['id']))['status'] == 'polling'
+    worker.heygen.create_video.assert_not_awaited()
+    await worker.process(await dm.get(row['id']))
+    worker.heygen.video_status.assert_awaited_once_with('existing_video_synth')
+    worker.heygen.create_video.assert_not_awaited()

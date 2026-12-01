@@ -32,7 +32,8 @@ _generation = ContextVar('reviewed_postcard_generation', default=None)
 
 
 def enabled():
-    return os.environ.get('BOTMAX_SELECTIVE_RECOVERY', 'false').strip().lower() != 'false'
+    from commercial_recovery import active
+    return not active() and os.environ.get('BOTMAX_SELECTIVE_RECOVERY', 'false').strip().lower() != 'false'
 
 
 def _https(url):

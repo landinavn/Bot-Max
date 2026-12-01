@@ -132,6 +132,9 @@ def generation_policy(config,*sources):
     """Readonly rollback must never turn private input/derivatives public."""
     from emergency_hold import require_generation_open
     require_generation_open()
+    from commercial_recovery import require, scoped_product
+    if scoped_product():
+        require(scoped_product())
     private = _PRIVATE_DEPENDENCY.get() or any(is_private(s) for s in sources)
     if (not private_enabled(config) or getattr(config,'private_media_read_only',False)) and private:
         raise MediaError('Private media processing is paused; retained files remain readable')
@@ -154,6 +157,9 @@ def mutation_policy():
     from emergency_hold import require_operations_open
     from service_recovery import enabled as selective_recovery
     require_operations_open()
+    from commercial_recovery import require, scoped_product
+    if scoped_product():
+        require(scoped_product())
     if selective_recovery():
         raise MediaProviderBlocked('Provider route unavailable during selective recovery')
     if _PRIVATE_DEPENDENCY.get() or current_policy() is not None or os.environ.get('PRIVATE_MEDIA_ENABLED','false').strip().lower()=='true':
@@ -566,6 +572,9 @@ def provider_input(reference, provider):
     from emergency_hold import require_operations_open
     from service_recovery import enabled as selective_recovery
     require_operations_open()
+    from commercial_recovery import require, scoped_product
+    if scoped_product():
+        require(scoped_product())
     if selective_recovery():
         raise MediaProviderBlocked('Provider route unavailable during selective recovery')
     policy=current_policy()
@@ -576,13 +585,19 @@ def provider_input(reference, provider):
 
 def client_text(text):
     if not isinstance(text,str): return text
-    return re.sub(r'private-media:v1:[0-9a-f]{32}', 'файл доступен кнопкой ниже', text)
+    text = re.sub(r'private-media:v1:[0-9a-f]{32}', 'файл доступен кнопкой ниже', text)
+    from legacy_media import is_bucket_url
+    return re.sub(r'https?://[^\s<>"\']+', lambda match: (
+        'файл доступен в чате' if is_bucket_url(match[0]) else match[0]), text)
 
 
 def download_button(*, text, url):
     from maxapi.types import LinkButton, CallbackButton
     if is_private(url):
         return CallbackButton(text=text,payload='private_media_download:'+url[len(PREFIX):])
+    from legacy_media import is_bucket_url, download_payload
+    if is_bucket_url(url):
+        return CallbackButton(text=text, payload=download_payload(url))
     return LinkButton(text=text,url=url)
 
 
@@ -631,7 +646,10 @@ async def retain_image_url(url):
     import os
     from config import Config
     if not private_enabled(Config.from_env()):
-        if is_private(url):return url
+        from legacy_media import active, retain_input
+        if active() and not is_private(url):
+            generation_policy(Config.from_env())
+            return await retain_input(url)
         return url
     import asyncio
     import httpx
@@ -666,7 +684,9 @@ async def retain_photo_payload(payload):
     import os
     from config import Config
     if not private_enabled(Config.from_env()):
-        return payload.model_dump()
+        from legacy_media import active
+        if not active():
+            return payload.model_dump()
     return {'url':await retain_image_url(payload.url)}
 
 
@@ -774,7 +794,8 @@ def order_scope(getter_name):
             from config import BASE_DIR
             registry = Path(os.environ.get('PRIVATE_MEDIA_REGISTRY', str(BASE_DIR/'private_media.sqlite3')))
             from media_policy import configured,restore_operation
-            if not configured():
+            from commercial_recovery import active, product_scope
+            if not configured() and not active():
                 return await function(*args, **kwargs)
             config = Config.from_env()
             # Worker process(self, order_id) / deliver_photo_result(bot, order_id,...).
@@ -797,10 +818,13 @@ def order_scope(getter_name):
                 collect(await database.get_photo_results(identifier))
             order = row.get('order_id') or str(identifier)
             product={'get_audio_order':'song','get_musical_order':'musical_card','get_photo_order':'photosession','get_animation_job':'animation'}[getter_name]
+            if not configured():
+                with media_scope(Access(Owner('max',str(row['user_id'])), 'service', order)), product_scope(product):
+                    return await function(*args, **kwargs)
             policy=await restore_operation(product,row['user_id'],order,refs,parent=row.get('order_id'))
             assertions=await user_access(row['user_id'])
             access=Access(Owner('max',str(row['user_id'])), 'service', order,references=frozenset(refs),private_required=policy.mode=='private',entitlements=assertions.entitlements)
-            with policy_scope(policy),media_scope(access):
+            with policy_scope(policy),media_scope(access),product_scope(policy.product):
                 return await function(*args, **kwargs)
         return wrapped
     return decorate
@@ -817,7 +841,8 @@ def job_scope(kind):
             from config import Config, BASE_DIR
             registry = Path(os.environ.get('PRIVATE_MEDIA_REGISTRY', str(BASE_DIR/'private_media.sqlite3')))
             from media_policy import configured,restore_operation
-            if not configured():
+            from commercial_recovery import active, product_scope
+            if not configured() and not active():
                 return await function(*args, **kwargs)
             value = args[1]
             identifier = value['id'] if isinstance(value,dict) else value
@@ -844,10 +869,14 @@ def job_scope(kind):
                     except (ValueError,TypeError): pass
             collect(dict(row))
             operation=kind+':'+str(identifier)
-            policy=await restore_operation('multstudio' if kind=='studio' else 'ded_moroz',owner,operation,refs,parent=row.get('payment_order_id'))
+            product = 'multstudio' if kind == 'studio' else 'ded_moroz'
+            if not configured():
+                with media_scope(Access(Owner('max',str(owner)), 'service', operation)), product_scope(product):
+                    return await function(*args, **kwargs)
+            policy=await restore_operation(product,owner,operation,refs,parent=row.get('payment_order_id'))
             assertions=await user_access(owner)
             access=Access(Owner('max',str(owner)), 'service', operation, references=frozenset(refs),private_required=policy.mode=='private',entitlements=assertions.entitlements)
-            with policy_scope(policy),media_scope(access):
+            with policy_scope(policy),media_scope(access),product_scope(policy.product):
                 return await function(*args, **kwargs)
         return wrapped
     return decorate

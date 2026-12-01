@@ -16,6 +16,11 @@ async def configure(bot, dispatcher, config):
     if not settings.enabled:
         return None
     await repository.init()
+    from commercial_recovery import active
+    if active():
+        assets = Assets(settings.root,config)
+        dispatcher.include_routers(create_router(config.admin_user_id,settings,assets))
+        return Worker(bot,config.admin_user_id,settings,Providers(settings,config,assets),assets)
     project = await seed(config.admin_user_id)
     from .episode_two import prepare, prepare_jobs
     try:

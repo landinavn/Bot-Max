@@ -15,6 +15,7 @@ from uuid import uuid4
 import httpx
 
 from config import Config
+import legacy_media
 from image_service import _storage_client
 
 logger = get_logger(__name__)
@@ -66,6 +67,9 @@ async def _download(http, url: str, path: Path, limit: int):
         from private_media import stream_to_path
         await stream_to_path(url,path,limit=limit)
         return
+    if legacy_media.is_bucket_url(url):
+        await legacy_media.stream(url, path, limit=limit)
+        return
     parsed = urlsplit(url)
     if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
         raise MediaServiceError('Для склейки нужны HTTPS-ссылки видео и аудио.')
@@ -90,6 +94,9 @@ def _upload_video(client, settings, path: Path) -> str:
         return store_path(settings,path,'video/mp4',purpose='video-output')
     key = f'videos/{uuid4().hex}.mp4'
     with path.open('rb') as stream:
+        if legacy_media.active():
+            legacy_media.put_owned(client, settings, key, body=stream, mime='video/mp4', size=path.stat().st_size)
+            return legacy_media.locator(settings, key)
         client.put_object(Bucket=settings.storage_bucket, Key=key, Body=stream, ContentType='video/mp4',
                           ContentDisposition='inline; filename="musical-card.mp4"')
     base = settings.storage_public_base_url or f"https://storage.yandexcloud.net/{quote(settings.storage_bucket, safe='')}"
@@ -160,6 +167,32 @@ async def create_musical_video(image_url: str, audio_url: str, *, animated_video
             return result
     finally:
         await asyncio.to_thread(client.close)
+
+
+async def archive_video(video_url):
+    """Retain an already generated video before attempting its MAX delivery."""
+    if not legacy_media.active() or legacy_media.is_bucket_url(video_url):
+        return video_url
+    from private_media import is_private
+    if is_private(video_url):
+        return video_url
+    settings = Config.from_env()
+    with tempfile.TemporaryDirectory(prefix='legacy-video-archive-') as directory:
+        path = Path(directory) / 'result.mp4'
+        async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
+            await _download(http, video_url, path, 128 * 1024 * 1024)
+        if not (await asyncio.to_thread(_has_mp4_header, path)):
+            raise MediaServiceError('Провайдер вернул файл в неподдерживаемом формате.')
+        client = await asyncio.to_thread(_storage_client, settings)
+        try:
+            return await asyncio.to_thread(_upload_video, client, settings, path)
+        finally:
+            await asyncio.to_thread(client.close)
+
+
+def _has_mp4_header(path):
+    with path.open('rb') as stream:
+        return stream.read(8)[4:] == b'ftyp'
 
 
 async def upload_video_for_max(bot, video_url: str):

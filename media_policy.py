@@ -188,6 +188,11 @@ def checkout_policy(product,*,user='user_id',operation='order_id',getter=None):
         async def wrapped(*args,**kwargs):
             from emergency_hold import require_operations_open
             require_operations_open()
+            import commercial_recovery as recovery
+            if product:
+                recovery.require(product)
+            else:
+                recovery.require_credits()
             from service_recovery import enabled as selective_recovery, require_invoice
             if selective_recovery():
                 args_by_name = signature.bind(*args, **kwargs).arguments
@@ -257,6 +262,13 @@ def invoice_guard(function):
     async def wrapped(*args,**kwargs):
         from emergency_hold import require_operations_open
         require_operations_open()
+        import commercial_recovery as recovery
+        if recovery.active():
+            value = signature.bind(*args, **kwargs).arguments.get('order_id')
+            if value is None:
+                recovery.require_credits()
+            else:
+                recovery.require_invoice(value)
         from service_recovery import enabled as selective_recovery, require_invoice
         if selective_recovery():
             args_by_name = signature.bind(*args, **kwargs).arguments
@@ -283,7 +295,10 @@ def generation_scope(product):
     def decorate(function):
         @functools.wraps(function)
         async def wrapped(*args,**kwargs):
-            if not configured() or current_policy() is not None:return await function(*args,**kwargs)
+            import commercial_recovery as recovery
+            selected = current_policy()
+            recovery.require(recovery.scoped_product() or product)
+            if not configured() or selected is not None:return await function(*args,**kwargs)
             import hashlib,json
             from private_media import current_access,MediaAccessDenied
             actor=current_access()

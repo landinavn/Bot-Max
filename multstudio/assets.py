@@ -103,6 +103,19 @@ class Assets:
             checksum=await asyncio.to_thread(self.checksum,temporary)
             await asyncio.to_thread(self.commit_file,temporary,path,checksum)
             return relative,checksum
+        from legacy_media import is_bucket_url, stream
+        if is_bucket_url(url):
+            relative = self.filename(suffix, job_id, name)
+            path = self.path(relative)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = path.with_name('.legacy-' + uuid4().hex)
+            try:
+                await stream(url, temporary, limit=limit, kind='image' if accept and accept.startswith('image/') else None)
+                checksum = await asyncio.to_thread(self.checksum, temporary)
+                await asyncio.to_thread(self.commit_file, temporary, path, checksum)
+                return relative, checksum
+            finally:
+                temporary.unlink(missing_ok=True)
         await public_url(url)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700 if private_enabled(self.config) else 0o777)
         relative = self.filename(suffix,job_id,name)
@@ -148,14 +161,21 @@ class Assets:
             from private_media import store_path,transfer_slot
             mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
             async with transfer_slot():return await asyncio.to_thread(store_path,config,path,mime,purpose='studio-output')
-        if not config.storage_bucket or not config.storage_public_base_url:
+        from legacy_media import active, locator
+        if not config.storage_bucket or (not active() and not config.storage_public_base_url):
             raise ValueError('Настройте существующее Object Storage для файлов студии.')
         key = self.object_key(relative)
         image_url = self.canonical_image_url(key) if path.suffix.lower() in ('.png','.jpg','.jpeg','.webp') else None
         def upload():
-            client = _storage_client(config)
+            from contextlib import closing
+            from legacy_media import active, put_owned
             content_type=mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
-            if image_url:
+            client = _storage_client(config)
+            if active():
+                with closing(client), path.open('rb') as source:
+                    put_owned(client, config, key, body=source, mime=content_type, size=path.stat().st_size,
+                              checksum=self.checksum(path))
+            elif image_url:
                 client.put_object(Bucket=config.storage_bucket,Key=key,Body=path.read_bytes(),ContentType=content_type)
             else:
                 with path.open('rb') as source:
@@ -163,10 +183,15 @@ class Assets:
         await asyncio.to_thread(upload)
         if image_url:
             return image_url
+        if active():
+            return locator(config, key)
         return config.storage_public_base_url.rstrip('/') + '/' + quote(key, safe='/')
 
     def object_key(self, relative):
         relative=self.path(relative).relative_to(self.root).as_posix()
+        from legacy_media import active
+        if active():
+            return 'studio/recovery/' + relative
         if re.match(r'^[a-f0-9]{32}/',relative):
             return 'studio/'+relative
         return relative if relative.startswith('studio/') else 'multstudio/'+relative
@@ -297,8 +322,12 @@ class Assets:
         key=self.object_key(asset['path'])
         from private_media import is_private
         private = is_private(asset.get('public_url'))
-        verified=private or not image or (metadata.get('published_key')==key and metadata.get('published_sha256')==asset['sha256']
-                              and asset.get('public_url')==self.canonical_image_url(key))
+        from legacy_media import active
+        if active() and not private:
+            verified = metadata.get('published_key') == key and metadata.get('published_sha256') == asset['sha256']
+        else:
+            verified=private or not image or (metadata.get('published_key')==key and metadata.get('published_sha256')==asset['sha256']
+                                  and asset.get('public_url')==self.canonical_image_url(key))
         if not force and asset.get('public_url') and verified:
             return asset['public_url']
         url = await self.publish(asset['path'])

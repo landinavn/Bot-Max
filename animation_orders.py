@@ -61,6 +61,24 @@ class PaidAnimationWorker:
                 if not _is_https_url(result):
                     raise ValueError('Kling не вернул HTTPS-ссылку на видео.')
                 await asyncio.shield(update_animation_job(job_id,video_url=result,status='ready'))
+            from commercial_recovery import active
+            if active():
+                import httpx
+                from media_service import archive_video
+                try:
+                    saved = await archive_video(result)
+                except httpx.HTTPStatusError as error:
+                    current = await get_animation_job(job_id)
+                    if error.response.status_code not in (403, 404) or not current['task_id']:
+                        raise
+                    result = await self.poller(current['task_id'])
+                    if not _is_https_url(result):
+                        raise ValueError('Kling не вернул новую ссылку на готовый результат.')
+                    await asyncio.shield(update_animation_job(job_id,video_url=result,status='ready'))
+                    saved = await archive_video(result)
+                if saved != result:
+                    result = saved
+                    await asyncio.shield(update_animation_job(job_id,video_url=result,status='ready'))
             video=await self.uploader(self.bot,result)
             keyboard=completed_keyboard(InlineKeyboardBuilder().row(download_button(text='⬇️ Скачать видео',url=result)).row(
                 CallbackButton(text='📷 Ещё фотография',payload='animation_resume:'+job['order_id'])))

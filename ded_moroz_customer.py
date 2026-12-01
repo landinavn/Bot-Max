@@ -22,7 +22,8 @@ def result_keyboard(row,bot_link):
     from ded_moroz_family import is_family
     b.row(CallbackButton(text='🎅 Сделать ещё',payload='cat_ded_moroz_family' if is_family(row['details']) else 'dm_another'))
     b.row(CallbackButton(text='📱 Версия для телефона',payload='dm_mobile:'+row['id']))
-    if row.get('output_url'):b.row(LinkButton(text='⬇️ Скачать видео',url=row['output_url']))
+    from private_media import download_button
+    if row.get('output_url'):b.row(download_button(text='⬇️ Скачать видео', url=row['output_url']))
     b.row(CallbackButton(text='🔗 Поделиться',payload='dm_share:'+row['id']))
     b.row(CallbackButton(text='✍️ Написать отзыв',payload='dm_review:'+row['id']))
     return completed_keyboard(b)
@@ -57,7 +58,12 @@ async def last_result(event,admin,config,*,order_id=None):
     if not row or not await sales.allowed(row,admin):
         await tell(event,'У вас пока нет готового поздравления.');return
     assets=Assets(Settings.from_config(config).root,config)
-    video=await event.bot.upload_media(InputMedia(path=str(assets.path(row['output_path'])),type=UploadType.VIDEO))
+    from legacy_media import is_bucket_url
+    if is_bucket_url(row.get('output_url')) and (not row.get('output_path') or not assets.path(row['output_path']).is_file()):
+        from media_service import upload_video_for_max
+        video = await upload_video_for_max(event.bot, row['output_url'])
+    else:
+        video = await event.bot.upload_media(InputMedia(path=str(assets.path(row['output_path'])),type=UploadType.VIDEO))
     if getattr(video,'type',None)!='video':raise RuntimeError('MAX не вернул видео.')
     await tell(event,'🎅 Ваше готовое поздравление. Можно скачать оригинал или получить компактную версию для телефона.',attachments=[video,result_keyboard(row,config.bot_link)])
 
@@ -120,33 +126,36 @@ async def process_auxiliary(worker):
     for item in jobs:
         row=await get(item['order_id'])
         if not row or row['status']!='done' or not await sales.allowed(row,worker.admin):continue
+        from private_media import Access, Owner, media_scope
         try:
-            if item['source_path']!=row['output_path']:
+            with media_scope(Access(Owner('max', str(row['user_id'])), 'service', 'ded_moroz:' + row['id'])):
+                if item['source_path']!=row['output_path']:
+                    async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
+                        await db.execute("UPDATE ded_moroz_mobile_jobs SET status='queued',source_path=?,path=NULL,url=NULL WHERE order_id=?",(row['output_path'],row['id']));await db.commit()
+                    continue
+                if item['status']=='queued':
+                    target=worker.assets.path(row['id']+'/mobile-'+uuid4().hex+'.mp4')
+                    await compact_video(worker.assets.path(item['source_path']),target)
+                    item['path']=target.relative_to(worker.assets.root).as_posix();item['status']='publish'
+                    async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
+                        await db.execute("UPDATE ded_moroz_mobile_jobs SET path=?,status='publish' WHERE order_id=?",(item['path'],row['id']));await db.commit()
+                if item['status']=='publish':
+                    item['url']=await worker.assets.publish(item['path'])
+                    async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
+                        await db.execute("UPDATE ded_moroz_mobile_jobs SET url=?,status='done' WHERE order_id=?",(item['url'],row['id']));await db.commit()
+                token_key=('mobile',row['id'],item['path'])
+                video=worker.uploads.get(token_key)
+                if video is None:
+                    video=await worker.bot.upload_media(InputMedia(path=str(worker.assets.path(item['path'])),type=UploadType.VIDEO))
+                    if getattr(video,'type',None)!='video':raise RuntimeError('MAX вернул другой тип вложения.')
+                    worker.uploads[token_key]=video
+                from private_media import download_button
+                b=InlineKeyboardBuilder().row(download_button(text='⬇️ Скачать компактное видео', url=item['url']))
+                sent=await worker.bot.send_message(user_id=row['user_id'],text='📱 Компактная версия готова! На iPhone откройте видео → «Поделиться» → «Сохранить видео». Если сначала сохранили в «Файлы», откройте MP4 там и повторите эти действия.',attachments=[video,completed_keyboard(b)])
+                if sent is None:raise RuntimeError('MAX не подтвердил компактное видео.')
                 async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
-                    await db.execute("UPDATE ded_moroz_mobile_jobs SET status='queued',source_path=?,path=NULL,url=NULL WHERE order_id=?",(row['output_path'],row['id']));await db.commit()
-                continue
-            if item['status']=='queued':
-                target=worker.assets.path(row['id']+'/mobile-'+uuid4().hex+'.mp4')
-                await compact_video(worker.assets.path(item['source_path']),target)
-                item['path']=target.relative_to(worker.assets.root).as_posix();item['status']='publish'
-                async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
-                    await db.execute("UPDATE ded_moroz_mobile_jobs SET path=?,status='publish' WHERE order_id=?",(item['path'],row['id']));await db.commit()
-            if item['status']=='publish':
-                item['url']=await worker.assets.publish(item['path'])
-                async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
-                    await db.execute("UPDATE ded_moroz_mobile_jobs SET url=?,status='done' WHERE order_id=?",(item['url'],row['id']));await db.commit()
-            token_key=('mobile',row['id'],item['path'])
-            video=worker.uploads.get(token_key)
-            if video is None:
-                video=await worker.bot.upload_media(InputMedia(path=str(worker.assets.path(item['path'])),type=UploadType.VIDEO))
-                if getattr(video,'type',None)!='video':raise RuntimeError('MAX вернул другой тип вложения.')
-                worker.uploads[token_key]=video
-            b=InlineKeyboardBuilder().row(LinkButton(text='⬇️ Скачать компактное видео',url=item['url']))
-            sent=await worker.bot.send_message(user_id=row['user_id'],text='📱 Компактная версия готова! На iPhone откройте видео → «Поделиться» → «Сохранить видео». Если сначала сохранили в «Файлы», откройте MP4 там и повторите эти действия.',attachments=[video,completed_keyboard(b)])
-            if sent is None:raise RuntimeError('MAX не подтвердил компактное видео.')
-            async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
-                await db.execute('UPDATE ded_moroz_mobile_jobs SET notified=1 WHERE order_id=?',(row['id'],));await db.commit()
-            worker.uploads.pop(token_key,None)
+                    await db.execute('UPDATE ded_moroz_mobile_jobs SET notified=1 WHERE order_id=?',(row['id'],));await db.commit()
+                worker.uploads.pop(token_key,None)
         except Exception as exc:
             logger.exception('Не удалось подготовить/отправить компактное поздравление %s',row['id'])
             async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:

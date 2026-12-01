@@ -9,6 +9,7 @@ from maxapi.context import MemoryContext
 from maxapi.context.isolation import SimpleEventIsolation
 
 from config import Config
+import commercial_recovery as recovery
 from max_client import MaxAPIConnector, create_max_bot
 from database import init_db
 from emergency_hold import EmergencyHoldMiddleware, held
@@ -42,6 +43,12 @@ def configure_logging() -> None:
 async def main() -> None:
     configure_logging()
     config = Config.from_env()
+    try:
+        recovery.validate(config)
+    except ValueError as error:
+        import os
+        os.environ[recovery.SETTING] = ''
+        logger.event('preflight_failed', level=logging.ERROR, product='max', error=error)
     emergency_hold = held()
     pause_workers = emergency_hold or selective_recovery()
     await init_db()
@@ -63,9 +70,10 @@ async def main() -> None:
         dispatcher.register_outer_middleware(EmergencyHoldMiddleware(config))
         dispatcher.register_outer_middleware(ServiceRecoveryMiddleware(config))
         dispatcher.register_outer_middleware(MediaScopeMiddleware())
+        dispatcher.register_outer_middleware(recovery.CommercialMiddleware())
         studio_worker = None
         try:
-            if not pause_workers:
+            if not pause_workers and recovery.allowed('multstudio'):
                 studio_worker = await configure_studio(bot, dispatcher, config)
         except Exception as exc:
             logger.warning('Мультстудия отключена из-за ошибки настройки (%s); основной бот продолжает работу.', type(exc).__name__)
@@ -83,7 +91,7 @@ async def main() -> None:
         musical_worker = PaidMusicalWorker(bot, bot_link=config.bot_link,admin_user_id=config.admin_user_id)
         audio_worker = PaidAudioWorker(bot, payments=payments, admin_user_id=config.admin_user_id)
         try:
-            if not pause_workers and config.admin_user_id is not None:
+            if not pause_workers and recovery.allowed('ded_moroz') and config.admin_user_id is not None:
                 from ded_moroz import Worker as DedMorozWorker
                 dm_task = asyncio.create_task(DedMorozWorker(bot,config.admin_user_id,config).run())
             if studio_worker is not None:
@@ -91,17 +99,23 @@ async def main() -> None:
             if payments is not None:
                 webhook_runner = await start_webhook_server(
                     payments, config.webhook_host, config.webhook_port,
-                    audio_worker=None if pause_workers else audio_worker,
-                    musical_worker=None if pause_workers else musical_worker,
+                    audio_worker=audio_worker if not pause_workers and recovery.allowed('song') else None,
+                    musical_worker=musical_worker if not pause_workers and recovery.allowed('musical_card') else None,
                 )
             elif not pause_workers:
-                audio_task = asyncio.create_task(audio_worker.run())
-                musical_task = asyncio.create_task(musical_worker.run())
+                if recovery.allowed('song'):
+                    audio_task = asyncio.create_task(audio_worker.run())
+                if recovery.allowed('musical_card'):
+                    musical_task = asyncio.create_task(musical_worker.run())
             if not pause_workers:
-                cartoon_task = asyncio.create_task(PaidCartoonWorker(bot).run())
-                photo_task = asyncio.create_task(PaidPhotoWorker(bot, admin_user_id=config.admin_user_id).run())
-                promo_task = asyncio.create_task(PromoOfferWorker(bot,admin_user_id=config.admin_user_id).run())
-                animation_task = asyncio.create_task(PaidAnimationWorker(bot,admin_user_id=config.admin_user_id).run())
+                if recovery.allowed('cartoon'):
+                    cartoon_task = asyncio.create_task(PaidCartoonWorker(bot).run())
+                if recovery.allowed('photosession'):
+                    photo_task = asyncio.create_task(PaidPhotoWorker(bot, admin_user_id=config.admin_user_id).run())
+                if recovery.credits_available() or recovery.products():
+                    promo_task = asyncio.create_task(PromoOfferWorker(bot,admin_user_id=config.admin_user_id).run())
+                if recovery.allowed('animation'):
+                    animation_task = asyncio.create_task(PaidAnimationWorker(bot,admin_user_id=config.admin_user_id).run())
             payment_incident_task = asyncio.create_task(PaymentIncidentWorker(bot, admin_user_id=config.admin_user_id).run())
             logger.info("Запуск получения обновлений MAX.")
             await dispatcher.start_polling(bot)

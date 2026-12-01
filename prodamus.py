@@ -4,6 +4,7 @@
 prodamus-integration-expert/references (payform-protocol.md, hmac.md).
 """
 from safe_logging import get_logger
+from emergency_hold import require_operations_open
 from media_policy import invoice_guard,guard_invoice_order
 
 import hashlib
@@ -238,6 +239,7 @@ class ProdamusPayments:
         return await self._request_payment_link(data)
 
     async def create_promo1111_payment_link(self,user_id,code):
+        require_operations_open()
         from promo1111 import create_order, save_link, open_now, EXPIRED
         order=await create_order(user_id,code)
         if order['payment_link']:
@@ -257,6 +259,7 @@ class ProdamusPayments:
         return link
 
     async def _request_payment_link(self, data: dict) -> str:
+        require_operations_open()
         await guard_invoice_order(data.get('order_id'),int(data['_param_user_id']) if data.get('_param_user_id') else None)
         query = urlencode(flatten_fields(data), quote_via=quote)
         # Не повторяем запрос автоматически: Prodamus мог создать ссылку до таймаута.

@@ -130,6 +130,8 @@ def require_song_scope(config):
 
 def generation_policy(config,*sources):
     """Readonly rollback must never turn private input/derivatives public."""
+    from emergency_hold import require_generation_open
+    require_generation_open()
     private = _PRIVATE_DEPENDENCY.get() or any(is_private(s) for s in sources)
     if (not private_enabled(config) or getattr(config,'private_media_read_only',False)) and private:
         raise MediaError('Private media processing is paused; retained files remain readable')
@@ -149,6 +151,8 @@ def generation_policy(config,*sources):
 def mutation_policy():
     """Guard direct text/ASR POSTs without changing the legacy configuration path."""
     import os
+    from emergency_hold import require_operations_open
+    require_operations_open()
     if _PRIVATE_DEPENDENCY.get() or current_policy() is not None or os.environ.get('PRIVATE_MEDIA_ENABLED','false').strip().lower()=='true':
         from config import Config
         generation_policy(Config.from_env())
@@ -556,6 +560,8 @@ class PrivateMedia:
 def provider_input(reference, provider):
     """URL-only vendor fetch/expiry contracts are not proven by this repository."""
     import os
+    from emergency_hold import require_operations_open
+    require_operations_open()
     policy=current_policy()
     if _PRIVATE_DEPENDENCY.get() or is_private(reference) or (policy.mode=='private' if policy else os.environ.get('PRIVATE_MEDIA_ENABLED','false').strip().lower() == 'true'):
         raise MediaProviderBlocked('Private URL input is not approved for this provider')

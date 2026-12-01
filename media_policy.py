@@ -186,6 +186,8 @@ def checkout_policy(product,*,user='user_id',operation='order_id',getter=None):
         signature=inspect.signature(function)
         @functools.wraps(function)
         async def wrapped(*args,**kwargs):
+            from emergency_hold import require_operations_open
+            require_operations_open()
             if not configured():return await function(*args,**kwargs)
             values=signature.bind(*args,**kwargs).arguments
             uid=values[user];key=values.get(operation)
@@ -249,6 +251,8 @@ def invoice_guard(function):
     signature=inspect.signature(function)
     @functools.wraps(function)
     async def wrapped(*args,**kwargs):
+        from emergency_hold import require_operations_open
+        require_operations_open()
         if configured():
             values=signature.bind(*args,**kwargs).arguments
             key=values.get('order_id')

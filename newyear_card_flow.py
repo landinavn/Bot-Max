@@ -13,6 +13,7 @@ from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
 import database
 from legacy_image_storage import owned_delivery, uses_attachment
+from legacy_media import is_bucket_url
 from image_service import (
     GenerationLimitError,
     GenerationNotConfigured,
@@ -26,7 +27,6 @@ from newyear_cards import (
     FAILED_EVENT,
     MAX_PEOPLE,
     MAX_REFERENCES,
-    OPEN_EVENT,
     REGENERATE_EVENT,
     START_EVENT,
     TEMPLATES,
@@ -39,7 +39,6 @@ from safe_logging import get_logger
 
 
 logger = get_logger(__name__)
-OPEN_PAYLOAD = OPEN_EVENT
 TEMPLATE_PAYLOAD = "newyear_template:"
 ACTION_PAYLOAD = "newyear_action:"
 AGE_PAYLOAD = "newyear_age:"
@@ -59,7 +58,6 @@ GENERATION_ERRORS = {
 
 
 class NewYearCardStates(StatesGroup):
-    menu = State()
     photos = State()
     count = State()
     age = State()
@@ -85,8 +83,25 @@ def _action(action, token):
     return f"{ACTION_PAYLOAD}{action}:{token}"
 
 
+async def checkout_continuation(context):
+    """Reuse the selected draft after the standard package checkout."""
+    if context is None:
+        return None
+    data = await context.get_data()
+    if not data.get("newyear_waiting_payment") or not data.get("newyear_action"):
+        return None
+    state = await context.get_state()
+    if state == NewYearCardStates.ready:
+        action = "retry"
+    elif state == NewYearCardStates.delivered:
+        action = "repeat"
+    else:
+        return None
+    return ("Продолжить открытку", _action(action, data["newyear_action"]))
+
+
 def register_newyear_cards(
-    router, *, reply, navigation, purchase, generation_locks, admin_user_id, generator, upload_image,
+    router, *, reply, navigation, purchase, photo_request, generation_locks, admin_user_id, generator, upload_image,
     on_generation: Callable[[int], Awaitable[None]],
 ):
     async def metric(user_id, event, data=None, group=None, *, error=None):
@@ -97,30 +112,7 @@ def register_newyear_cards(
             logger.event("request_failed", product="postcards", error=exc)
 
     def back():
-        return ("⬅️ К шаблонам", OPEN_PAYLOAD)
-
-    async def show_templates(event):
-        buttons = tuple((scene.title, TEMPLATE_PAYLOAD + key) for key, scene in TEMPLATES.items())
-        await reply(event, "🎄 Новогодние открытки\n\nВыберите сюжет для себя или близких.",
-                    attachments=[navigation((*buttons, ("⬅️ Назад", "back_to_cards")))])
-
-    @router.message_callback(F.callback.payload == OPEN_PAYLOAD)
-    async def open_newyear_cards(event: MessageCallback, context: MemoryContext):
-        await event.ack(notification="Новогодние открытки")
-        user_id = event.get_ids()[1]
-        if not _dialog(event) or user_id is None:
-            if event.message is not None:
-                await reply(event, "Откройте личный чат с ботом для создания открытки.")
-            return
-        lock = generation_locks.setdefault(user_id, asyncio.Lock())
-        if lock.locked():
-            await reply(event, "Открытка уже создаётся. Пожалуйста, подождите.")
-            return
-        async with lock:
-            await context.clear()
-            await context.set_state(NewYearCardStates.menu)
-            await show_templates(event)
-            await metric(user_id, OPEN_EVENT)
+        return ("⬅️ К шаблонам", "sub_ny")
 
     @router.message_callback(F.callback.payload.in_({TEMPLATE_PAYLOAD + key for key in TEMPLATES}))
     async def choose_newyear_template(event: MessageCallback, context: MemoryContext):
@@ -148,11 +140,11 @@ def register_newyear_cards(
             except Exception as exc:
                 logger.event("request_failed", product="postcards", error=exc)
             await reply(
-                event, f"🎄 {TEMPLATES[template].title}\n\n"
-                f"Отправьте от 1 до {MAX_REFERENCES} фото изображениями. Можно прислать одно общее фото "
-                "или несколько отдельных. Лица участников должны быть хорошо видны. "
-                "Используйте фотографии, которыми вправе пользоваться.\n\n"
-                "Когда загрузите все фото, нажмите «Фото загружены». /cancel — отмена.",
+                event, photo_request(
+                    f"🎄 {TEMPLATES[template].title}\n\n"
+                    f"На открытке могут быть от 1 до {MAX_PEOPLE} человек. Подойдёт одно общее фото или несколько "
+                    f"отдельных. Можно загрузить до {MAX_REFERENCES} фотографий, которыми вы вправе пользоваться.\n\n"
+                    "Когда загрузите все фото, нажмите «Фото загружены». /cancel — отмена."),
                 attachments=[navigation((("Фото загружены", _action("photos", session)), back()))],
             )
 
@@ -174,7 +166,7 @@ def register_newyear_cards(
             if not incoming:
                 await reply(event, "Отправьте фотографии как изображения.")
                 return
-            photos = data["newyear_photos"]
+            photos = list(data["newyear_photos"])
             # MAX may redeliver the same message or attachment.
             seen = set(data.get("newyear_seen", ()))
             fingerprinted = {sha256(url.encode()).hexdigest(): url for url in incoming}
@@ -182,12 +174,21 @@ def register_newyear_cards(
             if len(photos) + len(pending) > MAX_REFERENCES:
                 await reply(event, f"Можно использовать до {MAX_REFERENCES} фото. Отправьте меньше или завершите загрузку.")
                 return
-            retained = [await retain_image_url(url) for url in pending.values()]
-            if (await context.get_data()).get("newyear_session") != data["newyear_session"]:
-                return
-            combined = [*photos, *retained]
-            await context.update_data(newyear_photos=combined, newyear_seen=sorted(seen.union(pending)))
-            await reply(event, f"Фото получено: {len(combined)} из {MAX_REFERENCES}.",
+            failed = False
+            for key, url in pending.items():
+                try:
+                    stored = await retain_image_url(url)
+                except Exception as exc:
+                    logger.event("request_failed", product="postcards", stage="newyear_photo", error=exc)
+                    failed = True
+                    break
+                if (await context.get_data()).get("newyear_session") != data["newyear_session"]:
+                    return
+                photos.append(stored)
+                seen.add(key)
+            await context.update_data(newyear_photos=photos, newyear_seen=sorted(seen))
+            notice = "Не удалось сохранить все фото. Отправьте недостающие фото ещё раз.\n" if failed else ""
+            await reply(event, notice + f"Фото получено: {len(photos)} из {MAX_REFERENCES}.",
                         attachments=[navigation((("Фото загружены", _action("photos", data["newyear_action"])), back()))])
 
     @router.message_created(NewYearCardStates.count)
@@ -233,14 +234,14 @@ def register_newyear_cards(
     async def deliver(event, context, data):
         url = data["newyear_result"]
         token = data["newyear_action"]
-        repeat = CallbackButton(text="Создать ещё вариант", payload=_action("repeat", token))
-        buttons = InlineKeyboardBuilder()
-        if uses_attachment(url):
-            buttons.row(repeat)
-        else:
-            buttons.row(download_button(text="Скачать", url=url), repeat)
-        keyboard = result_keyboard(buttons)
         try:
+            repeat = CallbackButton(text="Создать ещё вариант", payload=_action("repeat", token))
+            buttons = InlineKeyboardBuilder()
+            if not is_bucket_url(url) and uses_attachment(url):
+                buttons.row(repeat)
+            else:
+                buttons.row(download_button(text="Скачать", url=url), repeat)
+            keyboard = result_keyboard(buttons)
             with owned_delivery(url, event.get_ids()[1]):
                 image = await upload_image(event.bot, url)
             current = await context.get_data()
@@ -265,14 +266,15 @@ def register_newyear_cards(
         is_admin = admin_user_id is not None and user_id == admin_user_id
         if not is_admin and not image_balance(await database.get_user(user_id)):
             action = "repeat" if repeat and await context.get_state() == NewYearCardStates.delivered else "retry"
-            await context.update_data(newyear_caption=text)
+            await context.update_data(newyear_caption=text, newyear_waiting_payment=True)
             await reply(event, "Для этой открытки нужна одна генерация. Выберите пакет и затем продолжите.",
                         attachments=[await purchase(user_id), navigation(
                             (("Продолжить открытку", _action(action, data["newyear_action"])), back()))])
             return
         session = data["newyear_session"]
         token = _token()
-        data = await context.update_data(newyear_action=token, newyear_result=None, newyear_caption=text)
+        data = await context.update_data(newyear_action=token, newyear_result=None, newyear_caption=text,
+                                         newyear_waiting_payment=False)
         await context.set_state(NewYearCardStates.generating)
         if repeat:
             await metric(user_id, REGENERATE_EVENT, data, group)

@@ -87,6 +87,22 @@ def _approved_previous(key, identifier):
     return values.get(key) == identifier
 
 
+def _normalized_metadata(response):
+    """S3 user metadata names may be returned in a different case."""
+    raw = response.get('Metadata', {})
+    if not isinstance(raw, dict):
+        raise MediaAccessDenied('Invalid legacy metadata')
+    normalized = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            raise MediaAccessDenied('Invalid legacy metadata name')
+        name = key.lower()
+        if name in normalized and normalized[name] != value:
+            raise MediaAccessDenied('Conflicting legacy metadata')
+        normalized[name] = value
+    return normalized
+
+
 def put_owned(sdk, config, key, *, body, mime, size, checksum=None):
     identifier = owner()
     if not configured_bucket(config) or key.split('/', 1)[0] not in _ROOTS:
@@ -103,16 +119,18 @@ def put_owned(sdk, config, key, *, body, mime, size, checksum=None):
         if not checksum or status not in (None, 412, 500, 502, 503, 504):
             raise
     meta = sdk.head_object(Bucket=BUCKET, Key=key)
+    stored_metadata = _normalized_metadata(meta)
     if (meta.get('ContentLength') != size or meta.get('ContentType') != mime
-            or any(meta.get('Metadata', {}).get(name) != value for name, value in metadata.items())):
+            or any(stored_metadata.get(name) != value for name, value in metadata.items())):
         raise MediaError('Legacy upload could not be verified')
 
 
 def _stat(sdk, config, key, identifier):
     meta = sdk.head_object(Bucket=BUCKET, Key=key)
-    tag = meta.get('Metadata', {}).get('botmax-owner')
-    if tag is not None:
-        if not isinstance(tag, str) or not hmac.compare_digest(tag, _owner_tag(config, identifier, key)):
+    metadata = _normalized_metadata(meta)
+    if 'botmax-owner' in metadata:
+        tag = metadata['botmax-owner']
+        if not isinstance(tag, str) or not tag.isascii() or not hmac.compare_digest(tag, _owner_tag(config, identifier, key)):
             raise MediaAccessDenied('Legacy object belongs to a different owner')
     elif not _approved_previous(key, identifier):
         raise MediaAccessDenied('Historical object ownership requires review')

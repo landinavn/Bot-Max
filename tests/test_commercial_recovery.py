@@ -368,3 +368,26 @@ async def test_readonly_queue_and_provider_lookup_use_saved_id(live, credit_db, 
     read_status.assert_awaited_once_with('saved-task-id')
     assert queues(database.DATABASE_PATH)['song_task_saved'] == 1
     assert (await database.get_audio_order('audio-test'))['job_id'] == 'saved-task-id'
+
+
+@pytest.mark.parametrize('invalid', ['wrong_owner', 'conflicting_keys', 'empty_owner'])
+async def test_legacy_owner_metadata_does_not_fall_back_to_reviewed_on_invalid_tag(live, tmp_path, monkeypatch, invalid):
+    config, store = live
+    key = 'vision-boards/sample.png'
+    data = png_bytes()
+    with actor(102):
+        legacy_media.put_owned(store, config, key, body=BytesIO(data), mime='image/png', size=len(data))
+    stored = store.objects[key][2]['botmax-owner']
+    metadata = {'BotMax-Owner': stored}
+    if invalid == 'conflicting_keys':
+        metadata['botmax-owner'] = legacy_media._owner_tag(config, '101', key)
+    elif invalid == 'empty_owner':
+        metadata['BotMax-Owner'] = None
+    store.objects[key] = (data, 'image/png', metadata)
+    manifest = tmp_path / 'approved.json'
+    manifest.write_text('{"' + key + '": "101"}')
+    manifest.chmod(0o600)
+    monkeypatch.setenv('BOTMAX_LEGACY_REVIEWED_OBJECTS', str(manifest))
+    with actor(101), pytest.raises(MediaAccessDenied):
+        await legacy_media.read_image(legacy_media.locator(config, key), 10000)
+    assert store.reads == 0

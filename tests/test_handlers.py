@@ -2309,8 +2309,8 @@ async def test_vision_invitation_not_duplicated_after_share_retry(credit_db):
 
 CATEGORY_EXPECTATIONS = {
     "cat_vision": ([1], ["mode_vision", "back_to_main"]),
-    "cat_cards": ([28, 22, 25, 29, 27, 21], ["sub_ny", "sub_bday", "mode_mother", "sub_halloween", "sub_goodmorning", "mode_teacher", "mode_coach", handlers.OPEN_NEWYEAR_CARDS, "back_to_main"]),
-    "sub_ny": ([28, 22, 23, 24, 25], ["mode_ny", "mode_ny_family", "mode_ny_cozy", "mode_ny_fairytale", "mode_ny_elegant", handlers.OPEN_NEWYEAR_CARDS, "back_to_cards"]),
+    "cat_cards": ([28, 22, 25, 29, 27, 21], ["sub_ny", "sub_bday", "mode_mother", "sub_halloween", "sub_goodmorning", "mode_teacher", "mode_coach", "back_to_main"]),
+    "sub_ny": ([28, 22, 23, 24, 25], ["mode_ny", "mode_ny_family", "mode_ny_cozy", "mode_ny_fairytale", "mode_ny_elegant", "newyear_template:stage_stars", "newyear_template:luxury_tree", "newyear_template:grand_staircase", "back_to_cards"]),
     "sub_bday": ([29, 27, 21], ["mode_bday_young", "mode_bday_old", "mode_bday_old_elegant", "mode_modern_card", "back_to_cards"]),
     "sub_halloween": ([26], ["mode_halloween", "back_to_cards"]),
     "sub_goodmorning": ([20], ["mode_goodmorning", "back_to_cards"]),

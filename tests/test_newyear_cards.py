@@ -11,7 +11,7 @@ import pytest
 from maxapi.context import MemoryContext
 from maxapi.enums.update import UpdateType
 from maxapi.types import AttachmentUpload, PhotoAttachmentPayload
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 import database
 import handlers
@@ -31,6 +31,7 @@ from newyear_cards import (
     START_EVENT,
     SUCCESS_EVENT,
     TEMPLATES,
+    TEXT_ZONE_PERCENT,
     build_prompt,
     event_key,
     report,
@@ -83,13 +84,23 @@ async def message(router, context, handler, **kwargs):
     return event
 
 
-def payloads(event):
+def buttons(event):
     return [
-        button.payload for call in event.bot.send_message.await_args_list
+        button for call in event.bot.send_message.await_args_list
         for attachment in call.kwargs.get("attachments", [])
         if attachment.type == "inline_keyboard"
         for row in attachment.payload.buttons for button in row
-        if getattr(button, "payload", None)
+    ]
+
+
+def payloads(event):
+    return [button.payload for button in buttons(event) if getattr(button, "payload", None)]
+
+
+def assert_home(event):
+    assert [(button.text, button.payload) for button in buttons(event)
+            if getattr(button, "payload", None) in {"back_to_main", "sub_ny"}] == [
+        ("🏠 Главная страница", "back_to_main"),
     ]
 
 
@@ -103,14 +114,10 @@ async def selected(router, context, template=TEMPLATE, *, count=3, age="adult_or
     menu = await tap(router, context, "sub_ny")
     assert payloads(menu) == ['mode_ny', 'mode_ny_family', 'mode_ny_cozy', 'mode_ny_fairytale', 'mode_ny_elegant',
                               *(f"newyear_template:{key}" for key in TEMPLATES), "back_to_cards"]
-    picked = await tap(router, context, f"newyear_template:{template}")
-    notice = picked.bot.send_message.await_args.kwargs['text']
-    assert handlers.PHOTO_GUIDANCE in notice and 'от 1 до 6 человек' in notice
-    assert payloads(picked)[-1] == 'sub_ny'
-    done = payloads(picked)[0]
-    await tap(router, context, done)
-    assert await context.get_state() == NewYearCardStates.photos
-    await message(router, context, "collect_newyear_photos", photos=(FIRST,))
+    await tap(router, context, f"newyear_template:{template}")
+    first = await message(router, context, "collect_newyear_photos", photos=(FIRST,))
+    assert_home(first)
+    done = next(button.payload for button in buttons(first) if button.text == "Фото загружены")
     await message(router, context, "collect_newyear_photos", photos=(FIRST, SECOND))
     assert (await context.get_data())["newyear_photos"] == [FIRST, SECOND]
     assert set((await context.get_data())["newyear_seen"]) == {
@@ -122,8 +129,32 @@ async def selected(router, context, template=TEMPLATE, *, count=3, age="adult_or
     group = await message(router, context, "collect_newyear_group", text=str(count))
     age_action = next(p for p in payloads(group) if p.startswith(f"newyear_age:{age}:"))
     ready = await tap(router, context, age_action)
+    assert_home(group)
+    assert_home(ready)
+    assert "внизу открытки" in ready.bot.send_message.await_args.kwargs["text"]
     assert await context.get_state() == NewYearCardStates.ready
     return next(p for p in payloads(ready) if p.startswith("newyear_action:generate:"))
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+async def test_exact_photo_prompt_and_no_initial_keyboard(credit_db, template):
+    router = handlers.create_router()
+    context = MemoryContext(chat_id=321, user_id=USER)
+    picked = await tap(router, context, f"newyear_template:{template}")
+    picked.bot.send_message.assert_awaited_once()
+    request = picked.bot.send_message.await_args.kwargs
+    assert not request.get("attachments")
+    assert request["text"] == (
+        "На открытке могут быть от 1 до 6 человек. Подойдёт одно общее фото или несколько отдельных. "
+        "Можно загрузить до 6 фотографий. Затем напишите поздравление для открытки. /cancel — отмена.\n\n"
+        "📸 Отправьте четкое фото, где хорошо видно лицо (анфас, при дневном свете). "
+        "Вы можете загрузить как одного человека, так и целую семью! "
+        "Без темных очков и сильных теней — так нейросеть сохранит максимальное сходство!"
+    )
+    token = (await context.get_data())["newyear_action"]
+    stale = await tap(router, context, f"newyear_action:photos:{token}")
+    assert "Сначала отправьте хотя бы одно фото" in stale.bot.send_message.await_args.kwargs["text"]
+    assert await context.get_state() == NewYearCardStates.photos
 
 
 @pytest.mark.parametrize("count,age,expected", [
@@ -147,6 +178,15 @@ def test_each_scene_respects_identity_and_group(count, age, expected):
         assert "vertical 3:4" in prompt
         assert "white cloud, panel, banner" in prompt
         assert "natural, warm smiles" in prompt
+        assert "joy, delight or wonder" in prompt
+        assert "Do not copy the expression, head tilt or pose from the personal photographs." in prompt
+        assert "Keep heads mostly upright without pronounced tilt" in prompt
+        assert "Preserve their realistic age" in prompt
+        assert "natural body proportions" in prompt
+        assert f"bottom {TEXT_ZONE_PERCENT}% of the final crop" in prompt
+        assert "Keep the entire band free of people" in prompt
+        assert "central 86% of the image height" in prompt
+        assert "upper" not in prompt.lower()
 
 
 @pytest.mark.parametrize("count", [0, -1, 7, True, "2"])
@@ -186,11 +226,20 @@ async def test_reference_roles_reach_existing_image_transport_in_order(tmp_path,
     assert [item[0] for item in request["image"]] == ["identity-1.jpg", "identity-2.jpg", "christmas-style.png"]
     assert request["image"][-1] == ("christmas-style.png", style, "image/png")
     assert request["size"] == "1024x1536"
-    assert "magnificent glowing Christmas tree" in request["prompt"]
+    prompt = request["prompt"]
+    assert "Faithfully reproduce the glass Christmas tree" in prompt
+    assert "transparent faceted construction" in prompt
+    assert "crystalline decorations and warm golden illumination" in prompt
+    assert "Do not replace it with a fir" in prompt
+    assert "Center the glass tree directly behind the person or group" in prompt
+    assert "entire tree visible from tip to base in the final crop" in prompt
+    assert "Remove all presents and gift boxes" in prompt
+    assert "marble palace interior, composition, clothing and lighting" in prompt
+    assert "off-center" not in prompt and "a few gift boxes" not in prompt
     assert "С Новым годом!" not in request["prompt"]
 
 
-async def test_prompt_only_fallback_and_exact_crop(monkeypatch, tmp_path):
+async def test_prompt_only_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(__import__("newyear_cards"), "REFERENCE_DIRECTORY", tmp_path)
     monkeypatch.delenv("NEWYEAR_CARD_REFERENCES_DIR", raising=False)
     store = AsyncMock(return_value=[RESULT])
@@ -201,13 +250,64 @@ async def test_prompt_only_fallback_and_exact_crop(monkeypatch, tmp_path):
     assert request["local_style_reference"] is None
     assert request["postcard_text"] is None
     assert "No separate style image is supplied" in request["prompt_override"]
-    cropped = image_service._crop_newyear_card(photo_bytes("black", (300, 450)))
+
+
+@pytest.mark.parametrize("bottom,top,foreground,outline", [
+    ("#f0e2cd", "#362a40", (44, 62, 80), (255, 255, 255)),
+    ("#362a40", "#f0e2cd", (255, 255, 255), (0, 0, 0)),
+])
+def test_greeting_fits_bottom_of_final_crop_with_colored_emoji(bottom, top, foreground, outline):
+    source = Image.new("RGB", (480, 720), bottom)
+    draw = ImageDraw.Draw(source)
+    draw.rectangle((0, 0, 479, 510), fill=top)
+    # Synthetic stand-ins for the tree tip, people and tree base within the prompt's safe frame.
+    landmarks = ((239, 51), (145, 240), (239, 510))
+    for point in landmarks:
+        draw.point(point, fill="gold")
+    buffer = BytesIO()
+    source.save(buffer, "PNG")
+    cropped = image_service._crop_newyear_card(buffer.getvalue())
+    long_text = ("Пусть новый год принесёт радость, уют и долгие вечера с близкими! 💙\n"
+                 "Мечтайте, смейтесь, вдохновляйтесь и берегите друг друга. ✨\n" + "Ура" * 30)
+    long_text = long_text[:image_service.MAX_CARD_TEXT_LENGTH]
+    assert len(long_text) == 200
     with Image.open(BytesIO(cropped)) as clean:
-        assert clean.size == (300, 400)
-        with Image.open(BytesIO(image_service.add_text_to_image(cropped, "С Новым годом!", mode="newyear_card"))) as decorated:
-            diff = ImageChops.difference(clean, decorated).getbbox()
-            assert diff is not None
-            assert diff[3] < clean.height * 0.25
+        assert clean.size == (480, 640)
+        zone_top = clean.height - clean.height * TEXT_ZONE_PERCENT // 100
+        assert all(clean.getpixel((x, y - 40)) == (255, 215, 0) for x, y in landmarks)
+        blue_pixels = []
+        for text in ("С Новым годом! 💙", long_text):
+            rendered = image_service.add_text_to_image(cropped, text, mode="newyear_card")
+            with Image.open(BytesIO(rendered)) as decorated:
+                assert decorated.size == clean.size
+                box = ImageChops.difference(clean, decorated).getbbox()
+                assert box is not None
+                assert box[1] >= zone_top
+                assert 0.02 <= (clean.height - box[3]) / clean.height <= 0.03
+                assert box[0] >= clean.width * 0.05 and box[2] <= clean.width * 0.95
+                region = decorated.crop(box)
+                colors = {color: count for count, color in region.getcolors(maxcolors=region.width * region.height)}
+                assert foreground in colors
+                assert outline in colors
+                blue_pixels.append(sum(count for (r, g, b), count in colors.items()
+                                       if b > 180 and r < 70 and 80 < g < 180))
+        assert blue_pixels[0] > blue_pixels[1] > 0
+
+
+async def test_rejected_photo_does_not_offer_completion_until_replaced(credit_db):
+    await database.add_credits(USER, 1)
+    generator = AsyncMock(side_effect=image_service.ImageModerationError("synthetic"))
+    router = handlers.create_router(newyear_card_generator=generator)
+    context = MemoryContext(chat_id=321, user_id=USER)
+    start = await selected(router, context)
+    failure = await tap(router, context, start)
+    assert await context.get_state() == NewYearCardStates.photos
+    assert (await context.get_data())["newyear_photos"] == []
+    assert payloads(failure) == ["back_to_main"]
+    assert_home(failure)
+    assert (await database.get_user(USER))["balance"] == 1
+    replacement = await message(router, context, "collect_newyear_photos", photos=(FIRST,))
+    assert any(button.text == "Фото загружены" for button in buttons(replacement))
 
 
 async def test_router_launch_retry_and_repeat_use_exact_credit_counts(credit_db, monkeypatch):
@@ -226,6 +326,7 @@ async def test_router_launch_retry_and_repeat_use_exact_credit_counts(credit_db,
     failure = await tap(router, context, start)
     assert (await database.get_user(USER))["balance"] == 2
     assert await context.get_state() == NewYearCardStates.ready
+    assert_home(failure)
     retry = next(p for p in payloads(failure) if ":retry:" in p)
     await tap(router, context, start)  # Stale button after the first provider call.
     assert generator.await_count == 1
@@ -233,8 +334,10 @@ async def test_router_launch_retry_and_repeat_use_exact_credit_counts(credit_db,
     delivery_failed = await tap(router, context, retry)
     assert (await database.get_user(USER))["balance"] == 1
     assert await context.get_state() == NewYearCardStates.delivery
+    assert_home(delivery_failed)
     send = next(p for p in payloads(delivery_failed) if ":deliver:" in p)
     delivered = await tap(router, context, send)
+    assert_home(delivered)
     assert (await database.get_user(USER))["balance"] == 1
     assert generator.await_count == 2
     repeat = next(p for p in payloads(delivered) if ":repeat:" in p)
@@ -269,6 +372,7 @@ async def test_no_credit_resume_and_stats_admin_view(credit_db, monkeypatch, sal
     pending = await message(router, context, "collect_newyear_caption", text="С Новым годом! 🎄")
     generator.assert_not_awaited()
     assert "buy_1" in payloads(pending)
+    assert_home(pending)
     resume = next(p for p in payloads(pending) if ":retry:" in p)
     sale = await tap(router, context, 'buy_1')
     assert resume in payloads(sale)
@@ -280,6 +384,7 @@ async def test_no_credit_resume_and_stats_admin_view(credit_db, monkeypatch, sal
     start = make_event()
     await function(router, 'start')(make_message(start.bot, '/start', user=USER), context)
     assert resume in payloads(start)
+    assert_home(start)
     assert (await context.get_data())['newyear_photos'] == [FIRST, SECOND]
     await tap(router, context, resume)
     assert generator.await_args.kwargs["card_text"] == "С Новым годом! 🎄"
@@ -433,6 +538,7 @@ async def test_closed_legacy_card_reuses_owner_result_after_upload_failure(credi
         failure = await tap(router, context, start)
         assert await context.get_state() == NewYearCardStates.delivery
         assert (await database.get_user(USER))['balance'] == 0
+        assert_home(failure)
         retry = next(p for p in payloads(failure) if ':deliver:' in p)
         delivered = await tap(router, context, retry)
     assert await context.get_state() == NewYearCardStates.delivered
@@ -497,11 +603,11 @@ async def test_commercial_newyear_generates_and_redelivers_with_mixed_case_metad
     with media_scope(Access(Owner('max', str(USER)))):
         menu = await tap(router, context, 'sub_ny')
         assert f'newyear_template:{template}' in payloads(menu)
-        chosen = await tap(router, context, f'newyear_template:{template}')
-        await message(router, context, 'collect_newyear_photos', photos=(FIRST,))
+        await tap(router, context, f'newyear_template:{template}')
+        saved = await message(router, context, 'collect_newyear_photos', photos=(FIRST,))
         ref, = (await context.get_data())['newyear_photos']
         assert legacy_media.is_bucket_url(ref)
-        await tap(router, context, payloads(chosen)[0])
+        await tap(router, context, payloads(saved)[0])
         count = await message(router, context, 'collect_newyear_group', text='6')
         ready = await tap(router, context, next(p for p in payloads(count) if 'adult_or_mixed' in p))
         failed = await tap(router, context, next(p for p in payloads(ready) if ':generate:' in p))
@@ -524,7 +630,7 @@ async def test_newyear_rejects_seventh_photo_and_preserves_successful_uploads(cr
     import newyear_card_flow
 
     photos = tuple(f'https://photos.example/{index}.png' for index in range(7))
-    retain = AsyncMock(side_effect=[photos[0], TimeoutError('synthetic'), *photos[1:6]])
+    retain = AsyncMock(side_effect=[TimeoutError('synthetic'), photos[0], TimeoutError('synthetic'), *photos[1:6]])
     monkeypatch.setattr(newyear_card_flow, 'retain_image_url', retain)
     router = handlers.create_router()
     context = MemoryContext(chat_id=321, user_id=USER)
@@ -532,11 +638,20 @@ async def test_newyear_rejects_seventh_photo_and_preserves_successful_uploads(cr
     overflow = await message(router, context, 'collect_newyear_photos', photos=photos)
     assert 'до 6 фото' in overflow.bot.send_message.await_args.kwargs['text']
     retain.assert_not_awaited()
+    unsaved = await message(router, context, 'collect_newyear_photos', photos=(photos[0],))
+    assert (await context.get_data())['newyear_photos'] == []
+    assert payloads(unsaved) == ["back_to_main"]
+    assert_home(unsaved)
     failed = await message(router, context, 'collect_newyear_photos', photos=photos[:2])
     assert 'недостающие фото' in failed.bot.send_message.await_args.kwargs['text']
     assert (await context.get_data())['newyear_photos'] == [photos[0]]
-    await message(router, context, 'collect_newyear_photos', photos=photos[:6])
+    assert any(button.text == "Фото загружены" for button in buttons(failed))
+    assert_home(failed)
+    saved = await message(router, context, 'collect_newyear_photos', photos=photos[:6])
     assert (await context.get_data())['newyear_photos'] == list(photos[:6])
+    home = await tap(router, context, payloads(saved)[-1])
+    assert 'cat_cards' in payloads(home)
+    assert 'newyear_session' not in await context.get_data()
 
 
 async def test_newyear_admin_generates_without_credit(credit_db, monkeypatch):

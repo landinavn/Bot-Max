@@ -62,3 +62,21 @@ def registry_connection(path, *, write=False):
         raise MediaUnavailable('Private registry unavailable') from None
     finally:
         if db is not None:db.close()
+
+
+def initialize_fresh_registry(path):
+    """Provision just the schema and required marker in a protected new location."""
+    from private_media import MediaUnavailable
+
+    path = Path(path)
+    if not path.is_absolute() or path.parent.resolve() != path.parent:
+        raise MediaUnavailable('A canonical absolute registry path is required')
+    info = path.parent.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise MediaUnavailable('Private registry directory permissions refused')
+    for suffix in ('', '.required', '-wal', '-shm', '-journal', '.postcard-pilot-attempt'):
+        candidate = Path(str(path) + suffix)
+        if candidate.exists() or candidate.is_symlink():
+            raise MediaUnavailable('Registry or recovery marker already exists')
+    with registry_connection(path, write=True):
+        pass

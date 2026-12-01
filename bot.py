@@ -11,6 +11,7 @@ from maxapi.context.isolation import SimpleEventIsolation
 from config import Config
 from max_client import MaxAPIConnector, create_max_bot
 from database import init_db
+from emergency_hold import EmergencyHoldMiddleware, held
 from handlers import create_router
 from prodamus import ProdamusPayments
 from webhook import start_webhook_server
@@ -40,6 +41,7 @@ def configure_logging() -> None:
 async def main() -> None:
     configure_logging()
     config = Config.from_env()
+    emergency_hold = held()
     await init_db()
     payments = None
     if any((config.prodamus_domain, config.prodamus_secret_key,
@@ -56,10 +58,12 @@ async def main() -> None:
             event_isolation=SimpleEventIsolation(),
         )
         from private_media import MediaScopeMiddleware
+        dispatcher.register_outer_middleware(EmergencyHoldMiddleware(config))
         dispatcher.register_outer_middleware(MediaScopeMiddleware())
         studio_worker = None
         try:
-            studio_worker = await configure_studio(bot, dispatcher, config)
+            if not emergency_hold:
+                studio_worker = await configure_studio(bot, dispatcher, config)
         except Exception as exc:
             logger.warning('Мультстудия отключена из-за ошибки настройки (%s); основной бот продолжает работу.', type(exc).__name__)
         dispatcher.include_routers(create_router(payments=payments, admin_user_id=config.admin_user_id, bot_link=config.bot_link))
@@ -76,22 +80,25 @@ async def main() -> None:
         musical_worker = PaidMusicalWorker(bot, bot_link=config.bot_link,admin_user_id=config.admin_user_id)
         audio_worker = PaidAudioWorker(bot, payments=payments, admin_user_id=config.admin_user_id)
         try:
-            if config.admin_user_id is not None:
+            if not emergency_hold and config.admin_user_id is not None:
                 from ded_moroz import Worker as DedMorozWorker
                 dm_task = asyncio.create_task(DedMorozWorker(bot,config.admin_user_id,config).run())
             if studio_worker is not None:
                 studio_task = asyncio.create_task(studio_worker.run())
             if payments is not None:
                 webhook_runner = await start_webhook_server(
-                    payments, config.webhook_host, config.webhook_port, audio_worker=audio_worker, musical_worker=musical_worker,
+                    payments, config.webhook_host, config.webhook_port,
+                    audio_worker=None if emergency_hold else audio_worker,
+                    musical_worker=None if emergency_hold else musical_worker,
                 )
-            else:
+            elif not emergency_hold:
                 audio_task = asyncio.create_task(audio_worker.run())
                 musical_task = asyncio.create_task(musical_worker.run())
-            cartoon_task = asyncio.create_task(PaidCartoonWorker(bot).run())
-            photo_task = asyncio.create_task(PaidPhotoWorker(bot, admin_user_id=config.admin_user_id).run())
-            promo_task = asyncio.create_task(PromoOfferWorker(bot,admin_user_id=config.admin_user_id).run())
-            animation_task = asyncio.create_task(PaidAnimationWorker(bot,admin_user_id=config.admin_user_id).run())
+            if not emergency_hold:
+                cartoon_task = asyncio.create_task(PaidCartoonWorker(bot).run())
+                photo_task = asyncio.create_task(PaidPhotoWorker(bot, admin_user_id=config.admin_user_id).run())
+                promo_task = asyncio.create_task(PromoOfferWorker(bot,admin_user_id=config.admin_user_id).run())
+                animation_task = asyncio.create_task(PaidAnimationWorker(bot,admin_user_id=config.admin_user_id).run())
             payment_incident_task = asyncio.create_task(PaymentIncidentWorker(bot, admin_user_id=config.admin_user_id).run())
             logger.info("Запуск получения обновлений MAX.")
             await dispatcher.start_polling(bot)

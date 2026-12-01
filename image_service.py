@@ -33,6 +33,7 @@ from maxapi.types import AttachmentUpload, InputMedia, InputMediaBuffer, Message
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from config import Config
+from legacy_image_storage import enabled as legacy_auth_images, image_key as legacy_image_key
 from max_client import create_max_bot, log_max_error
 from mother_storyboard import AVATAR_PROMPT as MOTHER_AVATAR_PROMPT, BIRTHDAY_DECOR
 from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt, load_style_reference
@@ -914,6 +915,13 @@ async def _generate_and_store(
                 result_url = await asyncio.to_thread(_store_image, client, config, image_path)
             if not is_private(result_url) and urlsplit(result_url).scheme != "https":
                 raise ImageGenerationError("Хранилище вернуло ссылку без HTTPS.")
+            if legacy_auth_images() and not is_private(result_url):
+                key = legacy_image_key(config, result_url)
+                if key is not None:
+                    metadata = await asyncio.to_thread(client.head_object, Bucket=config.storage_bucket, Key=key)
+                    if (metadata.get('ContentLength') != len(image_bytes)
+                            or metadata.get('ContentType') != 'image/png'):
+                        raise ImageGenerationError('Не удалось подтвердить сохранение изображения.')
             result_urls.append(result_url)
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
@@ -925,6 +933,8 @@ async def _generate_and_store(
                         try: await asyncio.to_thread(service.stat, result_url, access)
                         finally: await asyncio.to_thread(service.close)
                         continue
+                    if legacy_auth_images() and legacy_image_key(config, result_url) is not None:
+                        continue  # Checked through the writer's authenticated S3 connection above.
                     logger.info("HTTP HEAD: проверка публичной ссылки изображения.")
                     async with session.head(result_url) as response:
                         if response.status != 200:
@@ -1691,9 +1701,13 @@ async def upload_image_for_max(bot: Bot, image_url: str) -> AttachmentUpload:
     if is_private(image_url):return await upload_for_max(bot,image_url,current_access(),kind='image')
     """Скачать результат из S3 и загрузить байты в MAX, получив media token."""
     _validate_inputs(image_url, "poster")
+    from legacy_image_storage import read_delivery, uses_attachment
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            data = await _download_photo(session, image_url)
+        if uses_attachment(image_url):
+            data = await asyncio.to_thread(read_delivery, image_url, MAX_PHOTO_BYTES)
+        else:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+                data = await _download_photo(session, image_url)
     except asyncio.TimeoutError as exc:
         raise GenerationTimeoutError("Не удалось вовремя скачать плакат для MAX.") from exc
     except aiohttp.ClientError as exc:

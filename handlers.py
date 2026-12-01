@@ -1015,11 +1015,14 @@ def is_bot_message(event: MessageCreated) -> bool:
 
 
 def result_keyboard(url: str):
+    from legacy_image_storage import uses_attachment
     from private_media import is_private, PREFIX
     if is_private(url):
         return completed_keyboard(InlineKeyboardBuilder().row(
             CallbackButton(text='Получить файл', payload='private_media_download:'+url[len(PREFIX):]),
             CallbackButton(text='Ещё', payload='more')))
+    if uses_attachment(url):
+        return completed_keyboard(InlineKeyboardBuilder().row(CallbackButton(text="Ещё", payload="more")))
     return completed_keyboard(InlineKeyboardBuilder().row(
         download_button(text="Скачать", url=url),
         CallbackButton(text="Ещё", payload="more"),
@@ -1568,6 +1571,10 @@ def create_router(
         message = event.message
         if message is None:
             return
+        from legacy_image_storage import enabled as legacy_auth_images, owned_delivery, uses_attachment
+        if legacy_auth_images() and getattr(message.recipient, 'chat_type', None) != 'dialog':
+            await _reply(event, 'Для получения изображения откройте личный чат с ботом.')
+            return
         is_admin = admin_user_id is not None and credit_user_id == admin_user_id
         data = await context.get_data()
         photo = data.get("photo")
@@ -1655,7 +1662,8 @@ def create_router(
             for index in range(data.get("sent_count", 0), 1):
                 keyboard = result_keyboard(urls[index])
                 try:
-                    image = await upload_image_for_max(bot, urls[index])
+                    with owned_delivery(urls[index], credit_user_id):
+                        image = await upload_image_for_max(bot, urls[index])
                     logger.info("Запрос MAX API: отправка плаката с media token.")
                     sent = await bot.send_message(
                         **recipient,
@@ -1685,7 +1693,7 @@ def create_router(
                 await _reply(event, CHANNEL_TEXT, attachments=[keyboard])
                 await context.update_data(channel_invite_sent=True)
             from private_media import is_private
-            if not data.get("share_prompt_sent") and not is_private(urls[0]):
+            if not data.get("share_prompt_sent") and not is_private(urls[0]) and not uses_attachment(urls[0]):
                 token = await register_shared_image(urls[0])
                 share_url = bot_link + "?" + urlencode({"start": "share_" + token})
                 keyboard = InlineKeyboardBuilder().row(LinkButton(text="🔗 Поделиться", url=share_url)).as_markup()

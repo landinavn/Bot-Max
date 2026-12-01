@@ -116,7 +116,7 @@ def _review_current(source,config,item):
         raise MediaAccessDenied('Legacy ownership requires separate manual review')
 
 
-def read_legacy_object(config, key, legacy_sdk, *, expected_mime=None):
+def read_legacy_object(config, key, legacy_sdk, *, expected_mime=None, limit=None):
     """Read an already validated legacy key through the authenticated SDK."""
     from private_media import media_limit
     try:
@@ -124,7 +124,8 @@ def read_legacy_object(config, key, legacy_sdk, *, expected_mime=None):
         mime=meta.get('ContentType','application/octet-stream').split(';')[0].strip()
         if expected_mime is not None and mime != expected_mime:
             raise MediaError('Legacy source media type rejected')
-        limit=media_limit(mime)
+        if limit is None:
+            limit=media_limit(mime)
         if not 0<meta['ContentLength']<=limit: raise MediaError('Migration source size rejected')
         response=legacy_sdk.get_object(Bucket=config.storage_bucket,Key=key)
         body=response['Body']

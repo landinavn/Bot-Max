@@ -12,6 +12,7 @@ from maxapi.types import CallbackButton, MessageCallback, MessageCreated, PhotoA
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
 import database
+from legacy_image_storage import owned_delivery, uses_attachment
 from image_service import (
     GenerationLimitError,
     GenerationNotConfigured,
@@ -232,12 +233,16 @@ def register_newyear_cards(
     async def deliver(event, context, data):
         url = data["newyear_result"]
         token = data["newyear_action"]
-        keyboard = result_keyboard(InlineKeyboardBuilder().row(
-            download_button(text="Скачать", url=url),
-            CallbackButton(text="Создать ещё вариант", payload=_action("repeat", token)),
-        ))
+        repeat = CallbackButton(text="Создать ещё вариант", payload=_action("repeat", token))
+        buttons = InlineKeyboardBuilder()
+        if uses_attachment(url):
+            buttons.row(repeat)
+        else:
+            buttons.row(download_button(text="Скачать", url=url), repeat)
+        keyboard = result_keyboard(buttons)
         try:
-            image = await upload_image(event.bot, url)
+            with owned_delivery(url, event.get_ids()[1]):
+                image = await upload_image(event.bot, url)
             current = await context.get_data()
             if current.get("newyear_session") != data["newyear_session"]:
                 return

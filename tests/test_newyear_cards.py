@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from hashlib import sha256
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiosqlite
 import httpx
@@ -385,3 +385,40 @@ async def test_newyear_private_reads_and_uploads_use_postcards_owner_scope(priva
     assert edit.await_args.kwargs['image'][-1] == ('christmas-style.png', style, 'image/png')
     with pytest.raises(pm.MediaAccessDenied):
         store.read(result, pm.Access(pm.Owner('max', '2')))
+
+
+async def test_closed_legacy_card_reuses_owner_result_after_upload_failure(credit_db, monkeypatch):
+    from private_media import Access, Owner, media_scope
+    import legacy_image_storage
+
+    monkeypatch.setenv('BOTMAX_LEGACY_AUTH_IMAGES', 'true')
+    monkeypatch.setenv('MAX_BOT_TOKEN', 'synthetic')
+    monkeypatch.setenv('STORAGE_BUCKET', 'vision-board-bot-images')
+    monkeypatch.delenv('STORAGE_PUBLIC_BASE_URL', raising=False)
+    source = f'https://storage.yandexcloud.net/vision-board-bot-images/vision-boards/{"a" * 32}.png'
+    generator = AsyncMock(return_value=[source])
+    try_read = Mock(side_effect=[OSError('synthetic transient S3 error'), photo_bytes('black')])
+    monkeypatch.setattr(legacy_image_storage, 'read_delivery', try_read)
+    create = make_event
+
+    def with_upload(**kwargs):
+        event = create(**kwargs)
+        event.bot.upload_media = AsyncMock(return_value=AttachmentUpload(type='image', payload={'token': 'image'}))
+        return event
+
+    monkeypatch.setitem(globals(), 'make_event', with_upload)
+    await database.add_credits(USER, 1)
+    router = handlers.create_router(newyear_card_generator=generator)
+    context = MemoryContext(chat_id=321, user_id=USER)
+    with media_scope(Access(Owner('max', str(USER)))):
+        start = await selected(router, context)
+        failure = await tap(router, context, start)
+        assert await context.get_state() == NewYearCardStates.delivery
+        assert (await database.get_user(USER))['balance'] == 0
+        retry = next(p for p in payloads(failure) if ':deliver:' in p)
+        delivered = await tap(router, context, retry)
+    assert await context.get_state() == NewYearCardStates.delivered
+    assert (await database.get_user(USER))['balance'] == 0
+    assert source not in str(delivered.bot.send_message.await_args_list)
+    delivered.bot.upload_media.assert_awaited_once()
+    generator.assert_awaited_once()

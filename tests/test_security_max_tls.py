@@ -1,6 +1,7 @@
 """Actual local TLS handshakes + real maxapi transport. No MAX/provider calls."""
 import asyncio
 import json
+import socket
 import ssl
 import subprocess
 from pathlib import Path
@@ -10,6 +11,7 @@ import aiohttp
 from aiohttp import web
 import pytest
 from maxapi.enums import UploadType
+from maxapi.exceptions.max import MaxApiError
 from maxapi.enums.http_method import HTTPMethod
 from maxapi.types import InputMediaBuffer
 
@@ -23,7 +25,8 @@ def certificates(tmp_path_factory):
         subprocess.run(['openssl',*map(str,args)],cwd=root,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     run('req','-x509','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','ca.pem','-days','2','-subj','/CN=SyntheticSecurityTestCA')
     (root/'index').write_text('');(root/'serial').write_text('1000\n');(root/'newcerts').mkdir()
-    for name,san in [('valid','IP:127.0.0.1,DNS:localhost'),('expired','IP:127.0.0.1'),('hostname','DNS:unrelated.invalid')]:
+    for name,san in [('valid','IP:127.0.0.1,DNS:localhost'),('expired','IP:127.0.0.1'),('hostname','DNS:unrelated.invalid'),
+                     ('api2','DNS:platform-api2.max.ru,DNS:upload.max-sdk.test')]:
         run('req','-new','-newkey','rsa:2048','-nodes','-keyout',name+'.key','-out',name+'.csr','-subj','/CN=synthetic-local-test')
         config=f'''[ ca ]
 default_ca=local
@@ -186,3 +189,74 @@ async def test_max_connector_rejects_plain_http_before_any_connection():
         async with aiohttp.ClientSession(connector=connector) as session:
             with pytest.raises(aiohttp.ClientConnectionError,match='requires HTTPS'):
                 await session.get('http://127.0.0.1:1/plain')
+
+
+async def test_real_sdk_api2_origin_and_tls_for_provider_upload(certificates, monkeypatch):
+    seen = []
+    message = {'recipient': {'chat_id': 123, 'chat_type': 'dialog'}, 'timestamp': 1,
+               'body': {'mid': 'synthetic-mid', 'seq': 1, 'text': 'synthetic'}}
+
+    async def handler(request):
+        seen.append((request.host, request.method, request.path))
+        if request.path == '/me':
+            return web.json_response({'user_id': 1, 'first_name': 'Synthetic', 'is_bot': True})
+        if request.path == '/subscriptions':
+            return web.json_response({'subscriptions': []})
+        if request.path == '/updates':
+            return web.json_response({'marker': 42, 'updates': []})
+        if request.path == '/uploads':
+            return web.json_response({'url': 'https://upload.max-sdk.test/upload', 'token': 'synthetic-upload'})
+        if request.path == '/upload':
+            await request.read()
+            return web.json_response({'token': 'synthetic-file', 'photos': {'1': {'token': 'synthetic-image'}}})
+        if request.query.get('user_id') == '99':
+            return web.json_response({'code': 'access.denied'}, status=403)
+        return web.json_response({'message': message})
+
+    runner, local = await start_https(certificates, 'api2', handler)
+    port = int(local.rsplit(':', 1)[1])
+
+    async def local_resolve(connector, host, port_requested, traces=None):
+        assert host in {'platform-api2.max.ru', 'upload.max-sdk.test'} and port_requested == 443
+        return [{'hostname': host, 'host': '127.0.0.1', 'port': port, 'family': socket.AF_INET,
+                 'proto': socket.IPPROTO_TCP, 'flags': 0}]
+
+    monkeypatch.setattr(aiohttp.TCPConnector, '_resolve_host', local_resolve)
+    monkeypatch.setenv('MAX_API_CA_FILE', str(certificates/'ca.pem'))
+    try:
+        async with max_client.create_max_bot('synthetic-token', auto_requests=False) as bot:
+            assert bot.api_url == 'https://platform-api2.max.ru'
+            assert (await bot.get_me()).user_id == 1
+            assert not (await bot.get_subscriptions()).subscriptions
+            assert (await bot.get_updates(timeout=1))['marker'] == 42
+            await bot.send_message(user_id=123, text='synthetic')
+            for kind in (UploadType.IMAGE, UploadType.AUDIO, UploadType.VIDEO, UploadType.FILE):
+                attachment = await bot.upload_media(InputMediaBuffer(buffer=b'synthetic', filename='fixture', type=kind))
+                assert attachment.payload.token
+            with pytest.raises(MaxApiError) as error:
+                await bot.send_message(user_id=99, text='synthetic denied')
+            assert error.value.code == 403
+        api = 'platform-api2.max.ru'
+        assert seen[:4] == [(api, 'GET', '/me'), (api, 'GET', '/subscriptions'),
+                            (api, 'GET', '/updates'), (api, 'POST', '/messages')]
+        assert seen[4:-1] == [(api, 'POST', '/uploads'), ('upload.max-sdk.test', 'POST', '/upload')] * 4
+        assert seen[-1] == (api, 'POST', '/messages')
+    finally:
+        await runner.cleanup()
+
+
+def test_extra_max_ca_preserves_system_trust_and_verification(certificates, monkeypatch):
+    system = set(ssl.create_default_context().get_ca_certs(binary_form=True))
+    monkeypatch.setenv('MAX_API_CA_FILE', str(certificates/'ca.pem'))
+    context = max_client.create_max_tls_context()
+    augmented = set(context.get_ca_certs(binary_form=True))
+    assert system < augmented
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_bad_explicit_max_ca_does_not_fall_back(tmp_path, monkeypatch):
+    bad = tmp_path / 'bad.pem'
+    bad.write_text('invalid certificate data')
+    monkeypatch.setenv('MAX_API_CA_FILE', str(bad))
+    with pytest.raises(ssl.SSLError):
+        max_client.create_max_tls_context()

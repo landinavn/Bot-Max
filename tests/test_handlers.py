@@ -303,7 +303,9 @@ def example_photos(tmp_path, monkeypatch):
                      *(f for files, _, _ in handlers.CATEGORY_MENUS.values() for f in files)}:
         if not Path(filename).suffix:
             filename += ".webp"
-        (directory / filename).write_bytes(b"local-photo")
+        path = directory / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"local-photo")
     monkeypatch.setattr(handlers, "EXAMPLES_DIR", directory)
     # Файлы ищутся относительно проекта, а не рабочей директории процесса.
     monkeypatch.chdir(tmp_path)
@@ -2307,10 +2309,13 @@ async def test_vision_invitation_not_duplicated_after_share_retry(credit_db):
     assert (await credit_db.get_user(456))["balance"] == 1
 
 
+NEWYEAR_RESULT_NAMES = ("grand_staircase.jpg", "stage_stars.jpg", "luxury_tree.jpg")
+
+
 CATEGORY_EXPECTATIONS = {
     "cat_vision": ([1], ["mode_vision", "back_to_main"]),
-    "cat_cards": ([28, 22, 25, 29, 27, 21], ["sub_ny", "sub_bday", "mode_mother", "sub_halloween", "sub_goodmorning", "mode_teacher", "mode_coach", "back_to_main"]),
-    "sub_ny": ([28, 22, 23, 24, 25], ["mode_ny", "mode_ny_family", "mode_ny_cozy", "mode_ny_fairytale", "mode_ny_elegant", "newyear_template:stage_stars", "newyear_template:luxury_tree", "newyear_template:grand_staircase", "back_to_cards"]),
+    "cat_cards": ([28, 22, 25, 29, 27, 21, *NEWYEAR_RESULT_NAMES], ["sub_ny", "sub_bday", "mode_mother", "sub_halloween", "sub_goodmorning", "mode_teacher", "mode_coach", "back_to_main"]),
+    "sub_ny": ([28, 22, 23, 24, 25, *NEWYEAR_RESULT_NAMES], ["mode_ny", "mode_ny_family", "mode_ny_cozy", "mode_ny_fairytale", "mode_ny_elegant", "newyear_template:stage_stars", "newyear_template:luxury_tree", "newyear_template:grand_staircase", "back_to_cards"]),
     "sub_bday": ([29, 27, 21], ["mode_bday_young", "mode_bday_old", "mode_bday_old_elegant", "mode_modern_card", "back_to_cards"]),
     "sub_halloween": ([26], ["mode_halloween", "back_to_cards"]),
     "sub_goodmorning": ([20], ["mode_goodmorning", "back_to_cards"]),
@@ -2560,9 +2565,10 @@ async def test_utility_sections_preserve_fsm_and_offer_back(credit_db, example_p
     if payload == "show_examples":
         assert len(replies) == 2
         assert replies[0].kwargs["text"] == "Примеры работ:"
-        assert len(replies[0].kwargs["attachments"]) == 7
+        assert len(replies[0].kwargs["attachments"]) == 10
         assert [Path(c.args[0].path).name for c in event.bot.upload_media.await_args_list] == [
             "i (1).webp", "i (29).webp", "i (28).webp", "i (27).webp", "Леденец.webp", "кролик1.webp", "мама+дочка.webp",
+            *NEWYEAR_RESULT_NAMES,
         ]
     else:
         event.bot.upload_media.assert_not_awaited()
@@ -2580,6 +2586,16 @@ async def test_utility_sections_preserve_fsm_and_offer_back(credit_db, example_p
     assert await context.get_data() == {}
     assert (await credit_db.get_user(456))["balance"] == 1
     assert await credit_db.get_all_counters() == {}
+
+
+@pytest.mark.parametrize("screen,original_count", [("show_examples", 7), ("cat_cards", 6), ("sub_ny", 5)])
+async def test_newyear_examples_are_optional_until_installed(credit_db, example_photos, screen, original_count):
+    for name in NEWYEAR_RESULT_NAMES:
+        (example_photos / "newyear-card-results" / name).unlink()
+    event = callback_event(screen)
+    await dispatch_callback(create_router(), event, await ready_context())
+    assert event.bot.upload_media.await_count == original_count
+    assert len(event.send.await_args_list[0].kwargs["attachments"]) == original_count
 
 
 @pytest.mark.parametrize("failure", ["missing", "upload", "send"])

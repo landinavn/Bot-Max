@@ -70,7 +70,7 @@ def main():
         data = dict(file='/media/works/'+target.name, filename=target.name, kind=kind,
                     source=row['archive_filename'], originalFilename=row['original_filename'],
                     sourceSha256=row['sha256'], sha256=sha(target), bytes=target.stat().st_size,
-                    approval='Owner explicitly confirmed public use of all 16 files, including identifiable adults and children, on 2026-11-26.', note=note)
+                    approval='Owner approved public use of all 16 files on 2026-11-26.', note=note)
         if dimensions:
             data.update(width=dimensions[0], height=dimensions[1])
         if extra:

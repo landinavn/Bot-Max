@@ -201,6 +201,23 @@ test('public media use explicit approvals; no SVG placeholder is presented as a 
   for(const r of routes)assert.ok(!/<(?:img|source)[^>]+(?:src|srcset)="[^"]+\.svg/.test(htmlFor(r)));
 });
 
+test("the fictional-character disclosure is limited to confirmed image examples", async () => {
+  const { media, imageExamplesNotice } = await import("../src/config.ts");
+  const gallery = htmlFor({ path: "/gallery" }).replaceAll("<!-- -->", "");
+  const photoRules = htmlFor({ path: "/legal/photo-rules" });
+  assert.ok(gallery.includes(imageExamplesNotice));
+  assert.ok(photoRules.includes(imageExamplesNotice));
+  const synthetic = media.filter(item => item.fictionalCharacters);
+  assert.equal(synthetic.length, 15);
+  assert.ok(synthetic.every(item => item.kind === "image" && item.id !== "dream"));
+  assert.match(gallery, /<figure class="work-card">.*?<figcaption>[^<]+ · ИИ<\/figcaption><\/figure>/);
+  for (const id of ["dream", "santa", "animation-horizontal"]) {
+    const card = gallery.match(new RegExp('<figure class="work-' + id + '">.*?<\/figure>'))?.[0];
+    assert.ok(card, id);
+    assert.ok(!card.includes(" · ИИ"), id);
+  }
+});
+
 test('release keeps provenance private, unique and bound to every public file', async () => {
   const {checkPublic,checkDist,readRegistry}=await import('../scripts/release-safety.mjs');
   const registry=readRegistry(process.cwd());

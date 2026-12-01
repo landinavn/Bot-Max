@@ -32,7 +32,7 @@ export function Home() {
         <div className="hero-actions"><OrderAction product={product('postcards')} label="Создать открытку бесплатно"/><a className="button button-outline" href="/#catalog">Посмотреть все возможности</a></div>
         <p className="trial-note">Создание — в MAX. Первая генерация открытки бесплатная.<br/>Другие продукты оплачиваются отдельно.</p>
       </div>
-      <div className="hero-mosaic" aria-label="Реальные примеры персональных подарков">
+      <div className="hero-mosaic" aria-label="Примеры персональных подарков">
         <figure className="hero-feature"><Picture src={work('family-2').poster} alt="Светлая семейная нейрофотосессия, коллекция кадров" eager sizes="(max-width: 767px) 52vw, 30vw"/><figcaption>Близкие люди. Новые истории.</figcaption></figure>
         {[["woman-red","Индивидуальная фотосессия","/photosessions","woman"],["granddaughter","Открытка для ребёнка","/postcards","child"],["seaside-home","Место для мечты","/vision-board","dream"],["santa","Поздравление Деда Мороза","/ded-moroz","santa"]].map(([id,label,path,style])=><a className={'hero-tile hero-'+style} href={path} key={id}><Picture src={work(id).poster} alt={label} sizes="(max-width: 767px) 28vw, 14vw"/><span>{label}</span></a>)}
         <span className="mosaic-spark" aria-hidden="true">✧</span>
@@ -45,7 +45,7 @@ export function Home() {
     </div></section>}
     <section id="santa-story" className="section container santa-showcase reveal">
       <div className="santa-copy"><p className="eyebrow">Пусть сказка обратится по имени</p><h2>А что, если Дед Мороз знает <em>имя вашего ребёнка?</em></h2><p>Дедушка Мороз поздравит вашего ребёнка лично, расскажет о его увлечениях, достижениях и добавит его фотографию в волшебное видео</p><ul><li>Имя и индивидуальные факты о ребёнке</li><li>Поздравление одному ребёнку или нескольким детям</li><li>Проверка данных и озвучки перед созданием видео</li></ul><OrderAction product={product('ded-moroz')} label="Заказать персональное поздравление"/><a className="text-link" href="/ded-moroz#family">Поздравить нескольких детей</a></div>
-      <figure><MediaPlayer item={work('santa')}/><figcaption>Реальный пример поздравления для нескольких детей</figcaption></figure>
+      <figure><MediaPlayer item={work('santa')}/><figcaption>Пример поздравления для нескольких детей</figcaption></figure>
     </section>
     <section id="catalog" className="section container reveal"><SectionHeading eyebrow="Каждому чувству — свой подарок" title="Что создадим сегодня?" text="Для большого праздника. Для маленького «спасибо». Или просто потому, что хочется порадовать."/><ProductGrid/></section>
     <PhotosShowcase/>

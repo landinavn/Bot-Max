@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { products } from "./catalog.ts";
 import type { Product } from "./catalog.ts";
-import { categoryLabels, media, site, exampleFor } from "./config.ts";
+import { categoryLabels, media, site, exampleFor, imageExamplesNotice } from "./config.ts";
 import type { Category, MediaItem } from "./config.ts";
 import { responsiveMedia } from "./responsive-media.ts";
 import { botUrl, recordMaxClick, trackEvent } from "./analytics.ts";
@@ -261,6 +261,9 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
   const groups = [["all", "Все"], ["family", "Семейные"], ["women", "Индивидуальные"], ["children", "Детские"], ["mother-daughter", "Мама и дочка"], ["couple", "Для пары"]].filter(([key]) => key === "all" || items.some(i=>i.photoGroup===key));
   function close() { dialog.current?.close(); setChosen(null); trigger.current?.focus(); }
   return <>
+    {shown.some(item => item.fictionalCharacters) && <p className="demo-notice">
+      <strong>Фотопримеры с отметкой «ИИ»</strong><br />{imageExamplesNotice}
+    </p>}
     {showCategories && <div className="gallery-filters" role="group" aria-label="Категории галереи">
       {(Object.keys(categoryLabels) as Category[]).map(key=><button key={key} aria-pressed={category===key} className={category===key?"active":""} onClick={()=>setCategory(key)}>{categoryLabels[key]}</button>)}
     </div>}
@@ -274,7 +277,7 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
           <Picture src={item.poster} alt={item.title} sizes={layout.includes("postcard") ? "(max-width: 767px) 92vw, 46vw" : showCategories ? "(max-width: 430px) 90vw, (max-width: 767px) 45vw, 30vw" : item.id === "mother-daughter" ? "(max-width: 767px) 78vw, 60vw" : "(max-width: 767px) 78vw, 30vw"}/>
           <span className="media-kind">{item.kind==="image"?"Рассмотреть":item.kind==="video"?"▶ Смотреть видео":"♫ Слушать"}</span>
         </button>
-        <figcaption><WorkCaption item={item}/></figcaption>
+        <figcaption><WorkCaption item={item}/>{item.fictionalCharacters && " · ИИ"}</figcaption>
       </figure>)}
     </div>
     {layout.includes("photo-rail") && <div className="rail-controls" aria-label="Прокрутка примеров">
@@ -285,7 +288,7 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
     <dialog ref={dialog} className="lightbox" aria-labelledby="lightbox-title" onCancel={()=>{setChosen(null);trigger.current?.focus();}} onClick={e=>{if(e.target===e.currentTarget)close();}}>
       <button className="close-dialog" onClick={close} aria-label="Закрыть просмотр">×</button>
       {chosen && <div><h2 id="lightbox-title">{chosen.title}</h2><MediaPlayer key={chosen.id} item={chosen}/>
-        <p className="demo-notice">{chosen.presentation === "collage" ? "Персональная открытка — знакомое лицо и ваши тёплые слова." : chosen.presentation === "video-frame" ? "Посмотрите, как оживает семейный портрет." : "Реальный пример сервиса. Ваш подарок будет создан по вашим фото и словам."}</p></div>}
+        {chosen.fictionalCharacters && <p className="demo-notice">{imageExamplesNotice}</p>}</div>}
     </dialog>
   </>;
 }
@@ -304,7 +307,7 @@ export function Comparison() {
     <div className="comparison-result">
       {kind === "dream" ? <div className="comparison" style={{ "--position": position + "%" } as React.CSSProperties}>
         <img src="/media/works/vision-before.webp" alt="Исходное фото женщины на набережной" width="600" height="720" loading="lazy" />
-        <img className="comparison-after" src="/media/works/vision-after.webp" alt="Карта желаний, созданная по этому фото" width="600" height="720" loading="lazy" />
+        <img className="comparison-after" src="/media/works/vision-after.webp" alt="Карта желаний, созданная по исходной фотографии" width="600" height="720" loading="lazy" />
         <span className="compare-label before">До</span><span className="compare-label after">После</span>
         <div className="compare-divider" aria-hidden="true"><span>↔</span></div>
         <input type="range" min="0" max="100" value={position} aria-label="Сравнить исходник и результат" aria-valuetext={`${position}% исходника`} onChange={e=>setPosition(Number(e.target.value))}/>

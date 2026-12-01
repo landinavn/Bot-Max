@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { applyAnalyticsChoice, savedAnalyticsChoice } from "./analytics.ts";
+import { imageExamplesNotice } from "./config.ts";
 import { OrderAction } from "./components.tsx";
 import { legalPages, release } from "./release.ts";
 
@@ -47,8 +48,10 @@ export function LegalPage({ path }: { path: keyof typeof legalPages }) {
       <OrderAction label="Открыть MAX-бота" />
     </>}
     {path === "/legal/photo-rules" && <>
+      <p><strong>Фотопримеры с отметкой «ИИ»</strong><br />{imageExamplesNotice}</p>
       <p>Для заказа отправляйте фотографии в MAX. Выбирайте чёткое изображение, на котором хорошо видно лицо.</p>
-      <p>Используйте фотографии, которыми вы вправе делиться. Перед отправкой изображений других людей убедитесь, что у вас есть их разрешение.</p>
+      <p>Используйте фотографии, которыми вы вправе делиться. Перед отправкой фото других людей проверьте право на использование изображения и получите требуемое согласие на обработку. Для фото ребёнка учитываются возраст и полномочия законного представителя.</p>
+      <p>Размещение реальных фото клиентов или результатов с их узнаваемыми изображениями требует отдельного разрешения на использование изображения и согласия на распространение, когда это предусмотрено законом.</p>
       <p>Условия обработки данных приведены в <a className="text-link" href="/legal/privacy">политике конфиденциальности</a>.</p>
     </>}
     {path === "/legal/cookies" && <>

@@ -2,6 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {routes} from '../src/site.ts';
+import { imageExamplesNotice } from '../src/config.ts';
 const base=process.env.WEB_TEST_URL??'http://127.0.0.1:4173';
 const out=process.env.WEB_SCREENSHOT_DIR??'test-results';
 await mkdir(out,{recursive:true});
@@ -59,9 +60,19 @@ try{
  await page.getByRole('button',{name:'Мультфильм',exact:true}).click();assert.equal(await page.locator('.comparison-alternative .media-player').count(),1);assert.equal(await page.locator('video,audio').count(),0);
  await page.getByRole('button',{name:'Оживление фотографии',exact:true}).click();assert.equal(await page.locator('.comparison-alternative img').count(),1);assert.ok((await page.locator('.comparison-alternative').textContent()).includes('пример оживления семейной фотографии'));assert.equal(await page.locator('.comparison-alternative video').count(),0);
  await page.locator('.faq-list summary').first().click();assert.notEqual(await page.locator('.faq-list details').first().getAttribute('open'),null);
- await page.goto(base+'/gallery');await page.getByRole('button',{name:'Открытки',exact:true}).click();assert.equal(await page.locator('.gallery-grid figure').count(),6);
- const trigger=page.locator('.gallery-open').first();await trigger.click();assert.ok(await page.locator('dialog').evaluate(d=>d.open));await page.keyboard.press('Escape');assert.ok(await trigger.evaluate(e=>e===document.activeElement));
+ await page.goto(base+'/gallery');
+ assert.match(await page.locator('.work-card figcaption').textContent(), / · ИИ$/);
+ assert.doesNotMatch(await page.locator('.work-dream figcaption').textContent(), / · ИИ$/);
+ assert.doesNotMatch(await page.locator('.work-santa figcaption').textContent(), / · ИИ$/);
+ await page.locator('.work-dream .gallery-open').click();
+ assert.equal(await page.locator('dialog').getByText(imageExamplesNotice,{exact:true}).count(),0);
+ await page.keyboard.press('Escape');
+ await page.getByRole('button',{name:'Открытки',exact:true}).click();assert.equal(await page.locator('.gallery-grid figure').count(),6);
+ const trigger=page.locator('.gallery-open').first();await trigger.click();assert.ok(await page.locator('dialog').evaluate(d=>d.open));
+ assert.ok(await page.locator('dialog').getByText(imageExamplesNotice,{exact:true}).isVisible());
+ await page.keyboard.press('Escape');assert.ok(await trigger.evaluate(e=>e===document.activeElement));
  await page.getByRole('button',{name:'Оживление',exact:true}).click();assert.equal(await page.locator('.gallery-grid figure').count(),2);assert.equal(await page.locator('video[src]').count(),0);
+ assert.equal(await page.locator('main .demo-notice').count(),0);
  // Real files: click opt-in loader, then native play without autoplay.
  for(const [category,kind,index=0] of [['Мультфильмы','video'],['Мультфильмы','video',1],['Дед Мороз','video'],['С музыкой','video'],['Песни','audio'],['Оживление','video'],['Оживление','video',1]]){
   await page.getByRole('button',{name:category,exact:true}).click();await page.locator('.gallery-open').nth(index).click();

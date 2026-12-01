@@ -11,7 +11,7 @@ registry=Path(__file__).resolve().parents[1]/'media/manifest.json'
 manifest_by_file={x['file']:x for x in json.loads(registry.read_text())} if registry.exists() else {}
 manifest=[]
 def record(source, dest, kind, note=''):
-    manifest.append(dict(source=source.name,file='/media/works/'+dest.name,kind=kind,sourceSha256=hashlib.sha256(source.read_bytes()).hexdigest(),bytes=dest.stat().st_size,approval=('Uploaded by owner for public Frontend 1.1 use on 2026-11-26.' if source.name=='ded_moroz_kids.mp4' or source.suffix=='.png' else 'User explicitly approved public use on 2026-11-26, including people and children.'),note=note))
+    manifest.append(dict(source=source.name,file='/media/works/'+dest.name,kind=kind,sourceSha256=hashlib.sha256(source.read_bytes()).hexdigest(),bytes=dest.stat().st_size,approval=('Uploaded by owner for public Frontend 1.1 use on 2026-11-26.' if source.name=='ded_moroz_kids.mp4' or source.suffix=='.png' else 'Owner approved public use on 2026-11-26.'),note=note))
 def picture(source,name):
     im=ImageOps.exif_transpose(Image.open(source)).convert('RGB'); im.thumbnail((1100,1400))
     target=out/(name+'.webp'); im.save(target,'WEBP',quality=86,method=6); record(source,target,'image')

@@ -7,6 +7,8 @@ export const site = {
   logo: "/media/logo/bot-logo.webp" as string | null,
 
 };
+export const imageExamplesNotice = "Представленные изображения являются демонстрационными примерами, созданными с использованием искусственного интеллекта. Изображённые персонажи вымышлены";
+
 export const season = {
   enabled: true,
   eyebrow: "Сезон тёплых чудес",
@@ -40,6 +42,7 @@ export interface MediaItem {
   avif?: string;
   webp?: string;
   demo: boolean;
+  fictionalCharacters?: true;
   photoGroup?: "family" | "women" | "children" | "mother-daughter" | "couple";
   presentation?: "collage" | "result" | "video-frame";
 }
@@ -49,6 +52,7 @@ export const media: MediaItem[] = [
     "title": "Пример поздравительной открытки для подруги",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-birthday-friends-before-after.webp",
     "demo": false
@@ -58,6 +62,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для семьи",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-family-before-after.webp",
     "demo": false
@@ -67,6 +72,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для мамы",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-mother-before-after.webp",
     "demo": false
@@ -76,6 +82,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для ребёнка",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-child-before-after.webp",
     "demo": false
@@ -85,6 +92,7 @@ export const media: MediaItem[] = [
     "title": "Пример новогодней открытки для пары",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-couple-before-after.webp",
     "demo": false
@@ -94,6 +102,7 @@ export const media: MediaItem[] = [
     "title": "Новогодняя открытка для внучки · готовая работа",
     "category": "postcards",
     "kind": "image",
+    "fictionalCharacters": true,
     "presentation": "result",
     "poster": "/media/works/postcard-new-year-granddaughter.webp",
     "demo": false
@@ -111,6 +120,7 @@ export const media: MediaItem[] = [
     "title": "Карта желаний · финансовая мечта",
     "category": "vision-board",
     "kind": "image",
+    "fictionalCharacters": true,
     "poster": "/media/works/vision-board-financial-dream.webp",
     "demo": false
   },
@@ -119,6 +129,7 @@ export const media: MediaItem[] = [
     "title": "Карта желаний · дом у моря",
     "category": "vision-board",
     "kind": "image",
+    "fictionalCharacters": true,
     "poster": "/media/works/vision-board-seaside-home.webp",
     "demo": false
   },
@@ -127,6 +138,7 @@ export const media: MediaItem[] = [
     "title": "Семейная новогодняя фотосессия · коллекция кадров",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "family",
     "poster": "/media/works/family-1.webp",
     "demo": false
@@ -136,6 +148,7 @@ export const media: MediaItem[] = [
     "title": "Светлая семейная фотосессия · коллекция кадров",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "family",
     "poster": "/media/works/photoshoot-family-light.webp",
     "demo": false
@@ -145,6 +158,7 @@ export const media: MediaItem[] = [
     "title": "Уютная семейная фотосессия · коллекция кадров",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "family",
     "poster": "/media/works/photoshoot-family-cozy.webp",
     "demo": false
@@ -154,6 +168,7 @@ export const media: MediaItem[] = [
     "title": "Мама и дочка · вечерняя элегантность",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "mother-daughter",
     "poster": "/media/works/photoshoot-mother-daughter-elegant.webp",
     "demo": false
@@ -163,6 +178,7 @@ export const media: MediaItem[] = [
     "title": "Мама и дочка · красное и белое",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "mother-daughter",
     "poster": "/media/works/photoshoot-mother-daughter-red.webp",
     "demo": false
@@ -172,6 +188,7 @@ export const media: MediaItem[] = [
     "title": "Детский портрет · маленький праздник",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "children",
     "poster": "/media/works/photoshoot-child-candy.webp",
     "demo": false
@@ -181,6 +198,7 @@ export const media: MediaItem[] = [
     "title": "Индивидуальная фотосессия · в красном",
     "category": "photosessions",
     "kind": "image",
+    "fictionalCharacters": true,
     "photoGroup": "women",
     "poster": "/media/works/photoshoot-woman-red.webp",
     "demo": false

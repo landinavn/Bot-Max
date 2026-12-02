@@ -1097,6 +1097,7 @@ def create_router(
     avatar_generator: Callable[[str, str], Awaitable[str]] | None = None,
     cartoon_video_generator: Callable[[str, str], Awaitable[str]] | None = None,
     newyear_card_generator=generate_newyear_card,
+    builder_generator=None,
 ) -> Router:
     default_card_video = video_generator is None
     avatar_generator = avatar_generator or generate_cartoon_avatar
@@ -4622,9 +4623,21 @@ def create_router(
             await event.ack(notification="Меню недоступно. Отправьте /start.")
             return
         await event.ack(notification="Открываю…")
+        payload = event.callback.payload
+        if payload in ('cat_cards', 'back_to_cards'):
+            # Isolated postcard funnel; music/video and all other category routes stay unchanged.
+            from postcard_builder import open_builder
+            user_id = event.get_ids()[1]
+            lock = generation_locks.setdefault(user_id, asyncio.Lock())
+            if lock.locked():
+                await _reply(event, 'Открытка уже создаётся. Пожалуйста, подождите.')
+                return
+            async with lock:
+                await send_menu_examples(event, CATEGORY_MENUS['cat_cards'][0])
+                await open_builder(event, context, _reply)
+            return
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
-        payload = event.callback.payload
         screen = {"back_to_cards": "cat_cards", OPEN_NEWYEAR_CARDS: "sub_ny"}.get(payload, payload)
         if screen in ('cat_audio','cat_photo'):
             await promo_image_credit_notice(event)
@@ -5708,9 +5721,24 @@ def create_router(
     async def cancel(event: MessageCreated, context: MemoryContext) -> None:
         if is_bot_message(event):
             return
+        data = await context.get_data()
+        if data.get('postcard_builder') and data.get('token'):
+            from database import cancel_postcard_draft
+            await cancel_postcard_draft(data['token'], event.get_ids()[1])
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
         await _reply(event, "Сбор данных отменён.", attachments=[main_keyboard()])
+
+    async def postcard_builder_examples(event, occasion):
+        screen = {'birthday':'sub_bday','newyear':'sub_ny','halloween':'sub_halloween',
+                  'morning':'sub_goodmorning'}.get(occasion)
+        if screen:
+            await send_menu_examples(event, CATEGORY_MENUS[screen][0])
+
+    from postcard_builder import register_builder
+    register_builder(router, reply=_reply, purchase=purchase_keyboard, upload_image=upload_image_for_max,
+                     generation_locks=generation_locks, admin_user_id=admin_user_id, show_examples=postcard_builder_examples,
+                     **({'generator': builder_generator} if builder_generator is not None else {}))
 
     register_newyear_cards(
         router, reply=_reply, navigation=navigation_keyboard, purchase=purchase_keyboard,

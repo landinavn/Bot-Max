@@ -297,6 +297,13 @@ async def init_db() -> None:
             await db.execute("ALTER TABLE payment_orders ADD COLUMN promo_campaign_id TEXT")
         if "newyear_card_template" not in order_columns:
             await db.execute("ALTER TABLE payment_orders ADD COLUMN newyear_card_template TEXT")
+        # Additive journal for confirmed postcard requests. No existing table is rewritten.
+        await db.execute("""CREATE TABLE IF NOT EXISTS postcard_requests (
+            request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+            event_type TEXT NOT NULL, is_template INTEGER NOT NULL CHECK(is_template IN (0,1)),
+            template_id TEXT, data TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+            credit_source TEXT, result_url TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
         await db.execute(
             """CREATE TABLE IF NOT EXISTS newyear_card_intents (
                 user_id INTEGER PRIMARY KEY,
@@ -2197,3 +2204,71 @@ async def get_photo_template_stats(template, *, admin_id=None):
             (template,admin_id,admin_id)) as cursor:
             generated=(await cursor.fetchone())[0]
     return {'paid_packages':paid,'revenue_kopecks':revenue,'generated_photos':generated,'completed_packages':completed}
+
+
+async def create_postcard_request(request_id, user_id, data):
+    """Persist the reviewed draft before any debit or paid API request."""
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        await db.execute("INSERT INTO postcard_requests(request_id,user_id,event_type,is_template,template_id,data) VALUES(?,?,?,?,?,?)",
+            (request_id,user_id,data['event'],bool(data.get('template')),data.get('template'),json.dumps(data,ensure_ascii=False)))
+        await db.commit()
+
+
+async def get_postcard_request(request_id, user_id):
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        db.row_factory=aiosqlite.Row
+        row=await (await db.execute("SELECT * FROM postcard_requests WHERE request_id=? AND user_id=?",(request_id,user_id))).fetchone()
+        return dict(row) if row else None
+
+
+async def reserve_postcard_credit(request_id, user_id, *, admin=False):
+    """Authorize an available credit before the paid API without deducting it."""
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        await db.execute('BEGIN IMMEDIATE');db.row_factory=aiosqlite.Row
+        row=await (await db.execute("SELECT * FROM postcard_requests WHERE request_id=? AND user_id=?",(request_id,user_id))).fetchone()
+        if not row or row['status']!='draft':return False
+        user=await (await db.execute('SELECT balance,promo_image_balance FROM users WHERE user_id=?',(user_id,))).fetchone()
+        active=await (await db.execute("SELECT COUNT(*) FROM postcard_requests WHERE user_id=? AND status IN ('reserved','submitting','awaiting_credit')",(user_id,))).fetchone()
+        if not admin and (not user or user['balance']+user['promo_image_balance']<=active[0]):return False
+        await db.execute("UPDATE postcard_requests SET status='reserved',credit_source=?,updated_at=CURRENT_TIMESTAMP WHERE request_id=?",('admin' if admin else None,request_id))
+        await db.commit();return True
+
+
+async def postcard_submission(request_id,user_id):
+    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
+        cur=await db.execute("UPDATE postcard_requests SET status='submitting',updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=? AND status='reserved'",(request_id,user_id))
+        await db.commit();return cur.rowcount==1
+
+
+async def postcard_generated(request_id,user_id,url):
+    """Persist the result and deduct once, only after successful image generation."""
+    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
+        await db.execute('BEGIN IMMEDIATE');db.row_factory=aiosqlite.Row
+        row=await (await db.execute("SELECT * FROM postcard_requests WHERE request_id=? AND user_id=?",(request_id,user_id))).fetchone()
+        if not row or row['status'] not in ('submitting','awaiting_credit'):return False
+        if row['credit_source']=='admin':
+            await increment_generations(user_id,connection=db,event_name='gen_postcard_builder')
+            charged=True
+        else:
+            charged=await _deduct_credit(db,user_id,count_generation=True,generation_event='gen_postcard_builder',allow_promo_images=True)
+        await db.execute("UPDATE postcard_requests SET status=?,result_url=?,updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=?",('generated' if charged else 'awaiting_credit',url,request_id,user_id))
+        await db.commit();return charged
+
+
+async def postcard_delivered(request_id,user_id):
+    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
+        await db.execute("UPDATE postcard_requests SET status='delivered',updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=? AND status='generated'",(request_id,user_id))
+        await db.commit()
+
+
+async def fail_postcard_request(request_id,user_id):
+    """A definitive rejection releases authorization; no balance was deducted."""
+    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
+        await db.execute("UPDATE postcard_requests SET status='failed',updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=? AND status IN ('reserved','submitting')",(request_id,user_id))
+        await db.commit()
+
+
+async def cancel_postcard_draft(request_id,user_id):
+    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
+        await db.execute("UPDATE postcard_requests SET status='cancelled',updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=? AND status='draft'",(request_id,user_id))
+        await db.commit()

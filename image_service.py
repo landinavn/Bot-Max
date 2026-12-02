@@ -48,84 +48,7 @@ FONT_PATH = Path(__file__).resolve().parent / "font.ttf"
 NEWYEAR_FONT_PATH = FONT_PATH.parent / "fonts" / "newyear" / "CormorantGaramond-Light.ttf"
 EMOJI_FONT_PATH = Path(__file__).resolve().parent / "NotoColorEmoji.ttf"
 MAX_THEME_INFO_LENGTH = 500
-FACE_ORIENTATION_REQUIREMENT = (
-    "FACE ORIENTATION: If the person in the reference photo is looking sideways or in profile, "
-    "turn their head and face to look directly at the camera. The eyes must look straight ahead."
-)
-from mothers_day import CARD_PROMPT as MOTHER_CARD_PROMPT, BIRTHDAY_CARD_PROMPT
-
-POSTCARD_PROMPTS = {
-    "mode_mother": MOTHER_CARD_PROMPT,
-    "mode_mother_bday": BIRTHDAY_CARD_PROMPT,
-    "mode_teacher": (
-        "Create a beautiful, elegant greeting card for a teacher. The background and thematic elements "
-        "must be directly related to the following subject: {teacher_info}. Preserve the person's face "
-        "exactly as in the reference photo. Add elegant typography elements. DO NOT ADD text unless specified."
-    ),
-    "mode_coach": (
-        "Create a beautiful, dynamic greeting card for a sports coach. The background and thematic elements "
-        "must be directly related to the following sport: {coach_info}. Preserve the person's face "
-        "exactly as in the reference photo. Add elegant typography elements. DO NOT ADD text unless specified."
-    ),
-    "mode_ny": (
-        "Beautiful New Year greeting card. Place the person from the reference photo in a cozy winter outfit. "
-        "Add festive elements: Christmas tree, snow, garlands, gifts. Leave a large empty space at the bottom. "
-        "If the person in the reference photo is wearing a summer hat, cap, or no hat, replace it with a stylish winter knitted hat (beanie) to match the snowy atmosphere. Keep the person's face exactly as in the reference."
-    ),
-    "mode_ny_family": (
-        "Replace headwear with a winter hat ONLY if the person in the reference photo is wearing a hat/cap, or if it's a child. "
-        "Otherwise, keep the original hairstyle. Place all people from the reference photo together in a cozy winter atmosphere. "
-        "Keep all faces exactly as in the reference. Add Christmas tree, snow, gifts. Leave a large empty space at the bottom."
-    ),
-    "mode_bday_old_elegant": (
-        "Elegant Birthday card for a mature person (50+). Keep natural age, wrinkles, and facial features. "
-        "Use soft lighting, elegant flowers, and minimal decorations. Leave empty space for text."
-    ),
-    "mode_halloween": (
-        "Cozy Halloween card with pumpkins, autumn leaves, and warm fairy lights. Keep it cute and not scary. "
-        "Preserve the person's face exactly. Leave empty space for text."
-    ),
-    "mode_ny_cozy": (
-        "Cozy New Year greeting card. Warm fireplace, soft blankets, fairy lights, hot cocoa. "
-        "Place the person from the reference photo in a cozy winter sweater. Keep the face exactly as in the reference. Leave empty space for text."
-    ),
-    "mode_ny_fairytale": (
-        "Fairy-tale winter greeting card. Snow-covered pine trees, ice castle in the background, magical glowing lights. "
-        "Place the person in an elegant winter coat. Keep the face exactly as in the reference. Leave empty space for text."
-    ),
-    "mode_ny_elegant": (
-        "Elegant New Year party greeting card. Champagne glasses, golden decorations, festive bokeh. "
-        "Place the person in a stylish evening outfit. Keep the face exactly as in the reference. Leave empty space for text."
-    ),
-    "mode_bday_young": (
-        "Vibrant Birthday greeting card. Place the young person from the reference photo in a celebratory pose "
-        "with balloons, confetti, and a festive cake. Leave a large empty space at the bottom."
-    ),
-    "mode_bday_old": (
-        "Elegant Birthday greeting card for a mature person (50-70 years old). Do NOT make the person look younger, "
-        "keep natural wrinkles. Place them in a sophisticated, warm setting with elegant flowers, a cake, and soft lighting. "
-        "Leave a large empty space at the bottom."
-    ),
-    "mode_8march": (
-        "Beautiful 8 March greeting card. Place the woman from the reference photo surrounded by spring flowers, "
-        "tulips, and mimosa. Warm spring lighting. Leave a large empty space at the bottom."
-    ),
-    "mode_goodmorning": (
-        "Beautiful Good Morning greeting card. Warm sunrise lighting, coffee cup, soft morning atmosphere. "
-        "Place the person from the photo looking fresh and happy. Leave a large empty space at the bottom."
-    ),
-    "mode_modern_card": (
-        "Aesthetic scrapbook style greeting card. The reference photo is placed in the center or slightly to the right with torn paper edges. "
-        "The background is a soft, blurred autumn or spring cityscape with warm lighting. "
-        "Add beautiful decorative elements: drawn hearts, brush strokes, soft pastel colors, subtle doodles. "
-        "Keep the person's face EXACTLY as in the reference photo. "
-        "Leave plenty of empty space on the left side or at the top for custom text. Cinematic lighting, highly detailed."
-    ),
-}
-POSTCARD_PROMPTS = {
-    mode: prompt + ' ' + FACE_ORIENTATION_REQUIREMENT
-    for mode, prompt in POSTCARD_PROMPTS.items()
-}
+from config import FACE_ORIENTATION_REQUIREMENT, POSTCARD_PROMPTS, POSTCARD_TEMPLATES, POSTCARD_REFERENCE_RULES
 
 MAX_CARD_TEXT_LENGTH = 200
 
@@ -298,6 +221,17 @@ def add_text_to_image(image_bytes: bytes, text: str, mode: str | None = None) ->
 def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
     with Image.open(BytesIO(image_bytes)) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
+    builder = mode == "postcard_builder"
+    long_text = builder and len(text) > 40
+    if long_text:
+        image = image.convert("RGBA")
+        gradient = Image.new("RGBA", image.size)
+        gd = ImageDraw.Draw(gradient)
+        start = image.height * 2 // 3
+        for y in range(start, image.height):
+            alpha = round(190 * (y - start) / max(1, image.height - start - 1))
+            gd.line((0, y, image.width, y), fill=(0, 0, 0, alpha))
+        image = Image.alpha_composite(image, gradient).convert("RGB")
     text, emoji_slots = _color_emoji_slots(text)
     if not text.strip():
         buffer = BytesIO()
@@ -316,12 +250,16 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         )
     max_width = width * (0.37 if modern else 0.9)
     max_height = height * (0.7 if modern else 0.2)
+    if builder:
+        max_height = height * (0.28 if long_text else 0.2)
     if newyear:
         zone_top = height - height * TEXT_ZONE_PERCENT // 100
         text_bottom = height - max(1, round(height * 0.025))
         max_height = text_bottom - zone_top
     align = "left" if modern else "center"
     low, high = 1, max(1, height // (24 if modern else 15))
+    if long_text:
+        high = max(1, round(high * 0.87))
     probe = _postcard_font(high, newyear=newyear)
     missing = probe.getmask("\U0010FFFF")
     for char in text:
@@ -335,11 +273,12 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
     while low <= high:
         size = (low + high) // 2
         font = _postcard_font(size, newyear=newyear)
-        stroke = 0 if newyear else max(1, size // 25)
+        stroke = (max(1, round(width * 3 / 1024)) if builder else
+                  0 if newyear else max(1, size // 25))
         shadow = min(2, max(1, size // 36)) if newyear else 0
         spacing = max(1, size // (3 if modern else 5))
         wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke - shadow,
-                                  spaces=spaces, break_long_words=newyear)
+                                  spaces=spaces, break_long_words=newyear or builder)
         if emoji_slots:
             box, text_runs, icons = _color_emoji_layout(wrapped, draw, font, emoji_slots, spaces, spacing, stroke, align)
         else:
@@ -359,14 +298,14 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         y = text_bottom - bottom - shadow
         layers = ((shadow, dict(fill=(36, 24, 14, 180))), (0, dict(fill="#E8C77A")))
     else:
-        text_center = 0.5 if modern else 0.89
+        text_center = 0.5 if modern else (0.83 if long_text else 0.89)
         y = height * text_center - (bottom - top) / 2 - top
         region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
                   if modern else (0, int(height * 0.78), width, height))
         brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
         light_background = brightness >= 150
-        layers = ((0, dict(fill="#2C3E50" if light_background else "#FFFFFF",
-                           stroke_width=stroke, stroke_fill="white" if light_background else "black")),)
+        layers = ((0, dict(fill="#FFFFFF" if builder else "#2C3E50" if light_background else "#FFFFFF",
+                           stroke_width=stroke, stroke_fill="black" if builder else "white" if light_background else "black")),)
     for offset, style in layers:
         if emoji_slots:
             for line_x, baseline, line in text_runs:
@@ -757,7 +696,7 @@ async def _generate_image_bytes(
                     filename, mime = _photo_format(local_style_reference)
                     extension = filename.rsplit(".", 1)[1]
                     image_input.append((f"christmas-style.{extension}", local_style_reference, mime))
-            else:
+            elif photo_url is not None:
                 photo_bytes = await _download_photo(session, photo_url)
                 filename, mime_type = _photo_format(photo_bytes)
                 image_input = (filename, photo_bytes, mime_type)
@@ -775,11 +714,17 @@ async def _generate_image_bytes(
         )
         logger.info("Эндпоинт API: %s/images/edits, quality: %s", OPENAI_BASE_URL, config.image_quality)
         async with _image_api_client(config) as client:
-            raw = await client.images.with_raw_response.edit(
-                model=config.image_model, quality=config.image_quality,
-                prompt=prompt, size=image_size,
-                image=image_input,
-            )
+            if photo_url is None:
+                raw = await client.images.with_raw_response.generate(
+                    model=config.image_model, quality=config.image_quality,
+                    prompt=prompt, size=image_size,
+                )
+            else:
+                raw = await client.images.with_raw_response.edit(
+                    model=config.image_model, quality=config.image_quality,
+                    prompt=prompt, size=image_size,
+                    image=image_input,
+                )
             response = raw.http_response
             if response.status_code != 200:
                 _raise_api_error(response)
@@ -909,9 +854,13 @@ async def _generate_and_store(
     postcard_text: str | None = None, postcard_mode: str | None = None, preview_watermark: bool = False,
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
     image_size: str | None = None, identity_reference_urls: tuple[str, ...] | None = None,
-    local_style_reference: bytes | None = None,
+    local_style_reference: bytes | None = None, crop_newyear: bool = False,
 ) -> list[str]:
-    _validate_inputs(photo_url, sphere if prompt_override is None else "Открытка")
+    if photo_url is None:
+        if postcard_mode != "postcard_builder" or not prompt_override:
+            raise ValueError("Random images are supported only by the postcard builder")
+    else:
+        _validate_inputs(photo_url, sphere if prompt_override is None else "Открытка")
     for url in identity_reference_urls or ():
         _validate_inputs(url, "Открытка")
     _photosession_style_references(style_reference_url, style_reference_urls)
@@ -944,7 +893,7 @@ async def _generate_and_store(
         images = await _generate_image_bytes(photo_url, sphere, config, count=count, **kwargs)
         result_urls = []
         for image_bytes in images:
-            if postcard_mode == "newyear_card":
+            if postcard_mode == "newyear_card" or crop_newyear:
                 image_bytes = await asyncio.to_thread(_crop_newyear_card, image_bytes)
             if postcard_text is not None:
                 image_bytes = await asyncio.to_thread(add_text_to_image, image_bytes, postcard_text, mode=postcard_mode)
@@ -1806,3 +1755,33 @@ async def create_cartoon_avatar_preview(original_image_url: str) -> str:
         return url
     finally:
         await asyncio.to_thread(client.close)
+
+
+def apply_text_to_image(image_path, text):
+    """Apply the builder's outlined greeting to a local PNG, retaining color emoji."""
+    path = Path(image_path)
+    path.write_bytes(add_text_to_image(path.read_bytes(), text, mode="postcard_builder"))
+    return path
+
+
+@generation_scope("postcards")
+async def generate_builder_postcard(photo_url, prompt, card_text, *, newyear_template=None, people_count=1, age_group="adult_or_mixed"):
+    validate_card_text(card_text)
+    if not isinstance(prompt, str) or not 1 <= len(prompt) <= 12000:
+        raise ValueError("Некорректное описание открытки")
+    kwargs = {}
+    if newyear_template is not None:
+        group = CardGroup(people_count, age_group)
+        reference = await asyncio.to_thread(load_style_reference, newyear_template) if photo_url else None
+        if reference is not None:
+            await asyncio.to_thread(_validate_newyear_style_reference, reference)
+        prompt = build_prompt(newyear_template, group, 1, has_style_reference=reference is not None)
+        kwargs = dict(crop_newyear=True)
+        if photo_url:
+            kwargs.update(identity_reference_urls=(), local_style_reference=reference)
+    if not prompt.endswith(POSTCARD_REFERENCE_RULES):
+        prompt += "\n\n" + POSTCARD_REFERENCE_RULES
+    if not photo_url:
+        prompt += " No personal reference image was supplied: invent a natural, fictional subject matching the occasion."
+    return await _generate_and_store(photo_url, "Открытка", prompt_override=prompt,
+                                    postcard_text=card_text, postcard_mode="postcard_builder", **kwargs)

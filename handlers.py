@@ -5735,9 +5735,28 @@ def create_router(
         if screen:
             await send_menu_examples(event, CATEGORY_MENUS[screen][0])
 
+    async def postcard_builder_music(event, context, request):
+        # Bridge only: reuse the existing paid 149-ruble music scenario and queue unchanged.
+        from commercial_recovery import allowed
+        if not allowed('musical_card'):
+            await _reply(event, 'Музыкальные открытки временно недоступны. Ваша открытка сохранена.')
+            return
+        draft = json.loads(request['data'])
+        mode = draft.get('template')
+        if mode not in POSTCARD_PROMPTS:
+            mode = {'newyear':'mode_ny','birthday':'mode_bday_young','mother':'mode_mother',
+                    'morning':'mode_goodmorning','teacher':'mode_teacher','coach':'mode_coach',
+                    'halloween':'mode_halloween','march':'mode_8march'}.get(draft['event'],'mode_modern_card')
+        await context.clear()
+        await context.update_data(mode=mode, photo={'url': draft.get('photo') or request['result_url']},
+            card_text=draft['text'], last_image_url=request['result_url'], video_source_image=request['result_url'],
+            video_flow=True, video_product='upsell', video_amount_kopecks=14900)
+        await increment_counter('click_music_upsell_149', user_id=event.get_ids()[1])
+        await show_video_songs(event, context)
+
     from postcard_builder import register_builder
     register_builder(router, reply=_reply, purchase=purchase_keyboard, upload_image=upload_image_for_max,
-                     generation_locks=generation_locks, admin_user_id=admin_user_id, show_examples=postcard_builder_examples,
+                     generation_locks=generation_locks, admin_user_id=admin_user_id, show_examples=postcard_builder_examples, offer_music=postcard_builder_music,
                      **({'generator': builder_generator} if builder_generator is not None else {}))
 
     register_newyear_cards(

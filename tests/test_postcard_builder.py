@@ -295,4 +295,30 @@ async def test_delivery_error_reuses_saved_image_and_single_charge(flow):
 
 def test_result_button_requests_delivery_not_a_second_generation():
     labels=[button.text for row in builder.result_keyboard('synthetic-request').payload.buttons for button in row]
-    assert labels==['📥 Получить открытку ещё раз','✨ Создать новую открытку','🏠 Главное меню']
+    assert labels==['🎵 Наложить песню на открытку — 149 ₽','📥 Получить открытку ещё раз','✨ Создать новую открытку','🏠 Главное меню']
+
+
+@pytest.mark.parametrize('event,template,photo',[
+    ('birthday','mode_bday_young',True),('wedding',None,False),('newyear',None,False)])
+async def test_music_upsell_uses_finished_card_without_new_generation(flow,event,template,photo):
+    await database.grant_free_trial(456)
+    key=await begin(flow,event,template=template,photo=photo)
+    await tap(flow,'action','confirm')
+    await flow[1].clear()  # The old button still binds to the owned saved result after restart.
+    await tap(flow,'action','music',token=key,user=999)
+    assert not (await flow[1].get_data()).get('video_flow')
+    await tap(flow,'action','music',token=key)
+    data=await flow[1].get_data()
+    assert data['video_product']=='upsell' and data['video_amount_kopecks']==14900
+    assert data['mode'] in handlers.POSTCARD_PROMPTS
+    assert data['last_image_url']==data['video_source_image']=='https://result.example/card.png'
+    assert await flow[1].get_state()==handlers.PosterStates.waiting_for_video_song
+    assert (await database.get_user(456))['balance']==0
+    flow[2].assert_awaited_once()
+
+
+async def test_music_upsell_cannot_be_started_before_card_is_ready(flow):
+    key=await begin(flow)
+    await tap(flow,'action','music',token=key)
+    assert not (await flow[1].get_data()).get('video_flow')
+    flow[2].assert_not_awaited()

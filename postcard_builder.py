@@ -61,7 +61,7 @@ def confirmation_keyboard(key):
 
 
 def result_keyboard(key):
-    return keyboard({'token':key},'action',(('confirm','📥 Получить открытку ещё раз'),('restart','✨ Создать новую открытку')))
+    return keyboard({'token':key},'action',(('music','🎵 Наложить песню на открытку — 149 ₽'),('confirm','📥 Получить открытку ещё раз'),('restart','✨ Создать новую открытку')))
 
 
 async def open_builder(event,context,reply):
@@ -90,7 +90,7 @@ def build_prompt(data):
 
 
 def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin_user_id,
-                     generator=generate_builder_postcard, show_examples=None):
+                     generator=generate_builder_postcard, show_examples=None, offer_music=None):
     async def photo_choice(event,context,data):
         await context.set_state(PostcardBuilderStates.photo_choice)
         await reply(event,PHOTO,attachments=[keyboard(data,'photo',(('upload','📸 Загрузить своё фото'),('random','✨ Сгенерировать случайное')))])
@@ -150,7 +150,7 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
             try:
                 with owned_delivery(row['result_url'],user):
                     image=await upload_image(event.bot,row['result_url'])
-                await reply(event,'Ваша открытка готова! 🎉',attachments=[image,result_keyboard(key)])
+                await reply(event,'Ваша открытка готова! 🎉\n\n🎵 Хотите добавить персональную песню? Это можно сделать отдельно за 149 ₽.',attachments=[image,result_keyboard(key)])
                 await database.postcard_delivered(key,user)
                 if (await context.get_data()).get('token')==key:
                     await context.update_data(last_image_url=row['result_url'],card_text=data['text'],
@@ -179,6 +179,13 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
         async with lock:
             if action=='action' and value=='confirm':
                 await confirm(event,context,token,user);return
+            if action=='action' and value=='music':
+                row=await database.get_postcard_request(token,user)
+                if not row or row['status'] not in ('generated','delivered') or not row.get('result_url'):
+                    await reply(event,'Сначала получите готовую открытку.');return
+                if offer_music is not None:
+                    await offer_music(event,context,row)
+                return
             data=await context.get_data();state=await context.get_state()
             if data.get('token')!=token:
                 # Restart is also safe for an old owned, persisted request.

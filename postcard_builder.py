@@ -60,6 +60,10 @@ def confirmation_keyboard(key):
     return keyboard({'token':key},'action',(('confirm','✅ Всё верно, генерировать!'),('restart','🔄 Начать заново')))
 
 
+def result_keyboard(key):
+    return keyboard({'token':key},'action',(('confirm','📥 Получить открытку ещё раз'),('restart','✨ Создать новую открытку')))
+
+
 async def open_builder(event,context,reply):
     previous=await context.get_data()
     if previous.get('postcard_builder') and previous.get('token'):
@@ -146,7 +150,7 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
             try:
                 with owned_delivery(row['result_url'],user):
                     image=await upload_image(event.bot,row['result_url'])
-                await reply(event,'Ваша открытка готова! 🎉',attachments=[image,confirmation_keyboard(key)])
+                await reply(event,'Ваша открытка готова! 🎉',attachments=[image,result_keyboard(key)])
                 await database.postcard_delivered(key,user)
                 if (await context.get_data()).get('token')==key:
                     await context.update_data(last_image_url=row['result_url'],card_text=data['text'],
@@ -154,7 +158,7 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                     variants=[row['result_url']],sent_count=1)
             except Exception as exc:
                 logger.event('request_failed',product='postcards',error=exc)
-                await reply(event,'Открытка сохранена. Нажмите кнопку ещё раз — повторим только отправку, без новой генерации и списания.',attachments=[confirmation_keyboard(key)])
+                await reply(event,'Открытка сохранена. Нажмите кнопку ещё раз — повторим только отправку, без новой генерации и списания.',attachments=[result_keyboard(key)])
         elif row['status'] in ('reserved','submitting'):
             await reply(event,'Запрос уже зарегистрирован. Повторный платный запрос не отправлен. Для проверки обратитесь в поддержку с номером '+key+'.')
         else:

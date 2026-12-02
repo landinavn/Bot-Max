@@ -278,3 +278,21 @@ async def test_existing_albums_are_shown_at_entry_and_newyear_choice(credit_db,e
     assert [Path(c.args[0].path).name for c in chosen.bot.upload_media.await_args_list]==[Path(n).name for n in handlers.CATEGORY_MENUS['sub_ny'][0]]
 
 from test_handlers import example_photos
+
+
+async def test_delivery_error_reuses_saved_image_and_single_charge(flow):
+    await database.grant_free_trial(456)
+    key=await begin(flow)
+    handlers.upload_image_for_max.side_effect=[RuntimeError('synthetic delivery error'),AttachmentUpload(type='image',payload={'token':'retried-result'})]
+    await tap(flow,'action','confirm')
+    assert (await database.get_postcard_request(key,456))['status']=='generated'
+    assert (await database.get_user(456))['balance']==0
+    await tap(flow,'action','confirm')
+    assert (await database.get_postcard_request(key,456))['status']=='delivered'
+    assert (await database.get_user(456))['balance']==0
+    flow[2].assert_awaited_once()
+
+
+def test_result_button_requests_delivery_not_a_second_generation():
+    labels=[button.text for row in builder.result_keyboard('synthetic-request').payload.buttons for button in row]
+    assert labels==['📥 Получить открытку ещё раз','✨ Создать новую открытку','🏠 Главное меню']

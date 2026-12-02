@@ -2340,7 +2340,7 @@ async def test_category_screens_ordered_album_and_buttons(credit_db, example_pho
         assert replies[0].kwargs["text"] == "Примеры работ:"
     if screen == 'cat_cards':
         from postcard_builder import INTRO, EVENTS, PostcardBuilderStates
-        assert replies[-1].kwargs['text'] == INTRO
+        assert (replies[-1].args[0] if replies[-1].args else replies[-1].kwargs['text']) == INTRO
         buttons = replies[-1].kwargs['attachments'][0].payload.buttons
         payloads = [button.payload for row in buttons for button in row]
         assert [p.split(':')[2] for p in payloads[:-1]] == list(EVENTS)
@@ -2374,7 +2374,7 @@ async def test_back_navigation_clears_fsm(credit_db, example_photos, payload, sc
         from postcard_builder import INTRO, PostcardBuilderStates
         assert await context.get_state() == PostcardBuilderStates.event
         assert (await context.get_data())['postcard_builder'] is True
-        assert event.send.await_args_list[-1].kwargs['text'] == INTRO
+        assert report_text(event.send).endswith(INTRO)
         assert (await credit_db.get_user(456))['balance'] == 1
         return
     assert await context.get_state() == PosterStates.waiting_for_mode

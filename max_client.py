@@ -4,13 +4,30 @@ import logging
 import os
 import ssl
 from contextlib import asynccontextmanager
+from functools import wraps
 
 from aiohttp import TCPConnector, ClientConnectionError
-from maxapi import Bot
+from maxapi import Bot as SDKBot
 from maxapi.client.default import DefaultConnectionProperties
 
 from config import MAX_API_URL
 from safe_logging import install_safe_logging
+
+
+class Bot(SDKBot):
+    """Apply the same visual layout to all product messages, including edits."""
+
+    @wraps(SDKBot.send_message)
+    async def send_message(self, *args, **kwargs):
+        from keyboard_layout import layout_call
+        args, kwargs = layout_call(args, kwargs, 3)
+        return await super().send_message(*args, **kwargs)
+
+    @wraps(SDKBot.edit_message)
+    async def edit_message(self, *args, **kwargs):
+        from keyboard_layout import layout_call
+        args, kwargs = layout_call(args, kwargs, 2)
+        return await super().edit_message(*args, **kwargs)
 
 
 def create_max_tls_context() -> ssl.SSLContext:

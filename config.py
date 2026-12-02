@@ -149,3 +149,116 @@ class Config:
             private_media_legacy_principals=legacy,
             private_media_yandex_controls_verified=controls=='true',
         )
+
+
+# Existing postcard prompts moved verbatim; shared by legacy callers and the builder.
+FACE_ORIENTATION_REQUIREMENT = (
+    "FACE ORIENTATION: If the person in the reference photo is looking sideways or in profile, "
+    "turn their head and face to look directly at the camera. The eyes must look straight ahead."
+)
+from mothers_day import CARD_PROMPT as MOTHER_CARD_PROMPT, BIRTHDAY_CARD_PROMPT
+
+POSTCARD_PROMPTS = {
+    "mode_mother": MOTHER_CARD_PROMPT,
+    "mode_mother_bday": BIRTHDAY_CARD_PROMPT,
+    "mode_teacher": (
+        "Create a beautiful, elegant greeting card for a teacher. The background and thematic elements "
+        "must be directly related to the following subject: {teacher_info}. Preserve the person's face "
+        "exactly as in the reference photo. Add elegant typography elements. DO NOT ADD text unless specified."
+    ),
+    "mode_coach": (
+        "Create a beautiful, dynamic greeting card for a sports coach. The background and thematic elements "
+        "must be directly related to the following sport: {coach_info}. Preserve the person's face "
+        "exactly as in the reference photo. Add elegant typography elements. DO NOT ADD text unless specified."
+    ),
+    "mode_ny": (
+        "Beautiful New Year greeting card. Place the person from the reference photo in a cozy winter outfit. "
+        "Add festive elements: Christmas tree, snow, garlands, gifts. Leave a large empty space at the bottom. "
+        "If the person in the reference photo is wearing a summer hat, cap, or no hat, replace it with a stylish winter knitted hat (beanie) to match the snowy atmosphere. Keep the person's face exactly as in the reference."
+    ),
+    "mode_ny_family": (
+        "Replace headwear with a winter hat ONLY if the person in the reference photo is wearing a hat/cap, or if it's a child. "
+        "Otherwise, keep the original hairstyle. Place all people from the reference photo together in a cozy winter atmosphere. "
+        "Keep all faces exactly as in the reference. Add Christmas tree, snow, gifts. Leave a large empty space at the bottom."
+    ),
+    "mode_bday_old_elegant": (
+        "Elegant Birthday card for a mature person (50+). Keep natural age, wrinkles, and facial features. "
+        "Use soft lighting, elegant flowers, and minimal decorations. Leave empty space for text."
+    ),
+    "mode_halloween": (
+        "Cozy Halloween card with pumpkins, autumn leaves, and warm fairy lights. Keep it cute and not scary. "
+        "Preserve the person's face exactly. Leave empty space for text."
+    ),
+    "mode_ny_cozy": (
+        "Cozy New Year greeting card. Warm fireplace, soft blankets, fairy lights, hot cocoa. "
+        "Place the person from the reference photo in a cozy winter sweater. Keep the face exactly as in the reference. Leave empty space for text."
+    ),
+    "mode_ny_fairytale": (
+        "Fairy-tale winter greeting card. Snow-covered pine trees, ice castle in the background, magical glowing lights. "
+        "Place the person in an elegant winter coat. Keep the face exactly as in the reference. Leave empty space for text."
+    ),
+    "mode_ny_elegant": (
+        "Elegant New Year party greeting card. Champagne glasses, golden decorations, festive bokeh. "
+        "Place the person in a stylish evening outfit. Keep the face exactly as in the reference. Leave empty space for text."
+    ),
+    "mode_bday_young": (
+        "Vibrant Birthday greeting card. Place the young person from the reference photo in a celebratory pose "
+        "with balloons, confetti, and a festive cake. Leave a large empty space at the bottom."
+    ),
+    "mode_bday_old": (
+        "Elegant Birthday greeting card for a mature person (50-70 years old). Do NOT make the person look younger, "
+        "keep natural wrinkles. Place them in a sophisticated, warm setting with elegant flowers, a cake, and soft lighting. "
+        "Leave a large empty space at the bottom."
+    ),
+    "mode_8march": (
+        "Beautiful 8 March greeting card. Place the woman from the reference photo surrounded by spring flowers, "
+        "tulips, and mimosa. Warm spring lighting. Leave a large empty space at the bottom."
+    ),
+    "mode_goodmorning": (
+        "Beautiful Good Morning greeting card. Warm sunrise lighting, coffee cup, soft morning atmosphere. "
+        "Place the person from the photo looking fresh and happy. Leave a large empty space at the bottom."
+    ),
+    "mode_modern_card": (
+        "Aesthetic scrapbook style greeting card. The reference photo is placed in the center or slightly to the right with torn paper edges. "
+        "The background is a soft, blurred autumn or spring cityscape with warm lighting. "
+        "Add beautiful decorative elements: drawn hearts, brush strokes, soft pastel colors, subtle doodles. "
+        "Keep the person's face EXACTLY as in the reference photo. "
+        "Leave plenty of empty space on the left side or at the top for custom text. Cinematic lighting, highly detailed."
+    ),
+}
+
+POSTCARD_PROMPTS = {mode: prompt + " " + FACE_ORIENTATION_REQUIREMENT for mode, prompt in POSTCARD_PROMPTS.items()}
+POSTCARD_TEMPLATES = {mode: {"name": mode, "prompt": prompt} for mode, prompt in POSTCARD_PROMPTS.items()}
+
+# Titles are metadata; prompt strings above remain byte-for-byte identical.
+for _key, _title in {
+    'mode_bday_young':'Детский / Молодым','mode_bday_old':'Для старших',
+    'mode_bday_old_elegant':'Элегантный','mode_ny':'Классика','mode_ny_family':'Семейный',
+    'mode_ny_cozy':'Уютный','mode_ny_fairytale':'Зимняя сказка','mode_ny_elegant':'Элегантный Новый год',
+}.items():
+    POSTCARD_TEMPLATES[_key]['name'] = _title
+from newyear_cards import TEMPLATES as _NEWYEAR_SCENES
+POSTCARD_TEMPLATES.update({'ny_'+key: {'name': scene.title, 'prompt': scene.scene}
+                           for key, scene in _NEWYEAR_SCENES.items()})
+
+# Shared guardrails for every branch of the isolated postcard builder.
+# Template prompt strings above are deliberately not rewritten.
+POSTCARD_REFERENCE_RULES = (
+    "REFERENCE IDENTITY AND NATURAL ANATOMY — STRICT REQUIREMENTS: "
+    "Keep each reference subject individually recognizable. For people preserve facial proportions, "
+    "distinctive features, age, skin tone and hairstyle; do not replace them with a generic face, "
+    "beautify away identity, merge identities or clone the same face onto different people. "
+    "For animals preserve species, muzzle, ears, fur colors and distinctive markings. "
+    "For cars and other objects preserve their recognizable make/model characteristics, "
+    "body shape, colors, proportions and distinguishing details. "
+    "No extra or missing limbs, duplicated heads or bodies, fused anatomy, detached hands, "
+    "extra fingers, malformed joints or impossible bends. Use the correct anatomy for the species; "
+    "visible human hands must have anatomically correct fingers. Do not invent extra wheels or "
+    "duplicate parts of vehicles. Respect natural occlusion instead of forcing all limbs into view. "
+    "Do not accidentally add, remove, merge or duplicate reference subjects. "
+    "Identity does not require a frozen pose: people may naturally change head direction, "
+    "hand gestures and body position, with physically plausible joints, perspective and proportions. "
+    "Allow natural smiles and occasion-appropriate expressions while retaining facial identity. "
+    "Keep animals and objects structurally recognizable across viewpoint changes. "
+    "Prioritize identity and correct anatomy over decorative effects or an exaggerated pose."
+)

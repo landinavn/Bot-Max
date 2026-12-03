@@ -1,0 +1,107 @@
+"""Record verified closure of a manual order or a studio project and protect exact media."""
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from media_legacy_plan import _read
+from media_lifecycle_graph import _refs, studio_fingerprint
+from media_lifecycle_runtime import _lock, _ledger, digest, normalized_refs, operation_hash
+from media_retention import RetentionError
+
+
+def studio_project(path, identifier, owner):
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        project = db.execute('SELECT * FROM cartoon_projects WHERE id=? AND owner_id=?', (identifier, owner)).fetchone()
+        if not project or db.execute("""SELECT 1 FROM cartoon_jobs WHERE project_id=?
+                AND (status NOT IN ('done','cancelled','preflight_failed') OR (status='done' AND notified=0))""",
+                                     (identifier,)).fetchone():
+            raise RetentionError('Studio project has active or unverified work')
+        rows = [dict(row) for row in db.execute('SELECT * FROM cartoon_assets WHERE project_id=?', (identifier,))]
+        if not rows:
+            raise RetentionError('Studio project has no identified media')
+        return {reference for row in rows for reference in _refs('cartoon_assets', row)}, studio_fingerprint(db, identifier)
+
+
+def close_case(ledger, path, evidence, now):
+    required = {'product', 'order', 'owner', 'delivery_sha256', 'confirmed_at', 'references', 'no_open_work'}
+    if set(evidence) != required or evidence['no_open_work'] is not True:
+        raise RetentionError('Explicit proof of manual completion required')
+    product, order, owner = (evidence[k] for k in ('product', 'order', 'owner'))
+    proof, stamp = evidence['delivery_sha256'], evidence['confirmed_at']
+    if (product not in {'multstudio', 'custom_order'} or not isinstance(order, str)
+            or not re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', order) or type(owner) is not int or owner <= 0
+            or not isinstance(proof, str) or not re.fullmatch(r'[a-f0-9]{64}', proof)
+            or type(stamp) is not int or not 0 <= now - stamp <= 7 * 86400
+            or not isinstance(evidence['references'], list) or not evidence['references']):
+        raise RetentionError('Invalid closure proof')
+    refs = {digest(ref) for ref in normalized_refs(evidence['references'])}
+    if not refs:
+        raise RetentionError('Exact managed references required')
+    if product == 'multstudio':
+        project_refs, fingerprint = studio_project(path, order, owner)
+        trusted = {digest(ref) for ref in project_refs}
+        if not refs <= trusted:
+            raise RetentionError('A reviewed object is outside the project')
+    op = operation_hash(product, order, owner)
+    with ledger._write() as db:
+        prior = db.execute('SELECT proof FROM manual_cases WHERE product=? AND operation=?', (product, op)).fetchone()
+        if prior and prior[0] != proof:
+            raise RetentionError('Case already closed against another proof')
+        if product == 'custom_order':
+            current = {row[0] for row in db.execute('SELECT ref FROM managed_uses WHERE product=? AND operation=?', (product, op))}
+            if not refs <= current:
+                raise RetentionError('An object is outside the manual handoff')
+        for ref in refs:
+            item = db.execute('SELECT owner,state FROM managed_objects WHERE ref=?', (ref,)).fetchone()
+            if item is None or item['owner'] != digest(str(owner)) or item['state'] != 'retained':
+                raise RetentionError('A reviewed object is unavailable or has another owner')
+            db.execute('INSERT OR IGNORE INTO managed_uses VALUES(?,?,?,?)', (ref, product, op, 'input'))
+            db.execute('DELETE FROM managed_holds WHERE ref=? AND reason=?', (ref, 'manual:'+op))
+        if product == 'multstudio':
+            db.execute('INSERT OR IGNORE INTO studio_closures VALUES(?,?)', (op, fingerprint))
+        db.execute('INSERT OR IGNORE INTO manual_cases VALUES(?,?,?,?)', (product, op, proof, now))
+        db.execute('INSERT OR IGNORE INTO managed_delivery VALUES(?,?,0,1,?,?)', (product, op, proof, now))
+    return len(refs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('close', 'hold', 'release'))
+    parser.add_argument('--db', type=Path, required=True)
+    parser.add_argument('--record', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        with _lock(exclusive=True):
+            ledger = _ledger()
+            record = _read(args.record)
+            if args.action == 'close':
+                count = close_case(ledger, args.db, record, int(time.time()))
+            else:
+                keys = {digest(ref) for ref in normalized_refs(record.get('references', []))}
+                reason = record.get('reason')
+                if not keys or reason not in {'incident', 'dispute', 'service', 'external_dependency'}:
+                    raise RetentionError('Invalid hold')
+                with ledger._write() as db:
+                    for key in keys:
+                        if args.action == 'hold':
+                            db.execute('INSERT OR IGNORE INTO managed_holds VALUES(?,?)', (key, reason))
+                        elif record.get('confirmed_released') is True:
+                            db.execute('DELETE FROM managed_holds WHERE ref=? AND reason=?', (key, reason))
+                        else:
+                            raise RetentionError('Release of the documented hold was not confirmed')
+                count = len(keys)
+        print(json.dumps({'status': 'recorded', 'objects': count}))
+        return 0
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        print(json.dumps({'status': 'blocked'}))
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

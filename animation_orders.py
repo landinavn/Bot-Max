@@ -14,6 +14,7 @@ from audio_orders import SUPPORT_URL
 from database import (animation_work_items, get_animation_order, update_animation_order,
     get_animation_job, claim_animation_job, update_animation_job)
 from media_service import upload_video_for_max
+from media_retention import observe_delivery
 from video_service import (generate_video_from_avatar, PHOTO_ANIMATION_PROMPT,
                            VideoTaskFailed, _is_https_url, poll_video_task)
 
@@ -85,6 +86,7 @@ class PaidAnimationWorker:
             sent=await self.bot.send_message(user_id=job['user_id'],text='✨ Ваша оживлённая фотография готова! Видео — 5 секунд.',
                                              attachments=[video,keyboard])
             if sent is None: raise RuntimeError('MAX не подтвердил отправку видео.')
+            await observe_delivery('animation', job_id, job['user_id'], sent, video, inputs=(job['image_url'],), outputs=(result,))
             await update_animation_job(job_id,status='delivered',error=None)
         except asyncio.CancelledError:
             raise

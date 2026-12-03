@@ -65,6 +65,10 @@ class Assets:
         return result.hexdigest()
 
     def commit_file(self, temporary, destination, checksum):
+        from media_lifecycle_runtime import configured, local_identity, register, require_readable
+
+        reference = 'studio-local:' + destination.relative_to(self.root).as_posix()
+        require_readable(reference)
         try:
             os.link(temporary,destination)  # Atomic create, never overwrite a previous version.
         except FileExistsError:
@@ -72,6 +76,16 @@ class Assets:
                 raise ValueError('Файл этого задания уже существует с другим содержимым. Перегенерация требует нового задания.')
         finally:
             temporary.unlink(missing_ok=True)
+        if configured():
+            from private_media import current_access, MediaAccessDenied
+
+            try:
+                actor = current_access()
+            except MediaAccessDenied:
+                return  # Offline/service assets without a trusted owner stay out of automatic cleanup.
+            if actor.owner:
+                register(reference, 'local', destination.relative_to(self.root).as_posix(),
+                         local_identity(destination.stat(), checksum), actor.owner.identifier)
 
     async def write(self, data, suffix, *, job_id=None, name=None):
         relative = self.filename(suffix,job_id,name)
@@ -154,6 +168,19 @@ class Assets:
         from urllib.parse import quote
         import mimetypes
         path = self.path(relative)
+        from media_lifecycle_runtime import configured, register, local_identity, require_readable
+
+        reference = 'studio-local:' + path.relative_to(self.root).as_posix()
+        require_readable(reference)
+        if configured():
+            from private_media import current_access
+
+            actor = current_access()
+            if actor.owner:
+                def register_file():
+                    register(reference, 'local', relative, local_identity(path.stat(), self.checksum(path)),
+                             actor.owner.identifier)
+                await asyncio.to_thread(register_file)
         config = self.config
         from private_media import generation_policy
         generation_policy(config)

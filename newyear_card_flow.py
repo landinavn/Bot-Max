@@ -11,6 +11,9 @@ from maxapi.context.state_machine import State, StatesGroup
 from maxapi.types import CallbackButton, MessageCallback, MessageCreated, PhotoAttachmentPayload
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from media_share import SHARE_TEXT, share_keyboard
+from media_retention import observe_delivery
+from media_lifecycle_runtime import mark_completed_context
 import database
 from legacy_image_storage import owned_delivery, uses_attachment
 from legacy_media import is_bucket_url
@@ -242,6 +245,8 @@ def register_newyear_cards(
                 buttons.row(repeat)
             else:
                 buttons.row(download_button(text="Скачать", url=url), repeat)
+            buttons.row(CallbackButton(text='🎵 Добавить песню', payload='music_attach_saved'))
+            buttons.row(CallbackButton(text='✨ Оживить фото', payload='cat_animation'))
             home_text, home_payload = HOME_BUTTON
             buttons.row(CallbackButton(text=home_text, payload=home_payload))
             keyboard = buttons.as_markup()
@@ -250,9 +255,12 @@ def register_newyear_cards(
             current = await context.get_data()
             if current.get("newyear_session") != data["newyear_session"]:
                 return
-            sent = await reply(event, "🎄 Ваша новогодняя открытка готова!", attachments=[image, keyboard])
+            sent = await reply(event, "🎄 Ваша новогодняя открытка готова!\n\n" + SHARE_TEXT,
+                               attachments=[image, keyboard, share_keyboard()])
             if sent is None:
                 raise RuntimeError("MAX did not confirm delivery")
+            await observe_delivery("postcards", token, event.get_ids()[1], sent, image,
+                                   inputs=(data.get('newyear_photos'),), outputs=(url,))
         except Exception as exc:
             logger.event("request_failed", product="postcards", error=exc)
             current = await context.get_data()
@@ -263,8 +271,16 @@ def register_newyear_cards(
         current = await context.get_data()
         if current.get("newyear_session") == data["newyear_session"]:
             await context.set_state(NewYearCardStates.delivered)
+            await mark_completed_context(context, (data.get('newyear_photos'), url))
 
     async def generate(event, context, user_id, data, text, *, repeat=False):
+        from media_lifecycle_runtime import retired
+
+        if retired(data.get('newyear_photos', [])):
+            await context.update_data(newyear_photos=[], newyear_seen=[])
+            await context.set_state(NewYearCardStates.photos)
+            await reply(event, 'Пожалуйста, прикрепите фотографию ещё раз. За эту попытку кредит не списан.')
+            return
         group = CardGroup(data["newyear_count"], data["newyear_age"])
         is_admin = admin_user_id is not None and user_id == admin_user_id
         if not is_admin and not image_balance(await database.get_user(user_id)):

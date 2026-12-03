@@ -13,6 +13,7 @@ from maxapi.types import CallbackButton, LinkButton
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import home_button
 
+from media_retention import observe_delivery
 from audio_service import generate_song, wait_for_song_result, wait_for_song_with_progress, song_tracks, write_song_lyrics, make_protected_preview, validate_song_arguments, InvalidSongArguments, AudioNotConfigured, SongFailed
 from database import (get_audio_order, update_audio_order, pending_audio_orders,
                       claim_audio_order, reset_audio_workers, song_checkout_order)
@@ -159,6 +160,8 @@ class PaidAudioWorker:
                     media = await upload_audio_for_max(self.bot, track['audioUrl'])
                     sent = await self.bot.send_message(user_id=order['user_id'], text=f"🎵 Вариант {index + 1}: {track['title']}", attachments=[media])
                     if sent is None: raise RuntimeError('MAX did not confirm private audio delivery')
+                    await observe_delivery('song', order_id, order['user_id'], sent, media, slot=index, slots=len(tracks),
+                                           inputs=(order.get('preview_url'),), outputs=(track['audioUrl'],))
                 if not active():
                     text += f"\n\nВариант {index + 1}: {track['title']}\n{track['audioUrl']}"
                 keyboard.row(CallbackButton(text=f'Скачать вариант {index + 1}', payload=f'audio_paid_download:{order_id}:{index}'))

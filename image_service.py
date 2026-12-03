@@ -12,7 +12,7 @@ import textwrap
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from media_scratch import temporary_media
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -899,7 +899,7 @@ async def _generate_and_store(
                 image_bytes = await asyncio.to_thread(add_text_to_image, image_bytes, postcard_text, mode=postcard_mode)
             if preview_watermark:
                 image_bytes = await asyncio.to_thread(add_preview_watermark, image_bytes)
-            with TemporaryDirectory(prefix="botmax-images-") as directory:
+            with temporary_media(prefix="botmax-images-") as directory:
                 image_path = Path(directory) / "generated.png"
                 await asyncio.to_thread(image_path.write_bytes, image_bytes)
                 result_url = await asyncio.to_thread(_store_image, client, config, image_path)
@@ -1746,7 +1746,7 @@ async def create_cartoon_avatar_preview(original_image_url: str) -> str:
     marked = await asyncio.to_thread(add_preview_watermark, data)
     client = await asyncio.to_thread(_storage_client, config)
     try:
-        with TemporaryDirectory(prefix='cartoon-preview-') as directory:
+        with temporary_media(prefix='cartoon-preview-') as directory:
             path = Path(directory)/'preview.png'
             await asyncio.to_thread(path.write_bytes, marked)
             url = await asyncio.to_thread(_store_image, client, config, path)

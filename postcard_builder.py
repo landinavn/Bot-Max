@@ -8,6 +8,9 @@ from maxapi.context.state_machine import State, StatesGroup
 from maxapi.types import CallbackButton, PhotoAttachmentPayload
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from media_share import SHARE_TEXT, share_keyboard
+from media_retention import observe_delivery
+from media_lifecycle_runtime import mark_completed_context
 import database
 from config import POSTCARD_TEMPLATES, POSTCARD_REFERENCE_RULES
 from image_service import (generate_builder_postcard, validate_card_text, ImageModerationError,
@@ -45,13 +48,15 @@ TEMPLATE_GROUPS['newyear'] += tuple((scene.title,'ny_'+key) for key,scene in NEW
 class PostcardBuilderStates(StatesGroup):
     event=State(); custom_event=State(); branch=State(); photo_choice=State(); photo=State()
     subject=State(); custom_subject=State(); style=State(); details=State(); text=State(); ready=State()
-    group_count=State(); group_age=State()
+    group_count=State(); group_age=State(); music_photo=State()
 
 
-def keyboard(data,action,options):
+def keyboard(data,action,options, *, animation=False):
     b=InlineKeyboardBuilder()
     for key,label in options:
         b.row(CallbackButton(text=label,payload=f'{PREFIX}{action}:{key}:{data["token"]}'))
+    if animation:
+        b.row(CallbackButton(text='✨ Оживить фото',payload='cat_animation'))
     b.row(CallbackButton(text='🏠 Главное меню',payload='back_to_main'))
     return b.as_markup()
 
@@ -61,7 +66,11 @@ def confirmation_keyboard(key):
 
 
 def result_keyboard(key):
-    return keyboard({'token':key},'action',(('music','🎵 Наложить песню на открытку — 149 ₽'),('confirm','📥 Получить открытку ещё раз'),('restart','✨ Создать новую открытку')))
+    return keyboard({'token':key},'action',(
+        ('music','🎵 Наложить песню на открытку — 149 ₽'),
+        ('music_reload','📷 Загрузить готовую открытку для песни'),
+        ('confirm','📥 Получить открытку ещё раз'),('restart','✨ Создать новую открытку'),
+    ), animation=True)
 
 
 async def open_builder(event,context,reply):
@@ -147,15 +156,29 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                 await payment_needed(event,key,user);return
             row=await database.get_postcard_request(key,user)
         if row['status'] in ('generated','delivered'):
+            from media_lifecycle_runtime import retired
+
+            if row['status'] == 'delivered' and (not row['result_url'] or retired(row['result_url'])):
+                await reply(event, 'Откройте готовое вложение в истории чата. Для песни можно загрузить эту открытку снова.',
+                            attachments=[result_keyboard(key)])
+                return
             try:
                 with owned_delivery(row['result_url'],user):
                     image=await upload_image(event.bot,row['result_url'])
-                await reply(event,'Ваша открытка готова! 🎉\n\n🎵 Хотите добавить персональную песню? Это можно сделать отдельно за 149 ₽.',attachments=[image,result_keyboard(key)])
+                sent = await reply(
+                    event, 'Ваша открытка готова! 🎉\n\n🎵 Хотите добавить персональную песню? '
+                    'Это можно сделать отдельно за 149 ₽.\n\n' + SHARE_TEXT,
+                    attachments=[image, result_keyboard(key), share_keyboard()],
+                )
+                if sent is None:
+                    raise RuntimeError('MAX did not confirm delivery')
+                await observe_delivery("postcards", key, user, sent, image, inputs=(data.get('photo'),), outputs=(row['result_url'],))
                 await database.postcard_delivered(key,user)
                 if (await context.get_data()).get('token')==key:
                     await context.update_data(last_image_url=row['result_url'],card_text=data['text'],
                     photo={'url':data['photo']} if data.get('photo') else None,mode=data.get('template') or 'postcard_builder',
                     variants=[row['result_url']],sent_count=1)
+                    await mark_completed_context(context, (data.get('photo'), row['result_url']))
             except Exception as exc:
                 logger.event('request_failed',product='postcards',error=exc)
                 await reply(event,'Открытка сохранена. Нажмите кнопку ещё раз — повторим только отправку, без новой генерации и списания.',attachments=[result_keyboard(key)])
@@ -179,12 +202,20 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
         async with lock:
             if action=='action' and value=='confirm':
                 await confirm(event,context,token,user);return
-            if action=='action' and value=='music':
-                row=await database.get_postcard_request(token,user)
-                if not row or row['status'] not in ('generated','delivered') or not row.get('result_url'):
-                    await reply(event,'Сначала получите готовую открытку.');return
-                if offer_music is not None:
-                    await offer_music(event,context,row)
+            if action == 'action' and value in {'music', 'music_reload'}:
+                row = await database.get_postcard_request(token, user)
+                if not row or row['status'] not in ('generated', 'delivered'):
+                    await reply(event, 'Сначала получите готовую открытку.')
+                    return
+                from media_lifecycle_runtime import retired
+
+                if value == 'music_reload' or not row.get('result_url') or retired(row['result_url']):
+                    await context.set_data({'music_card_request': token})
+                    await context.set_state(PostcardBuilderStates.music_photo)
+                    await reply(event, 'Пришлите ранее полученную открытку как одно изображение. '
+                                       'Загрузка не расходует кредит. /cancel — отмена.')
+                elif offer_music is not None:
+                    await offer_music(event, context, row)
                 return
             data=await context.get_data();state=await context.get_state()
             if data.get('token')!=token:
@@ -236,6 +267,35 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                 await context.update_data(style=value)
                 await context.set_state(PostcardBuilderStates.details)
                 await reply(event,'Добавьте детали! Что еще должно быть на фоне? (Например: воздушные шарики, блестки, зимний лес) 🌲')
+
+    @router.message_created(PostcardBuilderStates.music_photo)
+    async def postcard_music_photo(event, context):
+        user = event.get_ids()[1]
+        if (user is None or event.message is None or event.message.recipient.chat_type != 'dialog'
+                or getattr(event.message.sender, 'is_bot', False) or offer_music is None):
+            return
+        lock = generation_locks.setdefault(user, asyncio.Lock())
+        async with lock:
+            if await context.get_state() != PostcardBuilderStates.music_photo:
+                return
+            token = (await context.get_data()).get('music_card_request')
+            row = await database.get_postcard_request(token, user) if token else None
+            if not row or row['status'] not in ('generated', 'delivered'):
+                await reply(event, 'Открытка недоступна.')
+                return
+            photos = [item.payload for item in (event.message.body.attachments or ())
+                      if item.type == 'image' and isinstance(item.payload, PhotoAttachmentPayload) and item.payload.url]
+            if len(photos) != 1:
+                await reply(event, 'Пришлите одну готовую открытку изображением.')
+                return
+            try:
+                replacement = await retain_image_url(photos[0].url)
+            except Exception:
+                await reply(event, 'Фото не сохранилось. Попробуйте отправить его ещё раз.')
+                return
+            if (await context.get_data()).get('music_card_request') != token:
+                return
+            await offer_music(event, context, {**row, 'original_result_url': row['result_url'], 'result_url': replacement})
 
     @router.message_created(PostcardBuilderStates.photo)
     async def postcard_builder_photo(event,context):

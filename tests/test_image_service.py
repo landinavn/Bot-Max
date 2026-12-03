@@ -23,6 +23,7 @@ from maxapi.enums.upload_type import UploadType
 from maxapi.types import AttachmentPayload, AttachmentUpload
 from PIL import Image
 
+import media_scratch
 import image_service as service
 import max_client
 from config import Config
@@ -337,9 +338,9 @@ async def test_generation_uploads_temp_file_and_removes_it(
     register_generation(api, payload={"data": [item]})
     if response_format == "url":
         api.get(result_url, body=PNG)
-    original_temp_directory = service.TemporaryDirectory
+    original_temp_directory = media_scratch.TemporaryDirectory
     monkeypatch.setattr(
-        service, "TemporaryDirectory", lambda **kwargs: original_temp_directory(dir=tmp_path, **kwargs),
+        media_scratch, "TemporaryDirectory", lambda **kwargs: original_temp_directory(dir=tmp_path, **kwargs),
     )
     paths = []
 
@@ -366,9 +367,9 @@ async def test_generation_uploads_temp_file_and_removes_it(
 
 async def test_generation_removes_temp_file_after_storage_error(config, storage, api, tmp_path, monkeypatch):
     register_generation(api)
-    original_temp_directory = service.TemporaryDirectory
+    original_temp_directory = media_scratch.TemporaryDirectory
     monkeypatch.setattr(
-        service, "TemporaryDirectory", lambda **kwargs: original_temp_directory(dir=tmp_path, **kwargs),
+        media_scratch, "TemporaryDirectory", lambda **kwargs: original_temp_directory(dir=tmp_path, **kwargs),
     )
     paths = []
 

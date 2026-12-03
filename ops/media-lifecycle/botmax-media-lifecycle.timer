@@ -1,0 +1,10 @@
+[Unit]
+Description=Review and clean eligible Bot-Max media
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=90
+Persistent=true
+
+[Install]
+WantedBy=timers.target

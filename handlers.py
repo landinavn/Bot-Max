@@ -10,7 +10,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from urllib.parse import unquote, urlencode, urlsplit, parse_qsl, urlunsplit
+from urllib.parse import urlencode, urlsplit, parse_qsl, urlunsplit
 from uuid import uuid4
 from time import time_ns
 from weakref import WeakValueDictionary
@@ -32,6 +32,9 @@ from maxapi.types import (
     PhotoAttachmentPayload,
     AttachmentUpload,
 )
+from media_share import RETIRED_SHARE_TEXT, SHARE_TEXT, share_keyboard
+from media_retention import observe_delivery
+from media_lifecycle_runtime import mark_completed_context
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard, home_button
 from newyear_card_flow import HOME_BUTTON as NEWYEAR_HOME_BUTTON
@@ -60,9 +63,10 @@ from database import (
     PHOTO_TARIFFS,PHOTO_PACKAGE_SIZES,get_photo_results,get_photo_package_balance,save_photo_result,
     create_photo_order, get_photo_order, update_photo_order, CARTOON_TARIFFS, create_cartoon_order, get_cartoon_order, latest_paid_cartoon, finish_cartoon_order, update_cartoon_order,
     get_musical_order, create_prepaid_musical_order, create_prepaid_musical_upsell,
-    save_musical_draft, set_musical_inputs,
+    can_replace_paid_upsell_image, replace_paid_upsell_image, get_open_upsell_for_postcard, recent_open_musical_upsells,
+    save_musical_draft, set_musical_inputs, update_musical_order,
     deduct_credit, get_user, grant_free_trial, get_global_stats, increment_generations,
-    record_first_start, save_yclid, get_source_stats, get_stats_by_source, get_ad_source_counts, AD_SOURCE_LABELS, register_shared_image, get_shared_image,
+    record_first_start, save_yclid, get_source_stats, get_stats_by_source, get_ad_source_counts, AD_SOURCE_LABELS,
     get_all_counters, increment_counter,
     get_advanced_stats, update_user_activity, mark_user_inactive, get_active_user_ids,
     is_promo_active, PromoUnavailableError, get_users_by_activity, start_broadcast_promo,
@@ -347,9 +351,8 @@ CARD_TEXT_PROMPT = (
     "• «С Новым годом, [Имя]! Пусть новый год принесёт только лучшее, а все мечты обязательно сбудутся!»\n\n"
     "Напиши свой текст (до 200 символов) или /cancel для отмены:"
 )
-SHARED_WELCOME = (
-    "Привет! Твой друг поделился с тобой этой открыткой. Хочешь создать такую же с твоим лицом?"
-)
+
+
 CHANNEL_TEXT = (
     "✨ Понравилась твоя карта желаний?\n\n"
     "Присоединяйся к нашему каналу «Жизнь мечты | Как изменить свою жизнь». "
@@ -904,6 +907,8 @@ class PosterStates(StatesGroup):
     waiting_for_video_song = State()
     waiting_for_video_song_phrase = State()
     waiting_for_video_payment = State()
+    waiting_for_paid_music_reupload = State()
+    waiting_for_saved_music_image = State()
     waiting_for_video_teacher_details = State()
     generating_video_teacher = State()
     waiting_for_song_setup = State()
@@ -1535,9 +1540,12 @@ def create_router(
                             raise RuntimeError("MAX не подтвердил отправку фотографии.")
                         if (await context.get_data()).get("photosession_session_id") != session_id:
                             return
+                        await observe_delivery('photosession', session_id, user_id, sent, image, slot=index, slots=total,
+                                               inputs=(photo,), outputs=(urls[index],))
                         await context.update_data(photosession_sent_count=index + 1)
                 await context.update_data(photosession_complete=True)
                 await context.set_state(PosterStates.waiting_for_mode)
+                await mark_completed_context(context, (photo, urls))
                 await _reply(event, f"Готово! Все {total} {photo_word} отправлены.", attachments=[main_keyboard()])
             except Exception as exc:
                 logger.error("Ошибка фотосессии для %s: %s", user_id, exc, exc_info=True)
@@ -1588,7 +1596,7 @@ def create_router(
         message = event.message
         if message is None:
             return
-        from legacy_image_storage import enabled as legacy_auth_images, owned_delivery, uses_attachment
+        from legacy_image_storage import enabled as legacy_auth_images, owned_delivery
         if legacy_auth_images() and getattr(message.recipient, 'chat_type', None) != 'dialog':
             await _reply(event, 'Для получения изображения откройте личный чат с ботом.')
             return
@@ -1646,7 +1654,6 @@ def create_router(
                     fixed_text = data.get("fixed_card_text")
                     if data.get("fixed_card_text_source") != text or not fixed_text:
                         fixed_text = await fix_text_with_ai(text)
-                        logger.info("Исходный текст: %s | Исправленный: %s", text, fixed_text)
                         data = await context.update_data(
                             fixed_card_text=fixed_text, fixed_card_text_source=text,
                         )
@@ -1692,15 +1699,20 @@ def create_router(
                     raise
                 if sent is None:
                     raise RuntimeError("MAX не подтвердил отправку плаката.")
+                await observe_delivery("postcards" if is_postcard else "vision_board", data["batch_id"],
+                                       credit_user_id, sent, image, slot=index, slots=len(urls),
+                                       inputs=(data.get('photo'), data.get('my_photo')), outputs=(urls[index],))
                 await context.update_data(
                     sent_count=index + 1, last_image_url=urls[index],
                     last_image_batch_id=data["batch_id"],
                 )
             data = await context.get_data()
             if is_postcard and not data.get('video_upsell_sent'):
-                keyboard = InlineKeyboardBuilder().row(
-                    CallbackButton(text='🎵 Наложить песню на открытку — 149 ₽', payload='upsell_music')
-                ).as_markup()
+                buttons = InlineKeyboardBuilder().row(
+                    CallbackButton(text='🎵 Наложить песню на открытку — 149 ₽', payload='upsell_music'))
+                buttons.row(CallbackButton(text='📷 Загрузить полученную открытку', payload='music_attach_saved'))
+                buttons.row(CallbackButton(text='✨ Оживить фото', payload='cat_animation'))
+                keyboard = buttons.as_markup()
                 await _reply(event, VIDEO_UPSELL_TEXT, attachments=[keyboard])
                 await context.update_data(video_upsell_sent=True)
             if mode == "mode_vision" and not data.get("channel_invite_sent"):
@@ -1709,14 +1721,8 @@ def create_router(
                 ).as_markup()
                 await _reply(event, CHANNEL_TEXT, attachments=[keyboard])
                 await context.update_data(channel_invite_sent=True)
-            from private_media import is_private
-            from legacy_media import is_bucket_url
-            if (not data.get("share_prompt_sent") and not is_private(urls[0])
-                    and not uses_attachment(urls[0]) and not is_bucket_url(urls[0])):
-                token = await register_shared_image(urls[0])
-                share_url = bot_link + "?" + urlencode({"start": "share_" + token})
-                keyboard = InlineKeyboardBuilder().row(LinkButton(text="🔗 Поделиться", url=share_url)).as_markup()
-                await _reply(event, "👇 Хочешь поделиться с друзьями?", attachments=[keyboard])
+            if not data.get("share_prompt_sent"):
+                await _reply(event, SHARE_TEXT, attachments=[share_keyboard()])
                 await context.update_data(share_prompt_sent=True)
             if not is_admin:
                 user = await get_user(credit_user_id)
@@ -1798,6 +1804,7 @@ def create_router(
             return
         # Сохраняем режим для «Ещё» и кэш результата для повторной отправки.
         await context.set_state(None)
+        await mark_completed_context(context, (photo, urls))
 
     @router.message_created(Command('process_pending_videos'))
     async def process_pending_videos(event: MessageCreated):
@@ -1838,6 +1845,9 @@ def create_router(
                             attachments=attachments)
                         if sent is None:
                             raise RuntimeError('MAX не подтвердил отправку видео.')
+                        product = 'musical_card' if job.get('render_kind') == 'musical' else 'cartoon'
+                        await observe_delivery(product, str(job['id']), job['user_id'], sent, attachments[-1],
+                                               inputs=(job['avatar_url'], job['song_url']), outputs=(result,))
                         await mark_video_completed(job['id'])
                         await send_repeat_offer(event.bot,job['user_id'],'music_card' if job.get('render_kind')=='musical' else 'cartoon',
                                                 'pending:'+str(job['id']),admin_user_id=admin_user_id)
@@ -2505,6 +2515,11 @@ def create_router(
                 return
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
+        if isinstance(payload, str) and payload.startswith("share_"):
+            await _reply(event, RETIRED_SHARE_TEXT, attachments=[create_own_keyboard()])
+            if trial_granted:
+                await _reply(event, "Вам начислен 1 бесплатный кредит!")
+            return
         from commercial_recovery import allowed
         if allowed('ded_moroz') and isinstance(payload,str) and payload.startswith('dm_paid_'):
             from ded_moroz import enter
@@ -2518,21 +2533,6 @@ def create_router(
             if active:
                 from ded_moroz import enter
                 await enter(event,context,admin_user_id,key=active['id']);return
-        if isinstance(payload, str) and payload.startswith("share_"):
-            image_url = await get_shared_image(unquote(payload.removeprefix("share_")))
-            from legacy_media import is_bucket_url
-            if image_url is not None and not is_bucket_url(image_url):
-                try:
-                    image = await upload_image_for_max(event.bot, image_url)
-                    await _reply(event, SHARED_WELCOME, attachments=[image, create_own_keyboard()])
-                except Exception as exc:
-                    await log_max_error(exc, logger)
-                    await _reply(event, SHARED_WELCOME + "\nКартинку сейчас не удалось загрузить.",
-                                 attachments=[create_own_keyboard()])
-                if trial_granted:
-                    await _reply(event, "Вам начислен 1 бесплатный кредит!")
-                return
-            await _reply(event, "Эта ссылка на картинку недоступна. Вы можете создать свою.")
         try:
             path = EXAMPLES_DIR / MAIN_SCREEN_IMAGE
             if not path.is_file():
@@ -3285,6 +3285,15 @@ def create_router(
                 if admin_user_id is None:
                     raise RuntimeError('ADMIN_USER_ID не настроен.')
                 materials = data['custom_materials']
+                from media_dependency_inventory import observe_manual_handoff
+                case = data.get('custom_lifecycle_case') or uuid4().hex
+                await context.update_data(custom_lifecycle_case=case)
+                await observe_manual_handoff(case, materials)
+                from media_lifecycle_runtime import configured, hold_manual
+
+                await asyncio.to_thread(hold_manual, case, user_id, materials)
+                if configured():
+                    text += '\nКод заявки: ' + case
                 # Не повторяем уже доставленные части при сбое следующей отправки.
                 for index in range(data.get('custom_delivery_index', 0), (len(materials) + 2) // 3):
                     images = []
@@ -3859,7 +3868,6 @@ def create_router(
                 data['video_merged_url'] = await render_video_with_song(data, original, data['chosen_song'])
             else:
                 source = [original, prompt]
-                logger.info('Промпт для Kling (%s): %s', data['cartoon_theme'], prompt)
                 if data.get('cartoon_kling_source') != source:
                     data.update(cartoon_kling_source=source, cartoon_kling_task_id=None, cartoon_kling_video_url=None)
                 async def save_created_task(task_id):
@@ -3899,6 +3907,10 @@ def create_router(
             if sent is None:
                 raise RuntimeError('MAX не подтвердил отправку мульт-открытки.')
             if (await context.get_data()).get('cartoon_session_id') == session:
+                await observe_delivery('cartoon', data.get('cartoon_order_id') or session, user_id, sent, video,
+                                       inputs=(original, full_song, data.get('cartoon_kling_video_url'),
+                                               data.get('cartoon_avatar_url'), data.get('photo')),
+                                       outputs=(data['video_merged_url'],))
                 if data.get('cartoon_order_id'):
                     await finish_cartoon_order(data['cartoon_order_id'], user_id)
                 await increment_counter('video_success', user_id=user_id)
@@ -3906,6 +3918,8 @@ def create_router(
                     from mother_stats import record
                     await record(user_id,mother_event(data,'mother_cartoon_ready'),str(data.get('cartoon_order_id') or session))
                 await context.set_state(PosterStates.waiting_for_mode)
+                await mark_completed_context(context, (original, full_song, data.get('cartoon_kling_video_url'),
+                                                       data.get('cartoon_avatar_url'), data.get('photo'), data.get('video_merged_url')))
                 await send_repeat_offer(event.bot,user_id,'cartoon','cartoon:'+str(data.get('cartoon_order_id') or session),admin_user_id=admin_user_id)
                 await send_video_share(event.bot, user_id, bot_link=bot_link)
         except Exception:
@@ -4185,6 +4199,76 @@ def create_router(
         else:
             await show_video_songs(event,context)
 
+    async def show_saved_music_upsell(event, order):
+        if order['status'] != 'paid':
+            markup = InlineKeyboardBuilder()
+            if order['payment_link']:
+                markup.row(LinkButton(text=f"Оплатить {order['amount_kopecks'] // 100} ₽", url=order['payment_link']))
+            markup.row(CallbackButton(text='Проверить оплату', payload='music_resume:'+order['order_id']))
+            markup.row(CallbackButton(text='🏠 Главная страница', payload='back_to_main'))
+            await _reply(event, 'Для этой открытки уже есть счёт. Если ссылка не открывается, обратитесь в поддержку.',
+                         attachments=[markup.as_markup()])
+            return
+        if can_replace_paid_upsell_image(order, event.get_ids()[1]) and not order['running']:
+            await _reply(event, 'Оплата и готовая песня сохранены. Можно загрузить открытку для повторной сборки.',
+                         attachments=[navigation_keyboard((('📷 Загрузить готовую открытку',
+                                                             'music_replace_image:'+order['order_id']),))])
+            return
+        text = ('Оплата подтверждена. Песня и музыкальная открытка создаются автоматически. Готовое видео пришлём сюда.'
+                if not order['failed'] else 'Оплата сохранена. Не удалось завершить заказ, напишите в поддержку: '+order['order_id'])
+        if order['delivered'] and order['result_url']:
+            text = 'Ваша музыкальная открытка готова: '+order['result_url']
+        await _reply(event, text, attachments=[main_keyboard()])
+
+    @router.message_callback(F.callback.payload.startswith('music_replace_image:'))
+    async def start_paid_music_reupload(event, context):
+        await event.ack(notification='Проверяю заказ…')
+        if event.message is None or event.message.recipient.chat_type != 'dialog':
+            return
+        user = event.get_ids()[1]
+        order_id = event.callback.payload.removeprefix('music_replace_image:')
+        order = await get_musical_order(order_id)
+        if not can_replace_paid_upsell_image(order, user) or order['running']:
+            await _reply(event, 'Этот заказ сейчас не принимает замену фото.')
+            return
+        await context.clear()
+        await context.update_data(music_reupload_order=order_id)
+        await context.set_state(PosterStates.waiting_for_paid_music_reupload)
+        await _reply(event, 'Отправьте ранее полученную открытку как одно изображение. Повторной оплаты не будет. /cancel — отмена.')
+
+    async def collect_paid_music_reupload(event, context):
+        user = event.get_ids()[1]
+        if user is None or event.message is None or event.message.recipient.chat_type != 'dialog' or is_bot_message(event):
+            return
+        lock = generation_locks.setdefault(user, asyncio.Lock())
+        async with lock:
+            if await context.get_state() != PosterStates.waiting_for_paid_music_reupload:
+                return
+            order_id = (await context.get_data()).get('music_reupload_order')
+            order = await get_musical_order(order_id) if order_id else None
+            if not can_replace_paid_upsell_image(order, user) or order['running']:
+                await _reply(event, 'Заказ уже изменился. Откройте его по прежней кнопке продолжения.')
+                return
+            photos = [item.payload for item in (event.message.body.attachments or ())
+                      if item.type == 'image' and isinstance(item.payload, PhotoAttachmentPayload) and item.payload.url]
+            if len(photos) != 1:
+                await _reply(event, 'Пришлите одну готовую открытку изображением.')
+                return
+            try:
+                replacement = await retain_image_url(photos[0].url)
+                if (await context.get_data()).get('music_reupload_order') != order_id:
+                    return
+                changed = await replace_paid_upsell_image(order_id, user, order['image_url'], replacement)
+            except Exception:
+                await _reply(event, 'Не удалось сохранить открытку. Отправьте её ещё раз.')
+                return
+            if not changed:
+                await _reply(event, 'Заказ уже изменился. Откройте его по прежней кнопке продолжения.')
+                return
+            await context.clear()
+            await context.set_state(PosterStates.waiting_for_mode)
+            await _reply(event, 'Открытка сохранена. Бот соберёт видео с уже готовой песней по вашему оплаченному заказу.')
+
     @router.message_callback(F.callback.payload.startswith('music_resume:'))
     async def music_resume(event: MessageCallback,context: MemoryContext):
         await event.ack(notification='Проверяю оплату…')
@@ -4196,11 +4280,7 @@ def create_router(
             await _reply(event,'Оплата ещё не подтверждена. После оплаты нажмите «Продолжить после оплаты».')
             return
         if order['tariff']=='upsell':
-            text = ('Оплата подтверждена. Песня и музыкальная открытка создаются автоматически. Готовое видео пришлём сюда.'
-                    if not order['failed'] else 'Оплата сохранена. Не удалось завершить заказ, напишите в поддержку: '+order['order_id'])
-            if order['delivered'] and order['result_url']:
-                text = 'Ваша музыкальная открытка готова: '+order['result_url']
-            await _reply(event,text,attachments=[main_keyboard()])
+            await show_saved_music_upsell(event, order)
             return
         if await context.get_state() in (PosterStates.generating,PosterStates.generating_video_teacher):
             await _reply(event,'Создание уже выполняется. Пожалуйста, подождите.')
@@ -4233,6 +4313,51 @@ def create_router(
                 text = '🎵 Создаем музыкальную открытку! Выберите стиль открытки:'
             await send_menu_examples(event, filenames)
             await _reply(event, text, attachments=[video_style_keyboard(target)])
+
+    @router.message_callback(F.callback.payload == 'music_attach_saved')
+    async def start_saved_music_image(event, context):
+        await event.ack(notification='Открываю…')
+        user = event.get_ids()[1]
+        if not user or event.message is None or event.message.recipient.chat_type != 'dialog':
+            return
+        existing = await recent_open_musical_upsells(user)
+        if len(existing) == 1:
+            await show_saved_music_upsell(event, existing[0])
+            return
+        if existing:
+            await _reply(event, 'У вас есть незавершённые музыкальные открытки. Откройте нужный заказ по прежней кнопке.')
+            return
+        await context.clear()
+        await context.update_data(music_saved_reload=True)
+        await context.set_state(PosterStates.waiting_for_saved_music_image)
+        await _reply(event, 'Прикрепите ранее полученную открытку как одно изображение. /cancel — отмена.')
+
+    @router.message_created(PosterStates.waiting_for_saved_music_image)
+    async def collect_saved_music_image(event, context):
+        user = event.get_ids()[1]
+        if not user or event.message is None or event.message.recipient.chat_type != 'dialog' or is_bot_message(event):
+            return
+        async with generation_locks.setdefault(user, asyncio.Lock()):
+            if await context.get_state() != PosterStates.waiting_for_saved_music_image:
+                return
+            if await recent_open_musical_upsells(user):
+                await _reply(event, 'Продолжите существующий заказ по прежней кнопке в чате.')
+                return
+            photos = [item.payload.url for item in (event.message.body.attachments or ())
+                      if item.type == 'image' and isinstance(item.payload, PhotoAttachmentPayload) and item.payload.url]
+            if len(photos) != 1:
+                await _reply(event, 'Прикрепите одну открытку изображением.')
+                return
+            try:
+                image_url = await retain_image_url(photos[0])
+            except Exception:
+                await _reply(event, 'Не удалось сохранить открытку. Прикрепите её ещё раз.')
+                return
+            if await context.get_state() != PosterStates.waiting_for_saved_music_image:
+                return
+            await context.update_data(mode='mode_modern_card', video_flow=True, video_product='upsell',
+                                      video_amount_kopecks=14900, video_source_image=image_url)
+            await show_video_songs(event, context)
 
     @router.message_callback(F.callback.payload.in_({'upsell_music', 'upsell_animate', 'upsell_video'}))
     async def video_upsell(event: MessageCallback, context: MemoryContext):
@@ -4466,11 +4591,17 @@ def create_router(
                         home_button()).as_markup(), video_attachment])
                 if sent is None:
                     raise RuntimeError('MAX не подтвердил отправку музыкальной открытки.')
+                await observe_delivery('musical_card', generation_id, user_id, sent, video_attachment,
+                                       inputs=(video_data.get('video_source_image'), video_data.get('photo'),
+                                               video_data.get('chosen_song_url'), video_data.get('video_song_url')),
+                                       outputs=(result,))
                 await context.update_data(video_complete=True, video_result_url=result)
                 if data.get('mode') in MOTHER_MODES:
                     from mother_stats import record
                     await record(user_id,mother_event(data,'mother_music_ready'),str(data.get('music_prepaid_id') or data.get('video_generation_id') or result))
                 await context.set_state(PosterStates.waiting_for_mode)
+                await mark_completed_context(context, (video_data.get('video_source_image'), video_data.get('photo'),
+                                                        video_data.get('chosen_song_url'), video_data.get('video_song_url'), result))
                 await send_video_share(event.bot, event.get_ids()[1], bot_link=bot_link)
             except Exception:
                 logger.exception('Ошибка создания музыкальной открытки:')
@@ -4531,6 +4662,25 @@ def create_router(
         await context.set_state(PosterStates.generating)
         checkout = dict(await context.get_data())
         try:
+            source = checkout.get('music_builder_request')
+            from_saved = checkout.get('music_saved_reload') is True
+            if from_saved:
+                existing_orders = await recent_open_musical_upsells(event.get_ids()[1])
+                if existing_orders:
+                    await show_saved_music_upsell(event, existing_orders[0])
+                    return
+            if source:
+                user = event.get_ids()[1]
+                from database import get_postcard_request
+
+                card = await get_postcard_request(source, user)
+                if not card or card['status'] not in ('generated', 'delivered'):
+                    await _reply(event, 'Открытка недоступна.')
+                    return
+                existing = await get_open_upsell_for_postcard(source, user, card['result_url'])
+                if existing and (existing['status'] == 'paid' or existing['payment_link']):
+                    await show_saved_music_upsell(event, existing)
+                    return
             # The finished postcard already exists. No image/music generation before payment.
             image_url = checkout.get('video_source_image')
             details = (checkout.get('video_song_phrase') or checkout.get('video_teacher_details')
@@ -4572,9 +4722,16 @@ def create_router(
                 await _reply(event, 'Этот заказ уже оплачен. Музыкальная открытка будет отправлена автоматически.', attachments=[keyboard.as_markup()])
                 return
             if not order:
-                order_id = f'music_{event.get_ids()[1]}_{uuid4().hex}'
-                order_id=await create_prepaid_musical_upsell(order_id,event.get_ids()[1],image_url,draft)
+                new_order_id = f'music_{event.get_ids()[1]}_{uuid4().hex}'
+                order_id = await create_prepaid_musical_upsell(
+                    new_order_id, event.get_ids()[1], image_url, draft,
+                    **({'source_postcard_id': source} if source else {}),
+                    **({'exclusive_active': True} if from_saved else {}),
+                )
                 order = await get_musical_order(order_id)
+                if order['status'] == 'paid' or (from_saved and order_id != new_order_id):
+                    await show_saved_music_upsell(event, order)
+                    return
             if (await context.get_data()).get('music_checkout_session') != token:
                 return
             await context.update_data(music_checkout_id=order_id, music_checkout_source=key)
@@ -4583,6 +4740,8 @@ def create_router(
             if order.get('promo_token'):
                 text+=' Скидка 20%.'
             link = await payments.create_musical_payment_link(order_id=order_id, amount=price, description=order['product_name'])
+            if source or from_saved:
+                await update_musical_order(order_id, payment_link=link)
             if (await context.get_data()).get('music_checkout_session') != token:
                 return
             sent = await _reply(event, text, attachments=[InlineKeyboardBuilder().row(
@@ -4727,7 +4886,7 @@ def create_router(
         await _reply(event, AUDIO_GIFT_SCENARIOS[payload][1],
                      attachments=[navigation_keyboard((("⬅️ Назад", "gift_choose_scenario"),))])
 
-    async def send_song_result(event, tracks: list[dict], audio_format: str, *, can_regenerate=True) -> None:
+    async def send_song_result(event, tracks: list[dict], audio_format: str, *, can_regenerate=True, operation=None) -> None:
         text = "🎧 Ваши треки готовы!" if len(tracks) > 1 else "🎧 Ваша песня готова!"
         from commercial_recovery import active
         buttons = []
@@ -4748,7 +4907,11 @@ def create_router(
         keyboard = InlineKeyboardBuilder()
         for label, payload in buttons:
             keyboard.row(LinkButton(text=label, url=SUPPORT_URL) if payload == 'help_support' else CallbackButton(text=label, payload=payload))
-        await _reply(event, text, attachments=[*media, keyboard.as_markup()])
+        sent = await _reply(event, text, attachments=[*media, keyboard.as_markup()])
+        if operation and sent is not None:
+            for index, (track, uploaded) in enumerate(zip(tracks, media)):
+                await observe_delivery('song', operation, event.get_ids()[1], sent, uploaded, slot=index,
+                                       slots=len(tracks), outputs=(track['audioUrl'],))
 
     async def generate_gift_preview(event, context):
         user_id = event.get_ids()[1]
@@ -4963,7 +5126,8 @@ def create_router(
             state = await context.get_state()
             if data.get("audio_format") == audio_format and data.get("audio_tracks"):
                 await event.ack(notification="Показываю готовые треки…")
-                await send_song_result(event, data["audio_tracks"], audio_format, can_regenerate=not data.get('audio_regeneration_used'))
+                await send_song_result(event, data["audio_tracks"], audio_format,
+                                       can_regenerate=not data.get('audio_regeneration_used'), operation=data.get('audio_session_id'))
                 return
             expected = PosterStates.waiting_for_audio_fun_payment if audio_format == "fun" else PosterStates.waiting_for_gift_preview
             scenario = data.get("song_scenario" if audio_format == "fun" else "gift_scenario")
@@ -5014,7 +5178,9 @@ def create_router(
                 tracks = song_tracks(result)
                 await context.update_data(audio_tracks=tracks)
                 await context.set_state(PosterStates.waiting_for_audio_result)
-                await send_song_result(event, tracks, audio_format, can_regenerate=not data.get('audio_regeneration_used'))
+                await send_song_result(event, tracks, audio_format, can_regenerate=not data.get('audio_regeneration_used'),
+                                       operation=session)
+                await mark_completed_context(context, (tracks,))
             except InvalidSongArguments as exc:
                 logger.exception("ОШИБКА ГЕНЕРАЦИИ ПЕСНИ: %s", exc)
                 if await session_current():
@@ -5741,6 +5907,12 @@ def create_router(
         if not allowed('musical_card'):
             await _reply(event, 'Музыкальные открытки временно недоступны. Ваша открытка сохранена.')
             return
+        user = event.get_ids()[1]
+        old_result = request.get('original_result_url', request['result_url'])
+        existing = await get_open_upsell_for_postcard(request['request_id'], user, old_result)
+        if existing:
+            await show_saved_music_upsell(event, existing)
+            return
         draft = json.loads(request['data'])
         mode = draft.get('template')
         if mode not in POSTCARD_PROMPTS:
@@ -5749,8 +5921,9 @@ def create_router(
                     'halloween':'mode_halloween','march':'mode_8march'}.get(draft['event'],'mode_modern_card')
         await context.clear()
         await context.update_data(mode=mode, photo={'url': draft.get('photo') or request['result_url']},
-            card_text=draft['text'], last_image_url=request['result_url'], video_source_image=request['result_url'],
-            video_flow=True, video_product='upsell', video_amount_kopecks=14900)
+            card_text=draft.get('text', ''), last_image_url=request['result_url'], video_source_image=request['result_url'],
+            video_flow=True, video_product='upsell', video_amount_kopecks=14900,
+            music_builder_request=request['request_id'])
         await increment_counter('click_music_upsell_149', user_id=event.get_ids()[1])
         await show_video_songs(event, context)
 
@@ -6766,6 +6939,8 @@ def create_router(
     async def generating(event: MessageCreated) -> None:
         if not is_bot_message(event):
             await _reply(event, "Плакат уже создаётся. Пожалуйста, подождите.")
+
+    router.message_created(PosterStates.waiting_for_paid_music_reupload)(collect_paid_music_reupload)
 
     @router.message_created(PosterStates.waiting_for_animation_photo)
     async def collect_animation_photo(event: MessageCreated, context: MemoryContext):

@@ -1048,7 +1048,9 @@ async def test_postcard_requires_custom_text_and_uses_shared_balance(credit_db, 
         video_buttons = video_offers[0].kwargs['attachments'][0].payload.buttons
         assert video_buttons[0][0].payload == 'upsell_music'
         assert video_buttons[0][0].text == '🎵 Наложить песню на открытку — 149 ₽'
-        assert len(video_buttons) == 1 and len(video_buttons[0]) == 1
+        assert [[button.payload for button in row] for row in video_buttons] == [
+            ['upsell_music'], ['music_attach_saved'], ['cat_animation'],
+        ]
         assert not await credit_db.check_song_promo(456)
     else:
         assert not any(call.args and call.args[0] == handlers.VIDEO_UPSELL_TEXT for call in event.message.answer.await_args_list)
@@ -1279,8 +1281,8 @@ async def test_source_stats_include_generation_and_actual_paid_amount(credit_db)
 
 
 @pytest.mark.parametrize("mode", ["mode_vision", *handlers.POSTCARD_PROMPTS])
-async def test_all_modes_send_persistent_bot_share_link_and_only_vision_invites_to_channel(credit_db, mode):
-    from urllib.parse import urlsplit, parse_qs
+async def test_all_modes_offer_forwarding_and_only_vision_invites_to_channel(credit_db, mode):
+    import aiosqlite
     await credit_db.add_credits(456, 2)
     image_url = "https://cdn.example/generated.png"
     vision, card = AsyncMock(return_value=[image_url]), AsyncMock(return_value=[image_url])
@@ -1299,13 +1301,12 @@ async def test_all_modes_send_persistent_bot_share_link_and_only_vision_invites_
         await call_handler(router, "collect_card_text", event, context)
         card.assert_awaited_once_with("https://photos.example.com/source.png", mode, "Оля, счастья и добра!", **role_generation_kwargs(mode))
     calls = event.message.answer.await_args_list
-    share = next(c for c in calls if c.args and c.args[0] == "👇 Хочешь поделиться с друзьями?")
+    share = next(c for c in calls if c.args and c.args[0] == handlers.SHARE_TEXT)
     button = share.kwargs["attachments"][0].model_dump()["payload"]["buttons"][0][0]
-    assert button["type"] == "link" and button["text"] == "🔗 Поделиться"
-    assert button["url"].startswith("https://max.ru/custom_bot?start=share_")
-    payload = parse_qs(urlsplit(button["url"]).query)["start"][0]
-    assert len(payload) <= 128
-    assert await credit_db.get_shared_image(payload.removeprefix("share_")) == image_url
+    assert button["type"] == "link" and button["text"] == "Открыть бот"
+    assert button["url"] == "https://max.ru/se14596751_1_bot"
+    async with aiosqlite.connect(credit_db.DATABASE_PATH) as db:
+        assert await (await db.execute("SELECT COUNT(*) FROM shared_images")).fetchone() == (0,)
     invites = [c for c in calls if c.args and c.args[0] == handlers.CHANNEL_TEXT]
     assert len(invites) == (1 if mode == "mode_vision" else 0)
     if invites:
@@ -1317,10 +1318,14 @@ async def test_all_modes_send_persistent_bot_share_link_and_only_vision_invites_
 
 
 @pytest.mark.parametrize("entry", ["command", "bot_started"])
-async def test_share_entry_shows_friends_image_and_create_own_menu(credit_db, monkeypatch, event_replies, max_image_upload, entry):
+async def test_retired_share_entry_offers_creation_without_downloading(credit_db, monkeypatch, event_replies, max_image_upload, entry):
+    import aiosqlite
     monkeypatch.setattr(handlers, "_reply", event_replies)
+    token = "old-registered-token"
     url = "https://cdn.example/friend.png"
-    token = await credit_db.register_shared_image(url)
+    async with aiosqlite.connect(credit_db.DATABASE_PATH) as db:
+        await db.execute("INSERT INTO shared_images(token,image_url) VALUES(?,?)", (token, url))
+        await db.commit()
     await credit_db.init_db()  # Simulate a restart and an empty FSM session.
     router = create_router()
     context = MemoryContext(chat_id=123, user_id=789)
@@ -1332,9 +1337,9 @@ async def test_share_entry_shows_friends_image_and_create_own_menu(credit_db, mo
         event = bot_started_event("share_" + token, user_id=789)
         name = "bot_started"
     await call_handler(router, name, event, context)
-    max_image_upload.assert_awaited_once_with(event.bot, url)
+    max_image_upload.assert_not_awaited()
     greeting = event.bot.send_message.await_args_list[0]
-    assert greeting.kwargs["text"] == handlers.SHARED_WELCOME
+    assert greeting.kwargs["text"] == handlers.RETIRED_SHARE_TEXT
     assert greeting.kwargs["user_id"] == 789
     buttons = greeting.kwargs["attachments"][-1].model_dump()["payload"]["buttons"]
     assert buttons[0][0]["text"] == "Создать свою"
@@ -1380,7 +1385,7 @@ async def test_failed_share_message_retry_does_not_regenerate_or_resend_image(cr
     event = message_event("С добрым утром, Аня!")
 
     async def reply(text=None, **kwargs):
-        if text == "👇 Хочешь поделиться с друзьями?":
+        if text == handlers.SHARE_TEXT:
             raise RuntimeError("share message failed")
         return object()
 
@@ -2270,7 +2275,7 @@ async def test_vision_channel_invitation_immediately_follows_image(credit_db):
     assert button["text"] == "Перейти в канал"
     assert button["type"] == "link"
     assert button["url"] == "https://max.ru/se14596751_biz"
-    assert messages[image_index + 2]["text"] == "👇 Хочешь поделиться с друзьями?"
+    assert messages[image_index + 2]["text"] == handlers.SHARE_TEXT
 
 
 @pytest.mark.parametrize("confirmed", [False, True])
@@ -2295,7 +2300,7 @@ async def test_vision_invitation_not_duplicated_after_share_retry(credit_db):
     fail_share = True
     async def reply(text=None, **kwargs):
         nonlocal fail_share
-        if text == "👇 Хочешь поделиться с друзьями?" and fail_share:
+        if text == handlers.SHARE_TEXT and fail_share:
             fail_share = False
             raise RuntimeError("share failed")
         return object()
@@ -2462,7 +2467,8 @@ async def test_navigation_only_counts_interest_clicks(credit_db, example_photos)
     for payload in [*CATEGORY_EXPECTATIONS, "back_to_main", "back_to_cards", "cat_photo", "cat_audio", "cat_photo"]:
         await dispatch_callback(router, callback_event(payload), context)
     counters = await credit_db.get_all_counters()
-    assert counters == {"gen_vision": 1, "click_photo": 3, "click_audio": 2, "click_meditation": 1}
+    assert counters == {"gen_vision": 1, "click_photo": 3, "click_audio": 2, "click_meditation": 1,
+                        "open_newyear_cards_section": 1}
     assert dict(await credit_db.get_user(456)) == before
     assert await credit_db.get_global_stats() == before_stats
 
@@ -4630,7 +4636,7 @@ async def test_video_offer_not_repeated_when_sharing_fails_after_card_delivery(c
     failed = False
     async def reply(text=None, **kwargs):
         nonlocal failed
-        if text == '👇 Хочешь поделиться с друзьями?' and not failed:
+        if text == handlers.SHARE_TEXT and not failed:
             failed = True
             raise RuntimeError('share message failed')
         return object()

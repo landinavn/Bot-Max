@@ -1,0 +1,15 @@
+[Unit]
+Description=Clean abandoned Bot-Max media scratch directories
+ConditionPathIsDirectory=/var/lib/botmax/media-scratch
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/Bot-Max
+Environment=BOTMAX_MEDIA_SCRATCH=/var/lib/botmax/media-scratch
+ExecStart=/root/Bot-Max/venv/bin/python -m media_scratch --apply
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/botmax/media-scratch
+UMask=0077

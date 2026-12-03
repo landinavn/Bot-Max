@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from media_scratch import temporary_media
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -463,9 +464,13 @@ class PrivateMedia:
             if (row['sha256'],row['content_type'],row['order_id'],row['owner_access'])!=(digest,content_type,access.order_id,owner_access):
                 raise MediaError('Media operation already has different content or order')
         reference=PREFIX+row['id']
+        from media_lifecycle_runtime import require_readable, register_s3
+
+        require_readable(reference)
         head=self._head(row)
         if head:
             self._verify_head(row,head)
+            register_s3(reference,row['bucket'],row['object_key'],head,access.owner.identifier)
             self._ready(row['id'])
             return reference
         if row['state']!='prepared':raise MediaWriteUncertain('Previous storage submission requires verification')
@@ -476,7 +481,9 @@ class PrivateMedia:
             self._sdk().put_object(Bucket=row['bucket'],Key=row['object_key'],Body=data,ContentType=content_type,
                 Metadata={'sha256':digest},CacheControl='private, no-store',ContentDisposition='attachment; filename="media.'+CONTENT_TYPES[content_type]+'"')
         except Exception:raise MediaWriteUncertain('Storage submission requires verification') from None
-        self._verify_head(row,self._head(row))
+        head = self._head(row)
+        self._verify_head(row,head)
+        register_s3(reference,row['bucket'],row['object_key'],head,access.owner.identifier)
         self._ready(row['id'])
         return reference
 
@@ -484,6 +491,9 @@ class PrivateMedia:
         with self._db(write=True) as db:db.execute("UPDATE media_objects SET state='ready' WHERE id=?",(identifier,))
 
     def _readable(self,reference,access,limit):
+        from media_lifecycle_runtime import require_readable
+
+        require_readable(reference)
         with self._db() as db:
             row=dict(self._row(db,reference,access))
         if row['content_type'] not in CONTENT_TYPES or row['state']!='ready' or not 0<row['size']<=min(limit,media_limit(row['content_type'])):raise MediaUnavailable('Media not ready or exceeds type limit')
@@ -524,8 +534,7 @@ class PrivateMedia:
                 except Exception:logger.warning('Private media stream cleanup failed')
 
     def read(self,reference,access,*,limit=32*1024*1024):
-        import tempfile
-        with tempfile.TemporaryDirectory(prefix='private-read-') as directory:
+        with temporary_media(prefix='private-read-') as directory:
             path=Path(directory)/'media'
             mime=self.download_file(reference,access,path,limit=limit)
             return path.read_bytes(),mime
@@ -653,7 +662,6 @@ async def retain_image_url(url):
         return url
     import asyncio
     import httpx
-    import tempfile
     from config import Config
     from image_service import _photo_format
     from media_service import _download
@@ -668,7 +676,7 @@ async def retain_image_url(url):
     # Validate ownership scope/config before downloading any customer content.
     service=PrivateMedia(config)
     try:
-        with tempfile.TemporaryDirectory(prefix='private-source-') as directory:
+        with temporary_media(prefix='private-source-') as directory:
             path=Path(directory)/'source'
             async with httpx.AsyncClient(timeout=60,trust_env=False,follow_redirects=False) as http:
                 try:await _download(http,url,path,media_limit('image/png'))
@@ -826,7 +834,9 @@ def order_scope(getter_name):
             access=Access(Owner('max',str(row['user_id'])), 'service', order,references=frozenset(refs),private_required=policy.mode=='private',entitlements=assertions.entitlements)
             with policy_scope(policy),media_scope(access),product_scope(policy.product):
                 return await function(*args, **kwargs)
-        return wrapped
+        from media_lifecycle_runtime import fenced
+
+        return fenced(wrapped)
     return decorate
 
 
@@ -878,13 +888,14 @@ def job_scope(kind):
             access=Access(Owner('max',str(owner)), 'service', operation, references=frozenset(refs),private_required=policy.mode=='private',entitlements=assertions.entitlements)
             with policy_scope(policy),media_scope(access),product_scope(policy.product):
                 return await function(*args, **kwargs)
-        return wrapped
+        from media_lifecycle_runtime import fenced
+
+        return fenced(wrapped)
     return decorate
 
 
 async def upload_for_max(bot,reference,access,*,kind,destination_user=None):
     import asyncio
-    import tempfile
     from config import Config
     from maxapi.types import InputMediaBuffer,InputMedia
     from maxapi.enums.upload_type import UploadType
@@ -897,7 +908,7 @@ async def upload_for_max(bot,reference,access,*,kind,destination_user=None):
     service=PrivateMedia(Config.from_env())
     try:
         async with transfer_slot():
-            with tempfile.TemporaryDirectory(prefix='private-max-') as directory:
+            with temporary_media(prefix='private-max-') as directory:
                 path=Path(directory)/'media'
                 mime=await asyncio.to_thread(service.download_file,reference,access,path)
                 if kind!='file' and mime.split('/')[0]!=kind:raise MediaError('MAX attachment type mismatch')

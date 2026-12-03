@@ -160,7 +160,8 @@ class PaidAudioWorker:
                     media = await upload_audio_for_max(self.bot, track['audioUrl'])
                     sent = await self.bot.send_message(user_id=order['user_id'], text=f"🎵 Вариант {index + 1}: {track['title']}", attachments=[media])
                     if sent is None: raise RuntimeError('MAX did not confirm private audio delivery')
-                    await observe_delivery('song', order_id, order['user_id'], sent, media, slot=index)
+                    await observe_delivery('song', order_id, order['user_id'], sent, media, slot=index, slots=len(tracks),
+                                           inputs=(order.get('preview_url'),), outputs=(track['audioUrl'],))
                 if not active():
                     text += f"\n\nВариант {index + 1}: {track['title']}\n{track['audioUrl']}"
                 keyboard.row(CallbackButton(text=f'Скачать вариант {index + 1}', payload=f'audio_paid_download:{order_id}:{index}'))

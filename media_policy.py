@@ -354,7 +354,8 @@ def infer_product(data,payload=''):
     if payload.startswith('custom_') or data.get('custom_materials') is not None:return 'custom_order'
     if payload.startswith(('animate_','animation_')):return 'animation'
     if (data.get('music_prepaid_id') or data.get('video_flow') or data.get('music_reupload_order')
-            or data.get('music_card_request') or payload.startswith(('music_replace_image:', 'pcb:action:music_reload:'))):
+            or data.get('music_card_request') or data.get('music_saved_reload')
+            or payload.startswith(('music_replace_image:', 'pcb:action:music_reload:', 'music_attach_saved'))):
         return 'musical_card'
     if data.get('audio_format') or payload.startswith('audio_') or data.get('song_review_flow')=='audio':return 'song'
     mode=data.get('mode','')

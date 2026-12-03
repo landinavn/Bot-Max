@@ -863,7 +863,10 @@ class Worker:
             message=getattr(sent,'message',sent)
             mid=getattr(getattr(message,'body',None),'mid',None)
             if isinstance(mid,str):await update(key,result_mid=mid)
-            await observe_delivery('ded_moroz', key, user, sent, video)
+            await observe_delivery('ded_moroz', key, user, sent, video,
+                                   inputs=tuple(row.get(field) for field in ('photo_url','audio_url','video_url','approved_audio_url'))
+                                   + tuple('studio-local:' + row[field] for field in ('photo_path','audio_path','raw_path','approved_audio_path') if row.get(field)),
+                                   outputs=(row.get('output_url'), 'studio-local:' + row['output_path']))
             async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                 await db.execute('BEGIN IMMEDIATE')
                 cursor=await db.execute('SELECT notified,status FROM ded_moroz_orders WHERE id=?',(key,))

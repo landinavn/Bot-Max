@@ -86,7 +86,9 @@ async def deliver_photo_result(bot,order_id,slot,image_url,*,admin_user_id=None,
             text=f"Фотография {slot} из {PHOTO_PACKAGE_SIZES[order['tariff']]}",attachments=[attachment,completed_keyboard()])
         if sent is None:
             raise RuntimeError('MAX не подтвердил отправку фотографии.')
-        await observe_delivery('photosession', order_id, order['user_id'], sent, attachment, slot=slot)
+        await observe_delivery('photosession', order_id, order['user_id'], sent, attachment, slot=slot - 1,
+                               slots=PHOTO_PACKAGE_SIZES[order['tariff']], inputs=(order.get('reference_url'),),
+                               outputs=(image_url,))
     complete=await mark_photo_result_delivered(order_id,slot)
     if complete:
         await send_repeat_offer(bot,order['user_id'],'photo','photo:'+order_id,admin_user_id=admin_user_id)

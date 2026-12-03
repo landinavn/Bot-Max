@@ -57,6 +57,9 @@ async def last_result(event,admin,config,*,order_id=None):
     row=await read("SELECT * FROM ded_moroz_orders WHERE user_id=? AND status='done'"+(' AND id=?' if order_id else '')+' ORDER BY rowid DESC LIMIT 1',(user,order_id) if order_id else (user,))
     if not row or not await sales.allowed(row,admin):
         await tell(event,'У вас пока нет готового поздравления.');return
+    if not row.get('output_path') and not row.get('output_url'):
+        await tell(event, 'Поздравление доступно в ранее отправленном вложении в этом чате.')
+        return
     assets=Assets(Settings.from_config(config).root,config)
     from legacy_media import is_bucket_url
     if is_bucket_url(row.get('output_url')) and (not row.get('output_path') or not assets.path(row['output_path']).is_file()):
@@ -109,6 +112,10 @@ async def review(event,context,admin):
     await context.clear();await tell(event,'Спасибо за отзыв! Передам его создателю бота ❤️')
 
 
+from media_lifecycle_runtime import fenced
+
+
+@fenced
 async def process_auxiliary(worker):
     from ded_moroz import read,get
     now=database._now_ts()
@@ -153,6 +160,11 @@ async def process_auxiliary(worker):
                 b=InlineKeyboardBuilder().row(download_button(text='⬇️ Скачать компактное видео', url=item['url']))
                 sent=await worker.bot.send_message(user_id=row['user_id'],text='📱 Компактная версия готова! На iPhone откройте видео → «Поделиться» → «Сохранить видео». Если сначала сохранили в «Файлы», откройте MP4 там и повторите эти действия.',attachments=[video,completed_keyboard(b)])
                 if sent is None:raise RuntimeError('MAX не подтвердил компактное видео.')
+                from media_retention import observe_delivery
+
+                await observe_delivery('ded_moroz', row['id'] + ':mobile', row['user_id'], sent, video,
+                                       inputs=('studio-local:' + item['source_path'],),
+                                       outputs=(item['url'], 'studio-local:' + item['path']))
                 async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                     await db.execute('UPDATE ded_moroz_mobile_jobs SET notified=1 WHERE order_id=?',(row['id'],));await db.commit()
                 worker.uploads.pop(token_key,None)

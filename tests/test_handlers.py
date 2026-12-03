@@ -1048,7 +1048,9 @@ async def test_postcard_requires_custom_text_and_uses_shared_balance(credit_db, 
         video_buttons = video_offers[0].kwargs['attachments'][0].payload.buttons
         assert video_buttons[0][0].payload == 'upsell_music'
         assert video_buttons[0][0].text == '🎵 Наложить песню на открытку — 149 ₽'
-        assert len(video_buttons) == 1 and len(video_buttons[0]) == 1
+        assert [[button.payload for button in row] for row in video_buttons] == [
+            ['upsell_music'], ['music_attach_saved'], ['cat_animation'],
+        ]
         assert not await credit_db.check_song_promo(456)
     else:
         assert not any(call.args and call.args[0] == handlers.VIDEO_UPSELL_TEXT for call in event.message.answer.await_args_list)
@@ -2465,7 +2467,8 @@ async def test_navigation_only_counts_interest_clicks(credit_db, example_photos)
     for payload in [*CATEGORY_EXPECTATIONS, "back_to_main", "back_to_cards", "cat_photo", "cat_audio", "cat_photo"]:
         await dispatch_callback(router, callback_event(payload), context)
     counters = await credit_db.get_all_counters()
-    assert counters == {"gen_vision": 1, "click_photo": 3, "click_audio": 2, "click_meditation": 1}
+    assert counters == {"gen_vision": 1, "click_photo": 3, "click_audio": 2, "click_meditation": 1,
+                        "open_newyear_cards_section": 1}
     assert dict(await credit_db.get_user(456)) == before
     assert await credit_db.get_global_stats() == before_stats
 

@@ -1225,7 +1225,7 @@ async def create_prepaid_musical_order(order_id: str, user_id: int, mode: str):
 
 
 @checkout_policy('musical_card', getter='get_musical_order')
-async def create_prepaid_musical_upsell(order_id: str, user_id: int, image_url: str, draft: dict, *, source_postcard_id=None):
+async def create_prepaid_musical_upsell(order_id: str, user_id: int, image_url: str, draft: dict, *, source_postcard_id=None, exclusive_active=False):
     """Freeze the existing card and reviewed song before requesting payment."""
     from audio_service import validate_song_arguments
     parsed = urlsplit(image_url)
@@ -1238,6 +1238,12 @@ async def create_prepaid_musical_upsell(order_id: str, user_id: int, image_url: 
     await check_for_user(image_url,user_id,kind='image')
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
+        if exclusive_active:
+            async with db.execute("""SELECT order_id FROM musical_orders WHERE user_id=? AND tariff='upsell' AND delivered=0
+                                     AND status IN ('pending','paid') ORDER BY created_at DESC LIMIT 1""", (user_id,)) as cursor:
+                existing = await cursor.fetchone()
+            if existing:
+                return existing[0]
         if source_postcard_id is not None:
             async with db.execute("SELECT result_url FROM postcard_requests WHERE request_id=? AND user_id=? "
                                   "AND status IN ('generated','delivered')", (source_postcard_id, user_id)) as cursor:
@@ -1270,6 +1276,15 @@ async def get_open_upsell_for_postcard(request_id, user_id, original):
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         row = await _open_upsell_for_postcard(db, request_id, user_id, original)
     return await get_musical_order(row[0]) if row else None
+
+
+async def recent_open_musical_upsells(user_id):
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        async with db.execute("""SELECT order_id FROM musical_orders WHERE user_id=? AND tariff='upsell'
+                              AND delivered=0 AND status IN ('pending','paid') ORDER BY created_at DESC LIMIT 2""",
+                              (user_id,)) as cursor:
+            keys = [row[0] for row in await cursor.fetchall()]
+    return [await get_musical_order(key) for key in keys]
 
 
 def can_replace_paid_upsell_image(order, user_id):

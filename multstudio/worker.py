@@ -310,7 +310,8 @@ class Worker:
         sent = await self.bot.send_message(user_id=self.admin_id, text=text, attachments=attachments)
         from media_retention import observe_delivery
 
-        await observe_delivery("multstudio", job_id, self.admin_id, sent, media)
+        await observe_delivery("multstudio", job_id, self.admin_id, sent, media,
+                               outputs=(public_url, 'studio-local:' + asset['path']))
         return sent
 
     async def lane(self):

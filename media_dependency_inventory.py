@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import time
 from uuid import uuid4
 
@@ -48,7 +49,12 @@ def fsm_snapshot(contexts, *, now=None, budget=0.15):
     from media_retention import PRODUCTS
 
     deadline = time.monotonic() + budget
+    from media_lifecycle_runtime import GRACE, digest
+    from private_media import is_private
+    from urllib.parse import quote
+
     keys = set()
+    managed = set()
     seen = 0
     complete = True
     stats = Counter()
@@ -59,8 +65,16 @@ def fsm_snapshot(contexts, *, now=None, budget=0.15):
         if type(context) is not MemoryContext or context._lock.locked():
             complete = False
             continue
+        if context.is_ttl_expired():
+            continue
         seen += 1
         data = context._context
+        clock = int(time.time()) if now is None else now
+        completed = data.get('lifecycle_completed')
+        ignored = set()
+        if (isinstance(completed, dict) and type(completed.get('at')) is int
+                and clock - completed['at'] >= GRACE and completed.get('state') == str(context._state)):
+            ignored = set(completed.get('refs', ()))
         product = data.get("media_product") or infer_product(data)
 
         stats[product if isinstance(product, str) and product in PRODUCTS else "unknown"] += 1
@@ -78,10 +92,18 @@ def fsm_snapshot(contexts, *, now=None, budget=0.15):
                 nodes.append(iter(item.values()))
             elif isinstance(item, (list, tuple, set, frozenset)):
                 nodes.append(iter(item))
+            elif hasattr(type(item), 'model_fields') and type(item).__module__.startswith('maxapi.'):
+                nodes.append(iter(vars(item).values()))
             elif isinstance(item, str):
                 key = legacy_reference(item)
                 if key:
                     keys.add(key)
+                    ref = digest('legacy:' + quote(key, safe='/'))
+                    if ref not in ignored:
+                        managed.add(ref)
+                elif is_private(item) or item.startswith('studio-local:'):
+                    if digest(item) not in ignored:
+                        managed.add(digest(item))
                 elif any(host in item for host in HOSTS) and item.lstrip().startswith(("[", "{")):
                     try:
                         nodes.append(iter((json.loads(item),)))
@@ -90,7 +112,8 @@ def fsm_snapshot(contexts, *, now=None, budget=0.15):
             elif item is not None and not isinstance(item, (int, float, bool)):
                 complete = False
     return {"observed_at": int(time.time()) if now is None else now, "complete": complete,
-            "keys": sorted(keys), "process": os.getpid()}, {"contexts": seen, "by_product": dict(stats),
+            "keys": sorted(keys), "managed": sorted(managed), "fence_scope": digest(os.environ.get("BOTMAX_MEDIA_RETENTION_LEDGER", "")),
+            "process": os.getpid()}, {"contexts": seen, "by_product": dict(stats),
                                                             "references": len(keys), "complete": complete}
 
 
@@ -117,7 +140,20 @@ async def install_fsm_snapshot(dispatcher):
     try:
         _protected(target)
         if endpoint.exists() or endpoint.is_symlink():
-            raise ValueError("Socket already exists")
+            info = endpoint.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError("Unexpected FSM socket path")
+            try:
+                _, probe = await asyncio.wait_for(asyncio.open_unix_connection(str(endpoint)), timeout=1)
+            except ConnectionRefusedError:
+                current = endpoint.lstat()
+                if current.st_ino != info.st_ino or current.st_dev != info.st_dev:
+                    raise ValueError("FSM socket changed") from None
+                endpoint.unlink()
+            else:
+                probe.close()
+                await probe.wait_closed()
+                raise ValueError("FSM socket already has a live listener")
 
         capture_lock = asyncio.Lock()
 

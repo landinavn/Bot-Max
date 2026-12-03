@@ -137,7 +137,7 @@ class PaidMusicalWorker:
             if order.get('mode') in ('mode_mother','mode_mother_bday'):
                 from mother_stats import record
                 await record(order['user_id'],mother_suffix(order.get('mode'))+'_music_ready',order_id)
-            await observe_delivery('musical_card', order_id, order['user_id'], sent, video)
+            await observe_delivery('musical_card', order_id, order['user_id'], sent, video, inputs=(order['image_url'], order['audio_url']), outputs=(result,))
             await update_musical_order(order_id, delivered=1, error=None,promo_due=1)
             await send_repeat_offer(self.bot,order['user_id'],'music_card','music:'+order_id,admin_user_id=self.admin_user_id)
             await send_video_share(self.bot, order['user_id'], bot_link=self.bot_link)

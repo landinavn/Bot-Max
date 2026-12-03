@@ -107,6 +107,10 @@ def put_owned(sdk, config, key, *, body, mime, size, checksum=None):
     identifier = owner()
     if not configured_bucket(config) or key.split('/', 1)[0] not in _ROOTS:
         raise MediaAccessDenied('Legacy write outside the configured bucket')
+    from media_lifecycle_runtime import register_s3, require_readable
+
+    reference = 'legacy:' + quote(key, safe='/')
+    require_readable(reference)
     tag = _owner_tag(config, identifier, key)
     from botocore.exceptions import BotoCoreError, ClientError
     metadata = {'botmax-owner': tag}
@@ -123,9 +127,13 @@ def put_owned(sdk, config, key, *, body, mime, size, checksum=None):
     if (meta.get('ContentLength') != size or meta.get('ContentType') != mime
             or any(stored_metadata.get(name) != value for name, value in metadata.items())):
         raise MediaError('Legacy upload could not be verified')
+    register_s3(reference, BUCKET, key, meta, identifier)
 
 
 def _stat(sdk, config, key, identifier):
+    from media_lifecycle_runtime import require_readable
+
+    require_readable('legacy:' + quote(key, safe='/'))
     meta = sdk.head_object(Bucket=BUCKET, Key=key)
     metadata = _normalized_metadata(meta)
     if 'botmax-owner' in metadata:

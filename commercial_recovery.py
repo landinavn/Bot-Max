@@ -133,7 +133,7 @@ def event_product(payload, state):
     if payload in {'mode_vision', 'create_poster'}:
         return 'vision_board'
     if (payload == 'promo_music_card' or payload.startswith(('song_product_mode:', 'pcb:action:music_reload:'))
-            or (not payload and (state.get('music_reupload_order') or state.get('music_card_request')))):
+            or (not payload and (state.get('music_reupload_order') or state.get('music_card_request') or state.get('music_saved_reload')))):
         return 'musical_card'
     if payload.startswith('song_product_theme:'):
         return 'cartoon'

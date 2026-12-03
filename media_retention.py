@@ -370,14 +370,18 @@ class Ledger:
         return True
 
 
-async def observe_delivery(product, operation, owner, response, uploaded, *, slot=0):
-    """Optional shadow recording. Observations never authorize deletion or affect fulfilment."""
+async def observe_delivery(product, operation, owner, response, uploaded, *, slot=0, slots=1, inputs=(), outputs=()):
+    """Record confirmed MAX attachments and their managed references without removing bytes."""
     path = os.environ.get("BOTMAX_MEDIA_RETENTION_LEDGER")
     if not path or not operation:
         return
     try:
         def save():
             Ledger(path).observe(product, operation, owner, slot, response, uploaded, int(time.time()))
+            if inputs or outputs:
+                from media_lifecycle_runtime import observe
+
+                observe(product, operation, owner, slot, slots, response, uploaded, inputs, outputs)
         await asyncio.to_thread(save)
     except (OSError, sqlite3.Error, ValueError):
         logger.event("request_failed", product=product, stage="retention_observation")

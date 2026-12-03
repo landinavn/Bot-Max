@@ -52,6 +52,9 @@ async def main() -> None:
     emergency_hold = held()
     pause_workers = emergency_hold or selective_recovery()
     await init_db()
+    from media_lifecycle_runtime import LifecycleFenceMiddleware, ensure_configured
+
+    ensure_configured()
     payments = None
     if any((config.prodamus_domain, config.prodamus_secret_key,
             config.prodamus_return_url, config.prodamus_webhook_url)):
@@ -68,6 +71,7 @@ async def main() -> None:
         )
         from media_dependency_inventory import install_fsm_snapshot, stop_fsm_snapshot
         from private_media import MediaScopeMiddleware
+        dispatcher.register_outer_middleware(LifecycleFenceMiddleware())
         dispatcher.register_outer_middleware(EmergencyHoldMiddleware(config))
         dispatcher.register_outer_middleware(ServiceRecoveryMiddleware(config))
         dispatcher.register_outer_middleware(MediaScopeMiddleware())

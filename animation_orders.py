@@ -86,7 +86,7 @@ class PaidAnimationWorker:
             sent=await self.bot.send_message(user_id=job['user_id'],text='✨ Ваша оживлённая фотография готова! Видео — 5 секунд.',
                                              attachments=[video,keyboard])
             if sent is None: raise RuntimeError('MAX не подтвердил отправку видео.')
-            await observe_delivery('animation', job_id, job['user_id'], sent, video)
+            await observe_delivery('animation', job_id, job['user_id'], sent, video, inputs=(job['image_url'],), outputs=(result,))
             await update_animation_job(job_id,status='delivered',error=None)
         except asyncio.CancelledError:
             raise

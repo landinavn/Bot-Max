@@ -1,13 +1,18 @@
-"""Recheck a manually reviewed legacy cleanup batch. The CLI has no deleting backend."""
+"""Execute a reviewed historical cleanup batch after rechecking exact identities and active dependencies."""
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+from urllib.parse import quote
 
 from legacy_media import BUCKET, configured_bucket
 from legacy_photo_recovery import signed_legacy_sdk
 from media_dependency_inventory import ledger_dependencies
+from media_lifecycle_jobs import current_fsm, load_approval
+from media_lifecycle_runtime import APPLY, STATE, ManagedLedger, _lock, digest
+from media_retention_storage import exact_s3_remover
 from media_legacy_inventory import database_references, _review
 from media_legacy_plan import _identity, _protected, _read, build_plan, recheck
 
@@ -70,9 +75,32 @@ def execute(previous, approval, refresh, head, *, journal=None, atomic_remove=No
                 raise UnsafeBatch("Previously attempted object needs separate reconciliation")
             if atomic_remove(key, identity) is not True:
                 raise UnsafeBatch("Deletion requires reconciliation")
-            journal(key, identity, "confirmed")
+            if not journal(key, identity, "confirmed"):
+                raise UnsafeBatch("Permanent result must be reconciled with the journal")
             removed += 1
     return {"status": "completed", "reviewed": removed, "removed": removed}
+
+
+def historical_journal(ledger, key, identity, phase):
+    ref = digest('legacy:' + quote(key, safe='/'))
+    now = int(datetime.now(timezone.utc).timestamp())
+    with ledger._write() as db:
+        row = db.execute('SELECT state FROM managed_objects WHERE ref=?', (ref,)).fetchone()
+        hold = db.execute('SELECT 1 FROM managed_holds WHERE ref=?', (ref,)).fetchone()
+        if hold:
+            return False
+        if phase == 'attempt':
+            if row or db.execute('SELECT 1 FROM managed_uses WHERE ref=?', (ref,)).fetchone():
+                return False
+            db.execute("""INSERT INTO managed_objects(ref,store,locator,generation,owner,created,state)
+                         VALUES(?,?,?,?,?,?,'fenced')""",
+                       (ref, 's3:'+BUCKET, key, json.dumps(identity), digest('reviewed-archive'), now))
+        elif phase == 'confirmed' and row and row['state'] == 'fenced':
+            db.execute("UPDATE managed_objects SET state='deleted',locator=NULL,generation=NULL WHERE ref=?", (ref,))
+        else:
+            return False
+        db.execute('INSERT INTO managed_events(ref,action,observed) VALUES(?,?,?)', (ref, 'history_'+phase, now))
+    return True
 
 
 def main():
@@ -85,25 +113,54 @@ def main():
     parser.add_argument("--review", type=Path, required=True)
     parser.add_argument("--dependency-inventory", type=Path, required=True)
     parser.add_argument("--retention-ledger", type=Path, required=True)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--activation", type=Path)
+    parser.add_argument("--fsm", type=Path)
+    parser.add_argument("--pid", type=int)
     args = parser.parse_args()
     try:
         config = Config.from_env()
         if not configured_bucket(config):
             raise UnsafeBatch("Unexpected bucket configuration")
         previous, approval = _read(args.plan), _read(args.approval)
+        removal = None
+        journal = None
+        if args.apply:
+            if (os.environ.get(APPLY) != 'true' or not args.activation or not args.fsm or not args.pid
+                    or str(args.retention_ledger) != os.environ.get(STATE)):
+                raise UnsafeBatch('Historical apply is disabled')
+            proof = load_approval(args.activation, now=int(datetime.now(timezone.utc).timestamp()))
+            if BUCKET not in proof['conditional_buckets'] and BUCKET not in proof['exclusive_bucket_policies']:
+                raise UnsafeBatch('Legacy deletion mode must be independently verified')
+            ledger = ManagedLedger(args.retention_ledger)
+            def journal(key, identity, action):
+                ledger.verify_checkpoint()
+                if not historical_journal(ledger, key, identity, action):
+                    return False
+                ledger.publish_checkpoint()
+                return True
         _protected(args.review)
         with closing(signed_legacy_sdk(config)) as sdk:
             def refresh():
                 refs = database_references(args.db, config, strict=True)
                 manual, retained = ledger_dependencies(args.retention_ledger)
                 snapshot = _read(args.dependency_inventory)
+                if args.apply:
+                    current_fsm(args.fsm, args.pid)
+                    present = _read(args.fsm)
+                    snapshot['fsm'] = {'observed_at': present['observed_at'], 'complete': True, 'keys': present['keys']}
                 for name, keys in (("manual_orders", manual), ("incident", retained)):
                     if not keys.issubset(snapshot[name]["keys"]):
                         raise UnsafeBatch("New retention ledger dependencies require a fresh inventory")
                 return build_plan(sdk, refs, _review(args.review), snapshot,
                                   int(datetime.now(timezone.utc).timestamp()))
 
-            result = execute(previous, approval, refresh, lambda key: sdk.head_object(Bucket=BUCKET, Key=key))
+            if args.apply:
+                remover = exact_s3_remover(sdk, BUCKET, conditional_verified=BUCKET in proof['conditional_buckets'],
+                                           exclusive_policy=proof['exclusive_bucket_policies'].get(BUCKET))
+                removal = lambda key, identity: remover(key, {**identity, 'version': None})
+            result = execute(previous, approval, refresh, lambda key: sdk.head_object(Bucket=BUCKET, Key=key),
+                             journal=journal, atomic_remove=removal, fence=lambda: _lock(exclusive=True), apply=args.apply)
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception:

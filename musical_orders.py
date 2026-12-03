@@ -14,6 +14,7 @@ from result_navigation import result_keyboard as completed_keyboard
 
 from database import (get_musical_order, update_musical_order, claim_musical_order,
                       pending_musical_orders, reset_musical_workers, save_musical_draft, set_musical_inputs)
+from media_retention import observe_delivery
 from media_service import create_musical_video, upload_video_for_max, MUSICAL_VIDEO_WAIT_MESSAGE
 from audio_orders import SUPPORT_URL
 from config import DEFAULT_BOT_LINK, validate_bot_link
@@ -136,6 +137,7 @@ class PaidMusicalWorker:
             if order.get('mode') in ('mode_mother','mode_mother_bday'):
                 from mother_stats import record
                 await record(order['user_id'],mother_suffix(order.get('mode'))+'_music_ready',order_id)
+            await observe_delivery('musical_card', order_id, order['user_id'], sent, video, inputs=(order['image_url'], order['audio_url']), outputs=(result,))
             await update_musical_order(order_id, delivered=1, error=None,promo_due=1)
             await send_repeat_offer(self.bot,order['user_id'],'music_card','music:'+order_id,admin_user_id=self.admin_user_id)
             await send_video_share(self.bot, order['user_id'], bot_link=self.bot_link)

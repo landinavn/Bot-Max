@@ -4,7 +4,7 @@ import shutil
 import os
 import time
 from uuid import uuid4
-import tempfile
+from media_scratch import temporary_media
 from pathlib import Path
 
 import httpx
@@ -17,8 +17,8 @@ import mother_storyboard_legacy_v2 as previous_board
 
 
 async def submit_animation(adapter,image_url,prompt,key,*,duration=SHOT_SECONDS):
-    from private_media import provider_input
-    provider_input(image_url, 'heygen-animation')
+    from legacy_media import vendor_input
+    image_url = await vendor_input(image_url, 'heygen-animation')
     from heygen import https_url
     https_url(image_url)
     # Same image-to-video API contract used by the existing silent studio scenes.
@@ -144,7 +144,7 @@ async def generate(data, reference_url, audio_url, *, checkpoint, progress):
     animation=HeyGenAdapter(key)
     client=await asyncio.to_thread(_storage_client,settings)
     try:
-        with tempfile.TemporaryDirectory(prefix='mother-story-') as directory:
+        with temporary_media(prefix='mother-story-') as directory:
             root=Path(directory);audio=root/'song.mp3'
             async with httpx.AsyncClient(timeout=120,trust_env=False,follow_redirects=False) as http:
                 await _download(http,audio_url,audio,32*1024*1024)

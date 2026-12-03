@@ -96,13 +96,29 @@ async def test_foreign_private_input_never_reaches_openai(private_env,monkeypatc
     assert requests==[] and s.heads==before
 
 
-async def test_private_refs_cannot_enter_legacy_public_share_registry(private_env,credit_db):
-    c,s,a,store=private_env
-    ref=store.put(png(),'image/png',a,operation_id='source')
-    with pytest.raises(pm.MediaAccessDenied):await credit_db.register_shared_image(ref)
-    with pytest.raises(pm.MediaAccessDenied):await credit_db.register_shared_image(store.presign(ref,a).url)
-    token=await credit_db.register_shared_image('https://legacy.invalid/generated.png')
-    assert await credit_db.get_shared_image(token)=='https://legacy.invalid/generated.png'
+@pytest.mark.parametrize("signed", [False, True])
+async def test_retired_share_link_cannot_read_private_or_signed_source(private_env, credit_db, monkeypatch, signed):
+    import aiosqlite
+    import handlers
+    from test_handlers import call_handler, message_event, ready_context
+
+    _, storage, owner, store = private_env
+    reference = store.put(png(), 'image/png', owner, operation_id='source')
+    if signed:
+        reference = store.presign(reference, owner).url
+    async with aiosqlite.connect(credit_db.DATABASE_PATH) as db:
+        await db.execute("INSERT INTO shared_images(token,image_url) VALUES(?,?)", ("retired", reference))
+        await db.commit()
+    before = storage.heads
+    upload = AsyncMock()
+    monkeypatch.setattr(handlers, 'upload_image_for_max', upload)
+    event = message_event('/start share_retired')
+    await call_handler(handlers.create_router(), 'start', event, await ready_context())
+    upload.assert_not_awaited()
+    assert storage.heads == before
+    replies = event.bot.send_message.await_args_list
+    assert replies[0].kwargs["text"] == handlers.RETIRED_SHARE_TEXT
+    assert reference not in str(replies)
 
 
 async def test_unpaid_full_song_owner_still_needs_the_existing_paid_entitlement(private_env,credit_db):

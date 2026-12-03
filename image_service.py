@@ -12,7 +12,7 @@ import textwrap
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from media_scratch import temporary_media
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -33,8 +33,11 @@ from maxapi.types import AttachmentUpload, InputMedia, InputMediaBuffer, Message
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from config import Config
+import legacy_media
+from legacy_image_storage import enabled as legacy_auth_images, image_key as legacy_image_key
 from max_client import create_max_bot, log_max_error
 from mother_storyboard import AVATAR_PROMPT as MOTHER_AVATAR_PROMPT, BIRTHDAY_DECOR
+from newyear_cards import CardGroup, MAX_REFERENCES, TEXT_ZONE_PERCENT, build_prompt, load_style_reference
 
 MAX_PHOTO_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1_000_000
@@ -42,95 +45,20 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 logger = get_logger(__name__)
 
 FONT_PATH = Path(__file__).resolve().parent / "font.ttf"
+NEWYEAR_FONT_PATH = FONT_PATH.parent / "fonts" / "newyear" / "CormorantGaramond-Light.ttf"
 EMOJI_FONT_PATH = Path(__file__).resolve().parent / "NotoColorEmoji.ttf"
 MAX_THEME_INFO_LENGTH = 500
-FACE_ORIENTATION_REQUIREMENT = (
-    "FACE ORIENTATION: If the person in the reference photo is looking sideways or in profile, "
-    "turn their head and face to look directly at the camera. The eyes must look straight ahead."
-)
-from mothers_day import CARD_PROMPT as MOTHER_CARD_PROMPT, BIRTHDAY_CARD_PROMPT
-
-POSTCARD_PROMPTS = {
-    "mode_mother": MOTHER_CARD_PROMPT,
-    "mode_mother_bday": BIRTHDAY_CARD_PROMPT,
-    "mode_teacher": (
-        "Create a beautiful, elegant greeting card for a teacher. The background and thematic elements "
-        "must be directly related to the following subject: {teacher_info}. Preserve the person's face "
-        "exactly as in the reference photo. Add elegant typography elements. DO NOT ADD text unless specified."
-    ),
-    "mode_coach": (
-        "Create a beautiful, dynamic greeting card for a sports coach. The background and thematic elements "
-        "must be directly related to the following sport: {coach_info}. Preserve the person's face "
-        "exactly as in the reference photo. Add elegant typography elements. DO NOT ADD text unless specified."
-    ),
-    "mode_ny": (
-        "Beautiful New Year greeting card. Place the person from the reference photo in a cozy winter outfit. "
-        "Add festive elements: Christmas tree, snow, garlands, gifts. Leave a large empty space at the bottom. "
-        "If the person in the reference photo is wearing a summer hat, cap, or no hat, replace it with a stylish winter knitted hat (beanie) to match the snowy atmosphere. Keep the person's face exactly as in the reference."
-    ),
-    "mode_ny_family": (
-        "Replace headwear with a winter hat ONLY if the person in the reference photo is wearing a hat/cap, or if it's a child. "
-        "Otherwise, keep the original hairstyle. Place all people from the reference photo together in a cozy winter atmosphere. "
-        "Keep all faces exactly as in the reference. Add Christmas tree, snow, gifts. Leave a large empty space at the bottom."
-    ),
-    "mode_bday_old_elegant": (
-        "Elegant Birthday card for a mature person (50+). Keep natural age, wrinkles, and facial features. "
-        "Use soft lighting, elegant flowers, and minimal decorations. Leave empty space for text."
-    ),
-    "mode_halloween": (
-        "Cozy Halloween card with pumpkins, autumn leaves, and warm fairy lights. Keep it cute and not scary. "
-        "Preserve the person's face exactly. Leave empty space for text."
-    ),
-    "mode_ny_cozy": (
-        "Cozy New Year greeting card. Warm fireplace, soft blankets, fairy lights, hot cocoa. "
-        "Place the person from the reference photo in a cozy winter sweater. Keep the face exactly as in the reference. Leave empty space for text."
-    ),
-    "mode_ny_fairytale": (
-        "Fairy-tale winter greeting card. Snow-covered pine trees, ice castle in the background, magical glowing lights. "
-        "Place the person in an elegant winter coat. Keep the face exactly as in the reference. Leave empty space for text."
-    ),
-    "mode_ny_elegant": (
-        "Elegant New Year party greeting card. Champagne glasses, golden decorations, festive bokeh. "
-        "Place the person in a stylish evening outfit. Keep the face exactly as in the reference. Leave empty space for text."
-    ),
-    "mode_bday_young": (
-        "Vibrant Birthday greeting card. Place the young person from the reference photo in a celebratory pose "
-        "with balloons, confetti, and a festive cake. Leave a large empty space at the bottom."
-    ),
-    "mode_bday_old": (
-        "Elegant Birthday greeting card for a mature person (50-70 years old). Do NOT make the person look younger, "
-        "keep natural wrinkles. Place them in a sophisticated, warm setting with elegant flowers, a cake, and soft lighting. "
-        "Leave a large empty space at the bottom."
-    ),
-    "mode_8march": (
-        "Beautiful 8 March greeting card. Place the woman from the reference photo surrounded by spring flowers, "
-        "tulips, and mimosa. Warm spring lighting. Leave a large empty space at the bottom."
-    ),
-    "mode_goodmorning": (
-        "Beautiful Good Morning greeting card. Warm sunrise lighting, coffee cup, soft morning atmosphere. "
-        "Place the person from the photo looking fresh and happy. Leave a large empty space at the bottom."
-    ),
-    "mode_modern_card": (
-        "Aesthetic scrapbook style greeting card. The reference photo is placed in the center or slightly to the right with torn paper edges. "
-        "The background is a soft, blurred autumn or spring cityscape with warm lighting. "
-        "Add beautiful decorative elements: drawn hearts, brush strokes, soft pastel colors, subtle doodles. "
-        "Keep the person's face EXACTLY as in the reference photo. "
-        "Leave plenty of empty space on the left side or at the top for custom text. Cinematic lighting, highly detailed."
-    ),
-}
-POSTCARD_PROMPTS = {
-    mode: prompt + ' ' + FACE_ORIENTATION_REQUIREMENT
-    for mode, prompt in POSTCARD_PROMPTS.items()
-}
+from config import FACE_ORIENTATION_REQUIREMENT, POSTCARD_PROMPTS, POSTCARD_TEMPLATES, POSTCARD_REFERENCE_RULES
 
 MAX_CARD_TEXT_LENGTH = 200
 
 
-def _postcard_font(size: int):
+def _postcard_font(size: int, *, newyear: bool = False):
+    path = NEWYEAR_FONT_PATH if newyear else FONT_PATH
     try:
-        return ImageFont.truetype(str(FONT_PATH), size=size)
+        return ImageFont.truetype(str(path), size=size)
     except OSError as exc:
-        raise GenerationNotConfigured("Не удалось загрузить шрифт font.ttf для открытки.") from exc
+        raise GenerationNotConfigured(f"Не удалось загрузить шрифт {path.name} для открытки.") from exc
 
 
 def add_preview_watermark(image_bytes: bytes) -> bytes:
@@ -167,14 +95,26 @@ def validate_card_text(text: str) -> None:
         raise ValueError(f"Текст открытки должен содержать от 1 до {MAX_CARD_TEXT_LENGTH} символов.")
 
 
-def _wrap_card_text(text: str, draw, font, max_width: float, *, spaces=None) -> str:
+def _wrap_card_text(text: str, draw, font, max_width: float, *, spaces=None, break_long_words=False) -> str:
+    def measure(value):
+        return draw.textlength(value.translate(spaces) if spaces else value, font=font)
+
     lines = []
     for paragraph in text.split("\n"):
         line = ""
         for word in paragraph.split(" "):
+            if break_long_words and measure(word) > max_width:
+                if line:
+                    lines.append(line)
+                line = ""
+                for char in word:
+                    if line and measure(line + char) > max_width:
+                        lines.append(line)
+                        line = ""
+                    line += char
+                continue
             candidate = line + " " + word if line else word
-            measured = candidate.translate(spaces) if spaces else candidate
-            if line and draw.textlength(measured, font=font) > max_width:
+            if line and measure(candidate) > max_width:
                 lines.append(line)
                 line = word
             else:
@@ -281,14 +221,26 @@ def add_text_to_image(image_bytes: bytes, text: str, mode: str | None = None) ->
 def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
     with Image.open(BytesIO(image_bytes)) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
+    builder = mode == "postcard_builder"
+    long_text = builder and len(text) > 40
+    if long_text:
+        image = image.convert("RGBA")
+        gradient = Image.new("RGBA", image.size)
+        gd = ImageDraw.Draw(gradient)
+        start = image.height * 2 // 3
+        for y in range(start, image.height):
+            alpha = round(190 * (y - start) / max(1, image.height - start - 1))
+            gd.line((0, y, image.width, y), fill=(0, 0, 0, alpha))
+        image = Image.alpha_composite(image, gradient).convert("RGB")
     text, emoji_slots = _color_emoji_slots(text)
     if not text.strip():
         buffer = BytesIO()
         image.save(buffer, format="PNG")
         return buffer.getvalue()
     width, height = image.size
-    draw = ImageDraw.Draw(image)
     modern = mode == "mode_modern_card"
+    newyear = mode == "newyear_card"
+    draw = ImageDraw.Draw(image, "RGBA" if newyear else None)
     if modern:
         # Короткие строки как в скрапбукинге, включая очень длинные слова.
         text = "\n".join(
@@ -298,9 +250,17 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
         )
     max_width = width * (0.37 if modern else 0.9)
     max_height = height * (0.7 if modern else 0.2)
+    if builder:
+        max_height = height * (0.28 if long_text else 0.2)
+    if newyear:
+        zone_top = height - height * TEXT_ZONE_PERCENT // 100
+        text_bottom = height - max(1, round(height * 0.025))
+        max_height = text_bottom - zone_top
     align = "left" if modern else "center"
     low, high = 1, max(1, height // (24 if modern else 15))
-    probe = _postcard_font(high)
+    if long_text:
+        high = max(1, round(high * 0.87))
+    probe = _postcard_font(high, newyear=newyear)
     missing = probe.getmask("\U0010FFFF")
     for char in text:
         if _EMOJI_RE.fullmatch(char) and char not in "\u200d\ufe0e\ufe0f":
@@ -312,42 +272,54 @@ def _render_card_text(image_bytes: bytes, text: str, mode: str | None) -> bytes:
     spaces = {ord(key): "\u2003" for key in emoji_slots}
     while low <= high:
         size = (low + high) // 2
-        font = _postcard_font(size)
-        stroke = max(1, size // 25)
+        font = _postcard_font(size, newyear=newyear)
+        stroke = (max(1, round(width * 3 / 1024)) if builder else
+                  0 if newyear else max(1, size // 25))
+        shadow = min(2, max(1, size // 36)) if newyear else 0
         spacing = max(1, size // (3 if modern else 5))
-        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke, spaces=spaces)
+        wrapped = _wrap_card_text(text, draw, font, max_width - 2 * stroke - shadow,
+                                  spaces=spaces, break_long_words=newyear or builder)
         if emoji_slots:
             box, text_runs, icons = _color_emoji_layout(wrapped, draw, font, emoji_slots, spaces, spacing, stroke, align)
         else:
             box = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing,
                                           stroke_width=stroke, align=align)
             text_runs, icons = (), ()
-        if box[2] - box[0] <= max_width and box[3] - box[1] <= max_height:
-            fitted = (font, stroke, spacing, wrapped, box, text_runs, icons)
+        if box[2] + shadow - box[0] <= max_width and box[3] + shadow - box[1] <= max_height:
+            fitted = (font, stroke, shadow, spacing, wrapped, box, text_runs, icons)
             low = size + 1
         else:
             high = size - 1
     if fitted is None:
         raise ImageGenerationError("Размер открытки слишком мал для поздравления.")
-    font, stroke, spacing, wrapped, (left, top, right, bottom), text_runs, icons = fitted
-    x = width * 0.05 - left if modern else (width - (right - left)) / 2 - left
-    y = height * (0.5 if modern else 0.89) - (bottom - top) / 2 - top
-    region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
-              if modern else (0, int(height * 0.78), width, height))
-    brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
-    light_background = brightness >= 150
-    text_style = dict(font=font, fill="#2C3E50" if light_background else "#FFFFFF",
-                      stroke_width=stroke, stroke_fill="white" if light_background else "black")
+    font, stroke, shadow, spacing, wrapped, (left, top, right, bottom), text_runs, icons = fitted
+    x = width * 0.05 - left if modern else (width - (right + shadow - left)) / 2 - left
+    if newyear:
+        y = text_bottom - bottom - shadow
+        layers = ((shadow, dict(fill=(36, 24, 14, 180))), (0, dict(fill="#E8C77A")))
+    else:
+        text_center = 0.5 if modern else (0.83 if long_text else 0.89)
+        y = height * text_center - (bottom - top) / 2 - top
+        region = ((int(width * 0.05), int(height * 0.15), max(1, int(width * 0.42)), max(1, int(height * 0.85)))
+                  if modern else (0, int(height * 0.78), width, height))
+        brightness = ImageStat.Stat(image.crop(region).convert("L")).mean[0]
+        light_background = brightness >= 150
+        layers = ((0, dict(fill="#FFFFFF" if builder else "#2C3E50" if light_background else "#FFFFFF",
+                           stroke_width=stroke, stroke_fill="black" if builder else "white" if light_background else "black")),)
+    for offset, style in layers:
+        if emoji_slots:
+            for line_x, baseline, line in text_runs:
+                draw.text((round(x + line_x + offset), round(y + baseline + offset)),
+                          line, font=font, anchor="ls", **style)
+        else:
+            draw.multiline_text((round(x + offset), round(y + offset)), wrapped,
+                                font=font, align=align, spacing=spacing, **style)
     if emoji_slots:
-        for line_x, baseline, line in text_runs:
-            draw.text((round(x + line_x), round(y + baseline)), line, anchor="ls", **text_style)
         for icon_x, icon_y, glyph, size in icons:
             icon = ImageOps.contain(glyph, (size, size), Image.Resampling.LANCZOS)
             position = (round(x + icon_x + (size - icon.width) / 2),
                         round(y + icon_y + (size - icon.height) / 2))
             image.paste(icon, position, icon)
-    else:
-        draw.multiline_text((round(x), round(y)), wrapped, align=align, spacing=spacing, **text_style)
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()
@@ -501,12 +473,15 @@ async def fix_text_with_ai(text: str) -> str:
     return fixed_text.strip()
 
 
-async def _download_photo(session: aiohttp.ClientSession, photo_url: str) -> bytes:
+async def _download_photo(session: aiohttp.ClientSession, photo_url: str, *, allow_redirects=True) -> bytes:
     if is_private(photo_url):
         from private_media import read_bytes
         return (await read_bytes(photo_url, limit=MAX_PHOTO_BYTES))[0]
+    if legacy_media.is_bucket_url(photo_url):
+        return await legacy_media.read_image(photo_url, MAX_PHOTO_BYTES)
     logger.info("HTTP GET: загрузка изображения.")
-    async with session.get(photo_url, timeout=aiohttp.ClientTimeout(total=60)) as response:
+    options = {} if allow_redirects else {'allow_redirects': False}
+    async with session.get(photo_url, timeout=aiohttp.ClientTimeout(total=60), **options) as response:
         if response.status != 200:
             raise ImageGenerationError(f"Не удалось скачать фото: HTTP {response.status}.")
         data = bytearray()
@@ -559,6 +534,10 @@ async def count_people_in_photo(image_url: str) -> int:
                     from private_media import read_bytes
                     raw, mime = await read_bytes(image_url, limit=MAX_PHOTO_BYTES)
                     vision_input = 'data:'+mime+';base64,'+base64.b64encode(raw).decode('ascii')
+                elif legacy_media.is_bucket_url(image_url):
+                    raw = await legacy_media.read_image(image_url, MAX_PHOTO_BYTES)
+                    _, mime = _photo_format(raw)
+                    vision_input = 'data:'+mime+';base64,'+base64.b64encode(raw).decode('ascii')
                 result = await client.chat.completions.create(model='gpt-4o-mini', temperature=0, max_tokens=10,
                     messages=[{'role': 'user', 'content': [
                         {'type': 'text', 'text': "Count the number of people in this image. Return ONLY the number, nothing else. If you can't count, return 0."},
@@ -605,13 +584,53 @@ def _photosession_style_references(style_reference_url=None, style_reference_url
     return references
 
 
+def _prepare_newyear_reference(data: bytes) -> bytes:
+    _photo_format(data)
+    try:
+        with Image.open(BytesIO(data)) as source:
+            if source.width * source.height > 25_000_000:
+                raise UnsupportedPhotoFormatError("Фото слишком большое. Уменьшите его и отправьте заново.")
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+            with BytesIO() as output:
+                image.convert("RGB").save(output, format="JPEG", quality=94)
+                return output.getvalue()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise UnsupportedPhotoFormatError("Фото повреждено или слишком большое.") from exc
+
+
+def _validate_newyear_style_reference(data: bytes) -> None:
+    _photo_format(data)
+    try:
+        with Image.open(BytesIO(data)) as source:
+            if source.width * source.height > 25_000_000:
+                raise UnsupportedPhotoFormatError("Референс слишком большой.")
+            source.verify()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise UnsupportedPhotoFormatError("Референс повреждён или слишком большой.") from exc
+
+
+def _crop_newyear_card(data: bytes) -> bytes:
+    with Image.open(BytesIO(data)) as source:
+        width, height = source.size
+        units = min(width // 3, height // 4)
+        if units == 0:
+            raise ImageGenerationError("Изображение слишком маленькое для открытки.")
+        image = ImageOps.fit(source.convert("RGB"), (3 * units, 4 * units), method=Image.Resampling.LANCZOS)
+        with BytesIO() as output:
+            image.save(output, format="PNG")
+            return output.getvalue()
+
+
 async def _generate_image_bytes(
     photo_url: str, sphere: str, config: Config, count: int = 1, *, prompt_override: str | None = None,
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
-    image_size: str = '1024x1536'
+    image_size: str = '1024x1536', identity_reference_urls: tuple[str, ...] | None = None,
+    local_style_reference: bytes | None = None,
 ) -> list[bytes]:
     from private_media import generation_policy
-    generation_policy(config,photo_url,style_reference_url,*(style_reference_urls or ()))
+    generation_policy(config, photo_url, style_reference_url, *(style_reference_urls or ()),
+                      *(identity_reference_urls or ()))
     if image_size not in ('1024x1536', '1536x1024'):
         raise ValueError('Неподдерживаемый формат кадра.')
     if not config.image_api_key or not config.image_model:
@@ -675,16 +694,27 @@ async def _generate_image_bytes(
     references = _photosession_style_references(style_reference_url, style_reference_urls)
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            photo_bytes = await _download_photo(session, photo_url)
-            style_images = [await _download_photo(session, url) for url in references]
-        filename, mime_type = _photo_format(photo_bytes)
-        image_input = (filename, photo_bytes, mime_type)
-        if style_images:
-            style_files = []
-            for index, style_bytes in enumerate(style_images):
-                style_name, style_mime = _photo_format(style_bytes)
-                style_files.append((f'style-{index}-' + style_name, style_bytes, style_mime))
-            image_input = [image_input, *style_files]
+            if identity_reference_urls is not None:
+                image_input = []
+                for index, url in enumerate((photo_url, *identity_reference_urls), start=1):
+                    data = await _download_photo(session, url)
+                    prepared = await asyncio.to_thread(_prepare_newyear_reference, data)
+                    image_input.append((f"identity-{index}.jpg", prepared, "image/jpeg"))
+                if local_style_reference is not None:
+                    filename, mime = _photo_format(local_style_reference)
+                    extension = filename.rsplit(".", 1)[1]
+                    image_input.append((f"christmas-style.{extension}", local_style_reference, mime))
+            elif photo_url is not None:
+                photo_bytes = await _download_photo(session, photo_url)
+                filename, mime_type = _photo_format(photo_bytes)
+                image_input = (filename, photo_bytes, mime_type)
+                if references:
+                    style_files = []
+                    for index, url in enumerate(references):
+                        style_bytes = await _download_photo(session, url)
+                        style_name, style_mime = _photo_format(style_bytes)
+                        style_files.append((f'style-{index}-' + style_name, style_bytes, style_mime))
+                    image_input = [image_input, *style_files]
         logger.info("HTTP POST OpenAI Images API: генерация %d изображений.", count)
         logger.info(
             "Отправляю запрос с моделью: %s, качество: %s",
@@ -692,10 +722,16 @@ async def _generate_image_bytes(
         )
         logger.info("Эндпоинт API: %s/images/edits, quality: %s", OPENAI_BASE_URL, config.image_quality)
         async with _image_api_client(config) as client:
-            raw = await client.images.with_raw_response.edit(
-                **image_edit_payload(config.image_model, config.image_quality, prompt, image_size),
-                image=image_input,
-            )
+            if photo_url is None:
+                raw = await client.images.with_raw_response.generate(
+                    model=config.image_model, quality=config.image_quality,
+                    prompt=prompt, size=image_size,
+                )
+            else:
+                raw = await client.images.with_raw_response.edit(
+                    **image_edit_payload(config.image_model, config.image_quality, prompt, image_size),
+                    image=image_input,
+                )
             response = raw.http_response
             if response.status_code != 200:
                 _raise_api_error(response)
@@ -733,6 +769,9 @@ async def _generate_image_bytes(
                     raise ValueError("Invalid base64 type")
                 image_bytes = base64.b64decode(encoded, validate=True)
             else:
+                from service_recovery import generation_approved
+                if generation_approved():
+                    raise ValueError("Reviewed postcard route requires inline image bytes")
                 image_url = item["url"]
                 if not isinstance(image_url, str):
                     raise ValueError("Invalid image URL")
@@ -755,7 +794,7 @@ async def _generate_image_bytes(
     return images
 
 
-def _storage_client(config: Config):
+def _storage_client(config: Config, *, private_only: bool = False):
     """Подготовка хранилища до платного запроса генерации."""
     from private_media import generation_policy
     generation_policy(config)
@@ -765,6 +804,8 @@ def _storage_client(config: Config):
         private=PrivateMedia(config)
         try: private.preflight()
         finally: private.close()
+        if private_only:
+            return None
     if not config.storage_bucket:
         raise GenerationNotConfigured("Задайте STORAGE_BUCKET.")
     if not config.storage_access_key_id or not config.storage_secret_access_key:
@@ -777,6 +818,8 @@ def _storage_client(config: Config):
                 or parsed.username or parsed.password or parsed.query or parsed.fragment
             ):
                 raise GenerationNotConfigured("Адрес хранилища/CDN должен быть HTTPS URL без секретов.")
+    if legacy_media.active():
+        return legacy_media.signed_legacy_sdk(config)
     # Явные ключи Yandex не зависят от AWS_PROFILE облачного окружения.
     botocore_session = BotocoreSession()
     botocore_session.get_component("config_store").set_config_variable("profile", None)
@@ -795,9 +838,14 @@ def _store_image(client, config: Config, image_path: Path) -> str:
     if private_enabled(config):
         from private_media import store_path
         return store_path(config,image_path,'image/png',purpose='image-output')
-    key = f"vision-boards/{uuid4().hex}.png"
+    from photo_slot_recovery import current_key
+    key = current_key() or f"vision-boards/{uuid4().hex}.png"
     logger.info("Запрос Yandex Object Storage: сохранение изображения (%d байт).", image_path.stat().st_size)
     with image_path.open("rb") as image_file:
+        if legacy_media.active():
+            legacy_media.put_owned(client, config, key, body=image_file, mime='image/png',
+                                   size=image_path.stat().st_size)
+            return legacy_media.locator(config, key)
         client.put_object(
             Bucket=config.storage_bucket, Key=key, Body=image_file, ContentType="image/png"
         )
@@ -812,9 +860,16 @@ async def _generate_and_store(
     photo_url: str, sphere: str, count: int = 1, *, prompt_override: str | None = None,
     postcard_text: str | None = None, postcard_mode: str | None = None, preview_watermark: bool = False,
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
-    image_size: str | None = None
+    image_size: str | None = None, identity_reference_urls: tuple[str, ...] | None = None,
+    local_style_reference: bytes | None = None, crop_newyear: bool = False,
 ) -> list[str]:
-    _validate_inputs(photo_url, sphere if prompt_override is None else "Открытка")
+    if photo_url is None:
+        if postcard_mode != "postcard_builder" or not prompt_override:
+            raise ValueError("Random images are supported only by the postcard builder")
+    else:
+        _validate_inputs(photo_url, sphere if prompt_override is None else "Открытка")
+    for url in identity_reference_urls or ():
+        _validate_inputs(url, "Открытка")
     _photosession_style_references(style_reference_url, style_reference_urls)
     if image_size is not None and image_size not in ('1024x1536', '1536x1024'):
         raise ValueError('Неподдерживаемый формат кадра.')
@@ -827,7 +882,11 @@ async def _generate_and_store(
         await asyncio.to_thread(_postcard_font, 16)
     client = None
     try:
-        client = await asyncio.to_thread(_storage_client, config)
+        from service_recovery import generation_approved
+        if private_enabled(config) and (postcard_mode == "newyear_card" or generation_approved()):
+            await asyncio.to_thread(_storage_client, config, private_only=True)
+        else:
+            client = await asyncio.to_thread(_storage_client, config)
         kwargs = {"prompt_override": prompt_override} if prompt_override is not None else {}
         if style_reference_url is not None:
             kwargs['style_reference_url'] = style_reference_url
@@ -835,19 +894,31 @@ async def _generate_and_store(
             kwargs['style_reference_urls'] = tuple(style_reference_urls)
         if image_size is not None:
             kwargs['image_size'] = image_size
+        if identity_reference_urls is not None:
+            kwargs['identity_reference_urls'] = identity_reference_urls
+            kwargs['local_style_reference'] = local_style_reference
         images = await _generate_image_bytes(photo_url, sphere, config, count=count, **kwargs)
         result_urls = []
         for image_bytes in images:
+            if postcard_mode == "newyear_card" or crop_newyear:
+                image_bytes = await asyncio.to_thread(_crop_newyear_card, image_bytes)
             if postcard_text is not None:
                 image_bytes = await asyncio.to_thread(add_text_to_image, image_bytes, postcard_text, mode=postcard_mode)
             if preview_watermark:
                 image_bytes = await asyncio.to_thread(add_preview_watermark, image_bytes)
-            with TemporaryDirectory(prefix="botmax-images-") as directory:
+            with temporary_media(prefix="botmax-images-") as directory:
                 image_path = Path(directory) / "generated.png"
                 await asyncio.to_thread(image_path.write_bytes, image_bytes)
                 result_url = await asyncio.to_thread(_store_image, client, config, image_path)
             if not is_private(result_url) and urlsplit(result_url).scheme != "https":
                 raise ImageGenerationError("Хранилище вернуло ссылку без HTTPS.")
+            if not legacy_media.active() and legacy_auth_images() and not is_private(result_url):
+                key = legacy_image_key(config, result_url)
+                if key is not None:
+                    metadata = await asyncio.to_thread(client.head_object, Bucket=config.storage_bucket, Key=key)
+                    if (metadata.get('ContentLength') != len(image_bytes)
+                            or metadata.get('ContentType') != 'image/png'):
+                        raise ImageGenerationError('Не удалось подтвердить сохранение изображения.')
             result_urls.append(result_url)
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
@@ -859,6 +930,8 @@ async def _generate_and_store(
                         try: await asyncio.to_thread(service.stat, result_url, access)
                         finally: await asyncio.to_thread(service.close)
                         continue
+                    if legacy_media.is_bucket_url(result_url) or (legacy_auth_images() and legacy_image_key(config, result_url) is not None):
+                        continue  # Checked through the writer's authenticated S3 connection above.
                     logger.info("HTTP HEAD: проверка публичной ссылки изображения.")
                     async with session.head(result_url) as response:
                         if response.status != 200:
@@ -931,6 +1004,26 @@ async def generate_postcards(photo_url: str, mode: str, card_text: str, *, theme
     prompt = postcard_prompt(mode, theme_info)
     kwargs = {'preview_watermark': True} if preview else {}
     return await _generate_and_store(photo_url, "Открытка", prompt_override=prompt, postcard_text=card_text, postcard_mode=mode, **kwargs)
+
+@generation_scope("postcards")
+async def generate_newyear_card(
+    photo_urls: tuple[str, ...], template: str, group: CardGroup, *, card_text: str | None = None,
+) -> list[str]:
+    """Use ordered customer images and one optional site-controlled style reference."""
+    if not isinstance(photo_urls, tuple) or not 1 <= len(photo_urls) <= MAX_REFERENCES:
+        raise ValueError(f"Отправьте от 1 до {MAX_REFERENCES} фотографий.")
+    try:
+        reference = await asyncio.to_thread(load_style_reference, template)
+        if reference is not None:
+            await asyncio.to_thread(_validate_newyear_style_reference, reference)
+    except (OSError, ValueError, UnsupportedPhotoFormatError) as exc:
+        raise GenerationNotConfigured("Референс новогоднего сюжета недоступен.") from exc
+    prompt = build_prompt(template, group, len(photo_urls), has_style_reference=reference is not None)
+    return await _generate_and_store(
+        photo_urls[0], "Открытка", prompt_override=prompt, postcard_text=card_text,
+        postcard_mode="newyear_card", identity_reference_urls=photo_urls[1:], local_style_reference=reference,
+    )
+
 
 
 PHOTOSESSION_BODY_ANATOMY_REQUIREMENT = (
@@ -1609,9 +1702,15 @@ async def upload_image_for_max(bot: Bot, image_url: str) -> AttachmentUpload:
     if is_private(image_url):return await upload_for_max(bot,image_url,current_access(),kind='image')
     """Скачать результат из S3 и загрузить байты в MAX, получив media token."""
     _validate_inputs(image_url, "poster")
+    from legacy_image_storage import read_delivery, uses_attachment
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            data = await _download_photo(session, image_url)
+        if legacy_media.is_bucket_url(image_url):
+            data = await legacy_media.read_image(image_url, MAX_PHOTO_BYTES)
+        elif uses_attachment(image_url):
+            data = await asyncio.to_thread(read_delivery, image_url, MAX_PHOTO_BYTES)
+        else:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+                data = await _download_photo(session, image_url)
     except asyncio.TimeoutError as exc:
         raise GenerationTimeoutError("Не удалось вовремя скачать плакат для MAX.") from exc
     except aiohttp.ClientError as exc:
@@ -1658,7 +1757,7 @@ async def create_cartoon_avatar_preview(original_image_url: str) -> str:
     marked = await asyncio.to_thread(add_preview_watermark, data)
     client = await asyncio.to_thread(_storage_client, config)
     try:
-        with TemporaryDirectory(prefix='cartoon-preview-') as directory:
+        with temporary_media(prefix='cartoon-preview-') as directory:
             path = Path(directory)/'preview.png'
             await asyncio.to_thread(path.write_bytes, marked)
             url = await asyncio.to_thread(_store_image, client, config, path)
@@ -1667,3 +1766,33 @@ async def create_cartoon_avatar_preview(original_image_url: str) -> str:
         return url
     finally:
         await asyncio.to_thread(client.close)
+
+
+def apply_text_to_image(image_path, text):
+    """Apply the builder's outlined greeting to a local PNG, retaining color emoji."""
+    path = Path(image_path)
+    path.write_bytes(add_text_to_image(path.read_bytes(), text, mode="postcard_builder"))
+    return path
+
+
+@generation_scope("postcards")
+async def generate_builder_postcard(photo_url, prompt, card_text, *, newyear_template=None, people_count=1, age_group="adult_or_mixed"):
+    validate_card_text(card_text)
+    if not isinstance(prompt, str) or not 1 <= len(prompt) <= 12000:
+        raise ValueError("Некорректное описание открытки")
+    kwargs = {}
+    if newyear_template is not None:
+        group = CardGroup(people_count, age_group)
+        reference = await asyncio.to_thread(load_style_reference, newyear_template) if photo_url else None
+        if reference is not None:
+            await asyncio.to_thread(_validate_newyear_style_reference, reference)
+        prompt = build_prompt(newyear_template, group, 1, has_style_reference=reference is not None)
+        kwargs = dict(crop_newyear=True)
+        if photo_url:
+            kwargs.update(identity_reference_urls=(), local_style_reference=reference)
+    if not prompt.endswith(POSTCARD_REFERENCE_RULES):
+        prompt += "\n\n" + POSTCARD_REFERENCE_RULES
+    if not photo_url:
+        prompt += " No personal reference image was supplied: invent a natural, fictional subject matching the occasion."
+    return await _generate_and_store(photo_url, "Открытка", prompt_override=prompt,
+                                    postcard_text=card_text, postcard_mode="postcard_builder", **kwargs)

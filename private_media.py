@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from media_scratch import temporary_media
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -130,6 +131,11 @@ def require_song_scope(config):
 
 def generation_policy(config,*sources):
     """Readonly rollback must never turn private input/derivatives public."""
+    from emergency_hold import require_generation_open
+    require_generation_open()
+    from commercial_recovery import require, scoped_product
+    if scoped_product():
+        require(scoped_product())
     private = _PRIVATE_DEPENDENCY.get() or any(is_private(s) for s in sources)
     if (not private_enabled(config) or getattr(config,'private_media_read_only',False)) and private:
         raise MediaError('Private media processing is paused; retained files remain readable')
@@ -149,6 +155,14 @@ def generation_policy(config,*sources):
 def mutation_policy():
     """Guard direct text/ASR POSTs without changing the legacy configuration path."""
     import os
+    from emergency_hold import require_operations_open
+    from service_recovery import enabled as selective_recovery
+    require_operations_open()
+    from commercial_recovery import require, scoped_product
+    if scoped_product():
+        require(scoped_product())
+    if selective_recovery():
+        raise MediaProviderBlocked('Provider route unavailable during selective recovery')
     if _PRIVATE_DEPENDENCY.get() or current_policy() is not None or os.environ.get('PRIVATE_MEDIA_ENABLED','false').strip().lower()=='true':
         from config import Config
         generation_policy(Config.from_env())
@@ -475,9 +489,13 @@ class PrivateMedia:
             if (row['sha256'],row['content_type'],row['order_id'],row['owner_access'])!=(digest,content_type,access.order_id,owner_access):
                 raise MediaError('Media operation already has different content or order')
         reference=PREFIX+row['id']
+        from media_lifecycle_runtime import require_readable, register_s3
+
+        require_readable(reference)
         head=self._head(row)
         if head:
             self._verify_head(row,head)
+            register_s3(reference,row['bucket'],row['object_key'],head,access.owner.identifier)
             self._ready(row['id'])
             return reference
         if row['state']!='prepared':raise MediaWriteUncertain('Previous storage submission requires verification')
@@ -488,7 +506,9 @@ class PrivateMedia:
             self._sdk().put_object(Bucket=row['bucket'],Key=row['object_key'],Body=data,ContentType=content_type,
                 Metadata={'sha256':digest},CacheControl='private, no-store',ContentDisposition='attachment; filename="media.'+CONTENT_TYPES[content_type]+'"')
         except Exception:raise MediaWriteUncertain('Storage submission requires verification') from None
-        self._verify_head(row,self._head(row))
+        head = self._head(row)
+        self._verify_head(row,head)
+        register_s3(reference,row['bucket'],row['object_key'],head,access.owner.identifier)
         self._ready(row['id'])
         return reference
 
@@ -496,6 +516,9 @@ class PrivateMedia:
         with self._db(write=True) as db:db.execute("UPDATE media_objects SET state='ready' WHERE id=?",(identifier,))
 
     def _readable(self,reference,access,limit):
+        from media_lifecycle_runtime import require_readable
+
+        require_readable(reference)
         with self._db() as db:
             row=dict(self._row(db,reference,access))
         if row['content_type'] not in CONTENT_TYPES or row['state']!='ready' or not 0<row['size']<=min(limit,media_limit(row['content_type'])):raise MediaUnavailable('Media not ready or exceeds type limit')
@@ -536,8 +559,7 @@ class PrivateMedia:
                 except Exception:logger.warning('Private media stream cleanup failed')
 
     def read(self,reference,access,*,limit=32*1024*1024):
-        import tempfile
-        with tempfile.TemporaryDirectory(prefix='private-read-') as directory:
+        with temporary_media(prefix='private-read-') as directory:
             path=Path(directory)/'media'
             mime=self.download_file(reference,access,path,limit=limit)
             return path.read_bytes(),mime
@@ -581,6 +603,14 @@ class PrivateMedia:
 def provider_input(reference, provider):
     """URL-only vendor fetch/expiry contracts are not proven by this repository."""
     import os
+    from emergency_hold import require_operations_open
+    from service_recovery import enabled as selective_recovery
+    require_operations_open()
+    from commercial_recovery import require, scoped_product
+    if scoped_product():
+        require(scoped_product())
+    if selective_recovery():
+        raise MediaProviderBlocked('Provider route unavailable during selective recovery')
     policy=current_policy()
     if _PRIVATE_DEPENDENCY.get() or is_private(reference) or (policy.mode=='private' if policy else os.environ.get('PRIVATE_MEDIA_ENABLED','false').strip().lower() == 'true'):
         raise MediaProviderBlocked('Private URL input is not approved for this provider')
@@ -589,13 +619,19 @@ def provider_input(reference, provider):
 
 def client_text(text):
     if not isinstance(text,str): return text
-    return re.sub(r'private-media:v1:[0-9a-f]{32}', 'файл доступен кнопкой ниже', text)
+    text = re.sub(r'private-media:v1:[0-9a-f]{32}', 'файл доступен кнопкой ниже', text)
+    from legacy_media import is_bucket_url
+    return re.sub(r'https?://[^\s<>"\']+', lambda match: (
+        'файл доступен в чате' if is_bucket_url(match[0]) else match[0]), text)
 
 
 def download_button(*, text, url):
     from maxapi.types import LinkButton, CallbackButton
     if is_private(url):
         return CallbackButton(text=text,payload='private_media_download:'+url[len(PREFIX):])
+    from legacy_media import is_bucket_url, download_payload
+    if is_bucket_url(url):
+        return CallbackButton(text=text, payload=download_payload(url))
     return LinkButton(text=text,url=url)
 
 
@@ -644,11 +680,13 @@ async def retain_image_url(url):
     import os
     from config import Config
     if not private_enabled(Config.from_env()):
-        if is_private(url):return url
+        from legacy_media import active, retain_input
+        if active() and not is_private(url):
+            generation_policy(Config.from_env())
+            return await retain_input(url)
         return url
     import asyncio
     import httpx
-    import tempfile
     from config import Config
     from image_service import _photo_format
     from media_service import _download
@@ -663,7 +701,7 @@ async def retain_image_url(url):
     # Validate ownership scope/config before downloading any customer content.
     service=PrivateMedia(config)
     try:
-        with tempfile.TemporaryDirectory(prefix='private-source-') as directory:
+        with temporary_media(prefix='private-source-') as directory:
             path=Path(directory)/'source'
             async with httpx.AsyncClient(timeout=60,trust_env=False,follow_redirects=False) as http:
                 try:await _download(http,url,path,media_limit('image/png'))
@@ -679,7 +717,9 @@ async def retain_photo_payload(payload):
     import os
     from config import Config
     if not private_enabled(Config.from_env()):
-        return payload.model_dump()
+        from legacy_media import active
+        if not active():
+            return payload.model_dump()
     return {'url':await retain_image_url(payload.url)}
 
 
@@ -787,7 +827,8 @@ def order_scope(getter_name):
             from config import BASE_DIR
             registry = Path(os.environ.get('PRIVATE_MEDIA_REGISTRY', str(BASE_DIR/'private_media.sqlite3')))
             from media_policy import configured,restore_operation
-            if not configured():
+            from commercial_recovery import active, product_scope
+            if not configured() and not active():
                 return await function(*args, **kwargs)
             config = Config.from_env()
             # Worker process(self, order_id) / deliver_photo_result(bot, order_id,...).
@@ -810,12 +851,17 @@ def order_scope(getter_name):
                 collect(await database.get_photo_results(identifier))
             order = row.get('order_id') or str(identifier)
             product={'get_audio_order':'song','get_musical_order':'musical_card','get_photo_order':'photosession','get_animation_job':'animation'}[getter_name]
+            if not configured():
+                with media_scope(Access(Owner('max',str(row['user_id'])), 'service', order)), product_scope(product):
+                    return await function(*args, **kwargs)
             policy=await restore_operation(product,row['user_id'],order,refs,parent=row.get('order_id'))
             assertions=await user_access(row['user_id'])
             access=Access(Owner('max',str(row['user_id'])), 'service', order,references=frozenset(refs),private_required=policy.mode=='private',entitlements=assertions.entitlements)
-            with policy_scope(policy),media_scope(access):
+            with policy_scope(policy),media_scope(access),product_scope(policy.product):
                 return await function(*args, **kwargs)
-        return wrapped
+        from media_lifecycle_runtime import fenced
+
+        return fenced(wrapped)
     return decorate
 
 
@@ -830,7 +876,8 @@ def job_scope(kind):
             from config import Config, BASE_DIR
             registry = Path(os.environ.get('PRIVATE_MEDIA_REGISTRY', str(BASE_DIR/'private_media.sqlite3')))
             from media_policy import configured,restore_operation
-            if not configured():
+            from commercial_recovery import active, product_scope
+            if not configured() and not active():
                 return await function(*args, **kwargs)
             value = args[1]
             identifier = value['id'] if isinstance(value,dict) else value
@@ -857,18 +904,23 @@ def job_scope(kind):
                     except (ValueError,TypeError): pass
             collect(dict(row))
             operation=kind+':'+str(identifier)
-            policy=await restore_operation('multstudio' if kind=='studio' else 'ded_moroz',owner,operation,refs,parent=row.get('payment_order_id'))
+            product = 'multstudio' if kind == 'studio' else 'ded_moroz'
+            if not configured():
+                with media_scope(Access(Owner('max',str(owner)), 'service', operation)), product_scope(product):
+                    return await function(*args, **kwargs)
+            policy=await restore_operation(product,owner,operation,refs,parent=row.get('payment_order_id'))
             assertions=await user_access(owner)
             access=Access(Owner('max',str(owner)), 'service', operation, references=frozenset(refs),private_required=policy.mode=='private',entitlements=assertions.entitlements)
-            with policy_scope(policy),media_scope(access):
+            with policy_scope(policy),media_scope(access),product_scope(policy.product):
                 return await function(*args, **kwargs)
-        return wrapped
+        from media_lifecycle_runtime import fenced
+
+        return fenced(wrapped)
     return decorate
 
 
 async def upload_for_max(bot,reference,access,*,kind,destination_user=None):
     import asyncio
-    import tempfile
     from config import Config
     from maxapi.types import InputMediaBuffer,InputMedia
     from maxapi.enums.upload_type import UploadType
@@ -881,7 +933,7 @@ async def upload_for_max(bot,reference,access,*,kind,destination_user=None):
     service=PrivateMedia(Config.from_env())
     try:
         async with transfer_slot():
-            with tempfile.TemporaryDirectory(prefix='private-max-') as directory:
+            with temporary_media(prefix='private-max-') as directory:
                 path=Path(directory)/'media'
                 mime=await asyncio.to_thread(service.download_file,reference,access,path)
                 if kind!='file' and mime.split('/')[0]!=kind:raise MediaError('MAX attachment type mismatch')

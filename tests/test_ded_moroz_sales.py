@@ -142,12 +142,13 @@ async def test_statistics_excludes_administrator_orders(credit_db):
     assert stats=={'paid':1,'revenue':99000,'ready':1,'attention':0}
 
 
-def test_customer_copy_never_advertises_expired_990_offer():
+def test_customer_copy_advertises_december_periods():
     from ded_moroz_broadcast import TEXT
-    for text in (sales.PRICE_TEXT,sales.DESCRIPTION,TEXT):
-        import re
-        assert not re.search(r'(?<!\d)990(?!\d)',text)
-        assert '1490 ₽' in text and '1990 ₽' in text
+    for text in (sales.PRICE_TEXT,sales.DESCRIPTION,TEXT,sales.family_price_text(stamp(12,2))):
+        assert '2–10 декабря — 790 ₽' in text
+        assert '11–30 декабря — 990 ₽' in text
+        assert 'московскому времени' in text
+        assert '1990 ₽' not in text
         assert '18 ноября' not in text
 
 

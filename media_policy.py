@@ -186,6 +186,17 @@ def checkout_policy(product,*,user='user_id',operation='order_id',getter=None):
         signature=inspect.signature(function)
         @functools.wraps(function)
         async def wrapped(*args,**kwargs):
+            from emergency_hold import require_operations_open
+            require_operations_open()
+            import commercial_recovery as recovery
+            if product:
+                recovery.require(product)
+            else:
+                recovery.require_credits()
+            from service_recovery import enabled as selective_recovery, require_invoice
+            if selective_recovery():
+                args_by_name = signature.bind(*args, **kwargs).arguments
+                require_invoice(function.__name__, args_by_name.get(operation), args_by_name.get(user))
             if not configured():return await function(*args,**kwargs)
             values=signature.bind(*args,**kwargs).arguments
             uid=values[user];key=values.get(operation)
@@ -249,6 +260,19 @@ def invoice_guard(function):
     signature=inspect.signature(function)
     @functools.wraps(function)
     async def wrapped(*args,**kwargs):
+        from emergency_hold import require_operations_open
+        require_operations_open()
+        import commercial_recovery as recovery
+        if recovery.active():
+            value = signature.bind(*args, **kwargs).arguments.get('order_id')
+            if value is None:
+                recovery.require_credits()
+            else:
+                recovery.require_invoice(value)
+        from service_recovery import enabled as selective_recovery, require_invoice
+        if selective_recovery():
+            args_by_name = signature.bind(*args, **kwargs).arguments
+            require_invoice(function.__name__, args_by_name.get('order_id'), args_by_name.get('user_id'))
         if configured():
             values=signature.bind(*args,**kwargs).arguments
             key=values.get('order_id')
@@ -271,7 +295,10 @@ def generation_scope(product):
     def decorate(function):
         @functools.wraps(function)
         async def wrapped(*args,**kwargs):
-            if not configured() or current_policy() is not None:return await function(*args,**kwargs)
+            import commercial_recovery as recovery
+            selected = current_policy()
+            recovery.require(recovery.scoped_product() or product)
+            if not configured() or selected is not None:return await function(*args,**kwargs)
             import hashlib,json
             from private_media import current_access,MediaAccessDenied
             actor=current_access()
@@ -326,7 +353,10 @@ def infer_product(data,payload=''):
     if payload.startswith(('studio_','multstudio')):return 'multstudio'
     if payload.startswith('custom_') or data.get('custom_materials') is not None:return 'custom_order'
     if payload.startswith(('animate_','animation_')):return 'animation'
-    if data.get('music_prepaid_id') or data.get('video_flow'):return 'musical_card'
+    if (data.get('music_prepaid_id') or data.get('video_flow') or data.get('music_reupload_order')
+            or data.get('music_card_request') or data.get('music_saved_reload')
+            or payload.startswith(('music_replace_image:', 'pcb:action:music_reload:', 'music_attach_saved'))):
+        return 'musical_card'
     if data.get('audio_format') or payload.startswith('audio_') or data.get('song_review_flow')=='audio':return 'song'
     mode=data.get('mode','')
     if 'photo' in mode or data.get('photosession_session_id') or data.get('photo_order_id'):return 'photosession'

@@ -4,6 +4,7 @@
 prodamus-integration-expert/references (payform-protocol.md, hmac.md).
 """
 from safe_logging import get_logger
+from emergency_hold import require_operations_open
 from media_policy import invoice_guard,guard_invoice_order
 
 import hashlib
@@ -364,6 +365,13 @@ class ProdamusPayments:
         return await self._request_payment_link(data)
 
     async def create_promo1111_payment_link(self,user_id,code):
+        require_operations_open()
+        from service_recovery import require_invoice
+        require_invoice('promo1111')
+        from commercial_recovery import require, require_credits
+        require_credits()
+        if code == '799':
+            require('animation')
         from promo1111 import create_order, save_link, open_now, EXPIRED
         order=await create_order(user_id,code)
         if order['payment_link']:
@@ -383,7 +391,13 @@ class ProdamusPayments:
         return link
 
     async def _request_payment_link(self, data: dict) -> str:
-        await guard_invoice_order(data.get('order_id'),int(data['_param_user_id']) if data.get('_param_user_id') else None)
+        require_operations_open()
+        from service_recovery import require_invoice
+        user = int(data['_param_user_id']) if data.get('_param_user_id') else None
+        require_invoice('credit_transport', data.get('order_id'), user)
+        from commercial_recovery import require_invoice as require_commercial_invoice
+        require_commercial_invoice(data.get('order_id'))
+        await guard_invoice_order(data.get('order_id'), user)
         link = await request_payform_link(self.domain, data, _max_link_transport)
         product = data['products'][0]
         description = product['name']

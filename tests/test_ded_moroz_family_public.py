@@ -29,7 +29,7 @@ def stamp(day,hour=12,minute=0,second=0,month=11):
 @pytest.mark.parametrize('when,expected',[(stamp(19),99000),(stamp(22,23,59,59),99000),(stamp(23,0),149000),(stamp(30,23,59,59),149000),(stamp(1,0,month=12),199000)])
 def test_family_prices(when,expected):
     assert sales.family_price_at(when)==expected
-    if expected!=99000:assert '— 990 ₽' not in sales.family_price_text(when)
+    if expected!=99000:assert 'До 22 ноября 23:59 МСК — 990 ₽' not in sales.family_price_text(when)
     if when==stamp(19):assert sales.price_at(when)==149000
 
 

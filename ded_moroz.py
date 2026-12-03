@@ -16,6 +16,7 @@ from maxapi.types import CallbackButton, LinkButton, InputMedia
 from maxapi.enums import UploadType
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from media_retention import observe_delivery
 import database
 from config import Config, BASE_DIR
 from heygen import HeyGenAdapter
@@ -131,7 +132,9 @@ class Settings:
 
     def ready(self,config,*,avatar_known=False,stage='audio'):
         if stage not in ('audio','video'):raise ValueError('Неизвестный этап подготовки.')
-        if not config.storage_bucket or not config.storage_public_base_url:raise ValueError('Настройте Yandex Cloud STORAGE_BUCKET и STORAGE_PUBLIC_BASE_URL.')
+        from legacy_media import active
+        if not config.storage_bucket or (not active() and not config.storage_public_base_url):
+            raise ValueError('Настройте Yandex Cloud STORAGE_BUCKET и STORAGE_PUBLIC_BASE_URL.')
         if stage=='audio':
             if not self.heygen_key:raise ValueError('Задайте HEYGEN_API_KEY.')
             HeyGenTTSAdapter.identifier(self.voice_id)
@@ -789,6 +792,10 @@ class Worker:
             await update(key,preview_sent=1,preview_mid=mid,preview_version=row['version'])
             if needs_help:await update(key,status='manual',error='audio_ready:duration_limit')
         elif state=='video_queued':
+            from legacy_media import active, is_bucket_url
+            if active() and row.get('video_id'):
+                await update(key, status='polling')
+                return
             self.settings.ready(self.config,avatar_known=bool(await read('SELECT look_id FROM ded_moroz_avatar WHERE look_id IS NOT NULL')),stage='video')
             sources={'audio_path':row['approved_audio_path'] or row['audio_path']}
             if row['photo_path'] or not family.is_family(row['details']):sources['photo_path']=row['photo_path']
@@ -802,6 +809,8 @@ class Worker:
                     raise ValueError('Утверждённая озвучка не укладывается в 70 секунд с заставкой.')
             avatar=await self.avatar()
             if not avatar:return
+            if is_bucket_url(approved_url):
+                approved_url = await self.assets.publish(sources['audio_path'])
             if not await transition(key,user,'video_queued','video_submitting'):return
             video=await self.heygen.create_video(avatar,approved_url,'dm-video-'+key)
             await update(key,video_id=video,status='polling')
@@ -854,6 +863,10 @@ class Worker:
             message=getattr(sent,'message',sent)
             mid=getattr(getattr(message,'body',None),'mid',None)
             if isinstance(mid,str):await update(key,result_mid=mid)
+            await observe_delivery('ded_moroz', key, user, sent, video,
+                                   inputs=tuple(row.get(field) for field in ('photo_url','audio_url','video_url','approved_audio_url'))
+                                   + tuple('studio-local:' + row[field] for field in ('photo_path','audio_path','raw_path','approved_audio_path') if row.get(field)),
+                                   outputs=(row.get('output_url'), 'studio-local:' + row['output_path']))
             async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                 await db.execute('BEGIN IMMEDIATE')
                 cursor=await db.execute('SELECT notified,status FROM ded_moroz_orders WHERE id=?',(key,))

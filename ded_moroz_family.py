@@ -159,6 +159,9 @@ async def check_example():
 
 
 async def example_attachment(bot):
+    from commercial_recovery import real_demo_allowed
+    if not real_demo_allowed('ded_moroz_family'):
+        raise ValueError('Family demo does not have confirmed publication rights')
     await check_example()
     result=await bot.upload_media(InputMedia(path=str(EXAMPLE),type=UploadType.VIDEO))
     if getattr(result,'type',None)!='video':raise ValueError('MAX не вернул видео-пример.')

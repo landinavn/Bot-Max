@@ -145,8 +145,8 @@ class KlingAdapter:
             raise ValueError('Задайте STUDIO_KLING_API_KEY или PIAPI_KEY.')
 
     async def submit(self, image_url, prompt, duration):
-        from private_media import provider_input
-        provider_input(image_url, 'piapi-kling')
+        from legacy_media import vendor_input
+        image_url = await vendor_input(image_url, 'piapi-kling')
         self.ready()
         async with httpx.AsyncClient(timeout=60, trust_env=False, transport=self.transport) as client:
             response = await client.post(self.ENDPOINT, headers={'X-API-Key': self.key}, json={
@@ -165,9 +165,9 @@ class KlingAdapter:
 
     async def avatar(self, image_url, audio_url, prompt):
         """Kling Avatar: image plus the exact approved MP3, no separate avatar creation."""
-        from private_media import provider_input
-        provider_input(image_url, 'piapi-kling-avatar')
-        provider_input(audio_url, 'piapi-kling-avatar')
+        from legacy_media import vendor_input
+        image_url = await vendor_input(image_url, 'piapi-kling-avatar')
+        audio_url = await vendor_input(audio_url, 'piapi-kling-avatar')
         self.ready()
         from .assets import https_url
         https_url(image_url);https_url(audio_url)

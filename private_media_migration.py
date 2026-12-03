@@ -116,22 +116,31 @@ def _review_current(source,config,item):
         raise MediaAccessDenied('Legacy ownership requires separate manual review')
 
 
-def copy_one(source,config,item,legacy_sdk,private_store):
-    """Only a new private copy; existing refs, ACL, objects and orders untouched."""
-    _review_current(source,config,item)
+def read_legacy_object(config, key, legacy_sdk, *, expected_mime=None, limit=None):
+    """Read an already validated legacy key through the authenticated SDK."""
     from private_media import media_limit
     try:
-        meta=legacy_sdk.head_object(Bucket=config.storage_bucket,Key=item.object_key)
+        meta=legacy_sdk.head_object(Bucket=config.storage_bucket,Key=key)
         mime=meta.get('ContentType','application/octet-stream').split(';')[0].strip()
-        limit=media_limit(mime)
+        if expected_mime is not None and mime != expected_mime:
+            raise MediaError('Legacy source media type rejected')
+        if limit is None:
+            limit=media_limit(mime)
         if not 0<meta['ContentLength']<=limit: raise MediaError('Migration source size rejected')
-        response=legacy_sdk.get_object(Bucket=config.storage_bucket,Key=item.object_key)
+        response=legacy_sdk.get_object(Bucket=config.storage_bucket,Key=key)
         body=response['Body']
         try:data=body.read(limit+1)
         finally:body.close()
         if len(data)!=meta['ContentLength']:raise MediaError('Migration source incomplete')
     except MediaError:raise
     except Exception:raise MediaError('Authorized legacy media read failed') from None
+    return data, mime
+
+
+def copy_one(source,config,item,legacy_sdk,private_store):
+    """Only a new private copy; existing refs, ACL, objects and orders untouched."""
+    _review_current(source,config,item)
+    data,mime=read_legacy_object(config,item.object_key,legacy_sdk)
     operation='migration:'+hashlib.sha256(json.dumps([config.storage_bucket,item.object_key,item.owner_id,item.order_id]).encode()).hexdigest()
     access=Access(Owner('max',item.owner_id),'service',item.order_id or 'migration:'+item.value_hash)
     from media_policy import Policy,policy_scope

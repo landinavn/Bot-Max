@@ -55,8 +55,21 @@ class SyntheticAccountData:
             state, verified = await order_status(db, item, native)
         if strict and not verified:
             raise APIError(409, 'ownership_unverified')
+        is_service = bool(verified and item['source'] == 'web_service_drafts' and self.service_orders is not None)
+        if is_service and state == 'awaiting_payment':
+            binding = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?',
+                                (item['account_id'], item['public_id']))
+            if binding is not None:
+                try:
+                    checkout = await self.payment.read(item['account_id'], binding['order_num'][4:])
+                    state = {'paid': 'paid', 'reconciliation_required': 'needs_review', 'link_unknown': 'needs_review',
+                             'expired': 'needs_review'}.get(await self.payment.display(checkout), state)
+                except APIError as error:
+                    if error.code != 'not_found':
+                        raise
+                    state = 'needs_review'
         return OrderView(id=UUID(item['public_id']), product=PRODUCTS.get(item['product'], item['product']), title=item['title'],
-                         state=state, created_at=item['created_at'])
+                         state=state, created_at=item['created_at'], resume_service=is_service)
 
     async def works(self, owner, limit, cursor, product=None):
         async with self.snapshot.read(account_id(owner)) as (db, native):

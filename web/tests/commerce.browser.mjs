@@ -53,6 +53,25 @@ try {
     if (width === 1440) await snapshot("commerce-packages");
     await button("Оформить TEST").click();
     await text("Ожидает подтверждения").waitFor();
+    if (width === 1440) {
+      const { checkout } = await (await page.request.get(base + "/api/v1/commerce/checkout")).json();
+      const returning = await context.newPage();
+      const orderApi = base + "/api/v1/commerce/checkout/" + checkout.id;
+      let paymentUrl = "https://prodamus-form.example.test/payment/synthetic";
+      await returning.route(orderApi, route => route.fulfill({ json: {
+        ...checkout, payment_flow: "prodamus", simulator: null, payment_url: paymentUrl,
+      } }));
+      await returning.goto(base + "/account?checkout=web-" + checkout.id);
+      const pay = returning.getByRole("link", { name: "Перейти к оплате" });
+      await pay.waitFor();
+      assert.equal(await pay.getAttribute("href"), paymentUrl);
+      await returning.getByText("Возврат с формы сам по себе права не начисляет.", { exact: false }).waitFor();
+      paymentUrl = "javascript:void(0)";
+      await returning.reload();
+      await returning.getByRole("heading", { name: "Оплата пакета" }).waitFor();
+      assert.equal(await pay.count(), 0);
+      await returning.close();
+    }
     await fit();
     if (width === 1440) await snapshot("commerce-payment");
     if (width === 768) {

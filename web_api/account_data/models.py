@@ -23,6 +23,7 @@ class OrderView(StrictSchema):
     title: str = Field(min_length=1, max_length=100)
     state: OrderState
     created_at: str | None
+    resume_service: bool = False
 
 
 class WorkView(StrictSchema):

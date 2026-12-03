@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorMessage } from "./api.ts";
 import type { AccountApi, Action, DocumentDetail, Permission } from "./api.ts";
-import { Notice, Status, WorkList } from "./panels.tsx";
+import { Notice, ProdamusLink, Status, WorkList } from "./panels.tsx";
+import type { PaymentLink } from "./panels.tsx";
 import type { Navigate } from "./preview.tsx";
 import { DataQuery } from "./query.tsx";
 
@@ -54,7 +55,7 @@ type Draft = { id: string; product: Product; theme: string; state: keyof typeof 
   photo_ready: boolean; wish_ready: boolean; locked: boolean; work_id: string | null; error: string | null };
 type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number };
 type Offer = { code: string; credits: number; amount_kopecks: number };
-type Checkout = { id: string; state: string; package: Offer; payment_url: string | null; simulator: string | null };
+type Checkout = PaymentLink & { id: string; package: Offer; simulator: string | null };
 type Review = { draft: Draft; available: number; after_generation: number | null; trial_available: boolean;
   sales_open: boolean; terms_accepted: boolean; offers: Offer[]; checkout: Checkout | null };
 const rubles = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
@@ -527,6 +528,7 @@ function CheckoutReview({ api, route, setDraft, reloadRights, available, product
           : checkout.state === "expired" ? "Срок оформления счёта истёк."
           : checkout.state === "reconciliation_required" ? "Платёж требует сверки."
           : "Ожидаем подтверждение платежа."}</p>
+        <ProdamusLink checkout={checkout} />
         {checkout.state === "pending" && checkout.simulator && <button className="button secondary" disabled={busy}
           onClick={() => void run(async () => {
             await api.fixturePayment(checkout.id, checkout.simulator!, "approve");

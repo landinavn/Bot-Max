@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "./api.ts";
 import type { AccountApi } from "./api.ts";
-import { Notice, Status, WorkList } from "./panels.tsx";
+import { Notice, ProdamusLink, Status, WorkList } from "./panels.tsx";
+import type { PaymentLink } from "./panels.tsx";
 import { DataQuery } from "./query.tsx";
 
 export type ServiceOrder = {
@@ -14,7 +15,7 @@ export type ServiceOrder = {
   audio_reused: boolean;
   work_id: string | null;
   available_until: number | null;
-  checkout: { id: string; state: string; amount_kopecks: number; payment_url: string | null; simulator: string | null } | null;
+  checkout: (PaymentLink & { id: string; amount_kopecks: number; simulator: string | null }) | null;
 };
 
 type Offer = { product: string; code: string; amount_kopecks: number; name: string };
@@ -151,6 +152,7 @@ export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: Ser
         </button>}
       {draft.checkout && <>
         <p>{prices.format(draft.checkout.amount_kopecks / 100)} · {paid ? "Оплата подтверждена" : "Проверка оплаты"}</p>
+        <ProdamusLink checkout={draft.checkout} />
         {!paid && draft.checkout.simulator && <button className="button secondary" disabled={busy} onClick={() => void run(async () => {
           await api.fixturePayment(draft.checkout!.id, draft.checkout!.simulator!, "approve");
           update(await api.commerceGet<ServiceOrder>(route));

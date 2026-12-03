@@ -230,6 +230,7 @@ class ServiceOrders:
         if view:
             state = await pay.display(view)
             checkout = {'id': order[4:], 'state': state, 'amount_kopecks': view.intent.order.amount_kopecks,
+                        'payment_flow': 'prodamus_mock' if pay.synthetic else 'prodamus',
                         'payment_url': view.payment_link if state == 'pending' else None,
                         'simulator': pay.link_token(view) if state in ('pending', 'paid') and view.state == 'link_ready' else None}
         source_ready = bool(row['source_draft'] or row['source_work'])

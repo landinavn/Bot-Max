@@ -40,11 +40,18 @@ async def purchase(c, headers, product='song_short'):
     first = await c.post(path + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())})
     assert first.status_code == 200, first.text
     checkout = first.json()['checkout']
+    assert checkout['payment_flow'] == 'prodamus_mock'
     duplicate = await c.post(path + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())})
     assert duplicate.json()['checkout'] == checkout
     error(await c.post(path + '/start', headers=headers, json={}), 409, 'payment_required')
     assert (await simulate(c, headers, checkout)).json()['state'] == 'paid'
     assert (await simulate(c, headers, checkout)).json()['state'] == 'paid'
+    order_id = draft.json()['id']
+    saved = await c.get('/api/v1/account/orders/' + order_id)
+    assert saved.status_code == 200 and saved.json()['resume_service'] is True
+    assert saved.json()['state'] == 'paid'
+    returned = await c.get(ROOT + '/checkout/' + checkout['id'])
+    assert returned.json()['id'] == order_id and returned.json()['checkout']['payment_url'] is None
     assert (await c.post(path + '/start', headers=headers, json={})).status_code == 202
     return path, checkout
 
@@ -58,6 +65,7 @@ async def test_song_purchase_review_worker_and_private_download(tmp_path, produc
         path, checkout = await purchase(c, headers, product)
         assert checkout['amount_kopecks'] == amount
         error(await other.get(path), 404, 'not_found')
+        error(await other.get('/api/v1/account/orders/' + path.rsplit('/',1)[1]), 404, 'not_found')
         error(await other.post(path + '/start', headers=other_headers, json={}), 404, 'not_found')
         jobs = app.state.commerce.service_orders
         assert await jobs.tick()

@@ -22,6 +22,7 @@ export interface Order {
   title: string;
   state: keyof typeof orderStates;
   created_at: string | null;
+  resume_service?: boolean;
 }
 export interface Work {
   id: string;

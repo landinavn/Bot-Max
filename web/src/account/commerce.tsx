@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorMessage } from "./api.ts";
 import type { AccountApi, Action, DocumentDetail, Permission } from "./api.ts";
-import { Notice, Status, WorkList } from "./panels.tsx";
+import { Notice, ProdamusLink, Status, WorkList } from "./panels.tsx";
+import type { PaymentLink } from "./panels.tsx";
 import type { Navigate } from "./preview.tsx";
 import { DataQuery } from "./query.tsx";
 import "./commerce.css";
@@ -11,8 +12,8 @@ import type { ServiceOrder } from "./service-orders.tsx";
 
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
 type Catalogue = { items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean };
-type Checkout = { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null;
-  payment_url: string | null; draft_id: string | null; draft_product: "postcard" | "vision_board" | null };
+type Checkout = PaymentLink & { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null;
+  draft_id: string | null; draft_product: "postcard" | "vision_board" | null };
 type Draft = {
   id: string; theme: string; photo: string; wish: string; state: keyof typeof draftStates;
   requires_new_draft: boolean; work_id: string | null;
@@ -68,7 +69,17 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     setCatalogue(offers);
     setCheckout(latest.checkout);
     const params = new URLSearchParams(location.search);
-    if (offers.editor_enabled && params.has("service")) setStep("services");
+    if (offers.editor_enabled && params.has("service")) {
+      if (params.get("service") === "order") {
+        const saved = params.get("draft") ?? "";
+        if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(saved)) throw new ApiError("not_found");
+        setReturnedService(await api.commerceGet<ServiceOrder>("/services/" + saved));
+        setStep("services");
+        setLoaded(true);
+        return;
+      }
+      setStep("services");
+    }
     const id = params.get("checkout");
     if (id && /^(?:web-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) &&
         (params.get("return") === "success" || params.get("return") === "cancel" || id.startsWith("web-"))) {
@@ -181,11 +192,13 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       </button>}
     </section>}
     {step === "simulator" && checkout && <section className="account-card account-stack">
-      <h2>Тестовая оплата</h2>
+      <h2>{checkout.payment_flow === "prodamus" ? "Оплата пакета" : "Тестовая оплата"}</h2>
       <p>{checkout.package.credits} ген. · <strong>{price(checkout.package.amount_kopecks)}</strong></p>
-      <div><Status>{checkoutStates[checkout.state]}</Status></div>
+      <div><Status>{checkout.payment_flow === "prodamus" && checkout.state === "paid"
+        ? "Оплата подтверждена" : checkoutStates[checkout.state]}</Status></div>
       {returned && <p>Статус проверяется по уведомлению об оплате. Возврат с формы сам по себе права не начисляет.</p>}
       {checkout.state === "link_unknown" && <p>Ссылка требует сверки. Проверьте статус позже.</p>}
+      <ProdamusLink checkout={checkout} />
       {checkout.state === "pending" && checkout.payment_url && checkout.simulator && <div className="account-actions">
         {([["approve", "Подтвердить TEST-оплату"], ["cancel", "Отменить"], ["decline", "Смоделировать отказ"],
           ["lost_response", "Смоделировать потерю ответа"]] as const).map(([scenario, label]) =>

@@ -17,6 +17,21 @@ export function Status({ children }: { children: React.ReactNode }) {
   return <span className="account-status">{children}</span>;
 }
 
+export type PaymentLink = {
+  state: string;
+  payment_flow: "prodamus" | "prodamus_mock";
+  payment_url: string | null;
+};
+
+export function ProdamusLink({ checkout }: { checkout: PaymentLink }) {
+  if (checkout.payment_flow !== "prodamus" || checkout.state !== "pending" || !checkout.payment_url) return null;
+  let url: URL;
+  try { url = new URL(checkout.payment_url); }
+  catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password) return null;
+  return <a className="button" href={url.href} rel="noreferrer" referrerPolicy="no-referrer">Перейти к оплате</a>;
+}
+
 export function SectionTitle({ title, link, label, navigate }: { title: string; link?: string; label?: string; navigate?: Navigate }) {
   return <div className="account-section-title"><h2>{title}</h2>
     {link && <a className="text-link" href={link} onClick={navigate?.(link)}>{label}</a>}
@@ -127,8 +142,11 @@ function OrderItem({ api, order }: { api: AccountApi; order: Order }) {
     .format(new Date(order.created_at)) : "";
   return <details className="account-order" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary><span><strong>{order.title}</strong><small>{date}</small></span><Status>{orderStates[order.state]}</Status></summary>
-    {expanded && <div><DataQuery load={load}>{details =>
-      <p>{workTypes[details.product]} · {orderDetails[details.state]}</p>}</DataQuery></div>}
+    {expanded && <div><DataQuery load={load}>{details => <>
+      <p>{workTypes[details.product]} · {orderDetails[details.state]}</p>
+      {details.resume_service && <a className="text-link"
+        href={`/account?test=postcard&service=order&draft=${encodeURIComponent(details.id)}`}>Открыть заказ</a>}
+    </>}</DataQuery></div>}
   </details>;
 }
 

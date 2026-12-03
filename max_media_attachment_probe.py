@@ -1,7 +1,10 @@
 """Probe MAX attachments using generated PNG, MP3 and MP4 fixtures."""
 import argparse
+from array import array
 import asyncio
 from contextlib import contextmanager
+from io import BytesIO
+import math
 import fcntl
 import json
 import os
@@ -11,6 +14,7 @@ import shutil
 import ssl
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -18,7 +22,7 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import httpx
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageStat
 
 
 def create_max_bot(token):
@@ -167,7 +171,7 @@ async def _attachment_url(bot, attachment):
     return url
 
 
-async def _fetch_attachment(bot, http, attachment, hosts, *, url=None):
+async def _fetch_attachment(bot, http, attachment, hosts, *, url=None, synthetic=False):
     kind = _type(attachment)
     url = url or await _attachment_url(bot, attachment)
     if not url:
@@ -179,6 +183,7 @@ async def _fetch_attachment(bot, http, attachment, hosts, *, url=None):
         if not (content_type.startswith(kind + "/") or content_type == "application/octet-stream"):
             return False
         prefix = b""
+        data = bytearray() if synthetic else None
         size = 0
         async for part in response.aiter_bytes():
             size += len(part)
@@ -186,6 +191,8 @@ async def _fetch_attachment(bot, http, attachment, hosts, *, url=None):
                 return False
             if len(prefix) < 16:
                 prefix = (prefix + part)[:16]
+            if data is not None:
+                data.extend(part)
         if kind == "image":
             correct = prefix.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")) or prefix[8:12] == b"WEBP"
         elif kind == "video":
@@ -193,7 +200,7 @@ async def _fetch_attachment(bot, http, attachment, hosts, *, url=None):
         else:
             correct = prefix.startswith((b"ID3", b"OggS", b"RIFF")) or (
                 len(prefix) > 1 and prefix[0] == 255 and prefix[1] & 224 == 224)
-        return correct and size > 16
+        return correct and size > 16 and (data is None or await asyncio.to_thread(_synthetic_content, kind, data))
 
 
 async def send(args):
@@ -408,6 +415,16 @@ class CommercialClient:
     async def get_video(self, token):
         return await self.api("GET", "/videos/" + quote(token, safe=""))
 
+    async def get_chat(self, chat):
+        return await self.api("GET", "/chats/" + str(chat))
+
+    async def dialog_messages(self, chat):
+        # Never request updates or list the bot's chats.
+        data = await self.api("GET", "/messages", params={"chat_id": chat, "count": 50})
+        if not isinstance(getattr(data, "messages", None), list) or len(data.messages) > 50:
+            raise ProbeError("unexpected_dialog_history")
+        return data.messages
+
     async def prepare(self, kind):
         return await self.api("POST", "/uploads", params={"type": kind})
 
@@ -449,8 +466,10 @@ def _verified_message(msg, *, admin, bot_id, text, mid=None, chat=None, source=N
     if (not isinstance(actual_mid, str) or not actual_mid or len(actual_mid) > 250 or
             (mid is not None and mid != actual_mid) or getattr(body, "text", None) != text):
         raise ProbeError("unexpected_message")
+    link = getattr(msg, "link", None)
+    if source is None and link is not None:
+        raise ProbeError("unexpected_message_link")
     if source is not None:
-        link = getattr(msg, "link", None)
         sender = getattr(getattr(link, "sender", None), "user_id", None)
         origin_chat = getattr(link, "chat_id", None)
         if (_type(link) != "forward" or getattr(getattr(link, "message", None), "mid", None) != source
@@ -487,97 +506,282 @@ def _exclusive_session(path):
         os.close(fd)
 
 
-async def _commercial_run(path, pid, admin, bot, http):
+
+
+def _image_matches(data):
+    with Image.open(BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as img:
+        width, height = img.size
+        if not (32 <= width <= 4096 and 32 <= height <= 4096 and abs(width / height - 1.5) <= .08):
+            return False
+        small = img.convert("RGB").resize((24, 16))
+    samples = (((5, 6, 19, 10), (224, 188, 99)), ((0, 0, 24, 2), (41, 56, 89)),
+               ((0, 14, 24, 16), (41, 56, 89)), ((0, 5, 2, 11), (41, 56, 89)),
+               ((22, 5, 24, 11), (41, 56, 89)))
+    return all(
+        all(abs(actual - value) < 26 for actual, value in zip(ImageStat.Stat(small.crop(box)).mean, rgb))
+        for box, rgb in samples
+    )
+
+
+def _synthetic_content(kind, data):
+    """Match the known probe pattern even when MAX re-encodes the upload."""
+    if kind == "image":
+        return _image_matches(data)
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ProbeError("ffmpeg_required_for_attachment_verification")
+    if kind == "audio":
+        container = ("ogg" if data.startswith(b"OggS") else "wav" if data.startswith(b"RIFF") else "mp3")
+        output = ("-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le")
+    else:
+        container = "mov"
+        output = ("-map", "0:v:0", "-vf", "fps=8,scale=12:8", "-pix_fmt", "rgb24", "-f", "rawvideo")
+    with TemporaryDirectory(prefix="botmax-probe-verify-") as work:
+        source = Path(work) / "fixture"
+        source.write_bytes(data)
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-max_alloc", "67108864", "-threads", "1",
+             "-protocol_whitelist", "file,pipe", "-f", container, "-i", str(source), "-t", "1.5", *output, "pipe:1"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=False,
+        )
+    if result.returncode:
+        return False
+    if kind == "video":
+        pixels = result.stdout
+        frame = 12 * 8 * 3
+        if len(pixels) % frame or not 5 * frame <= len(pixels) <= 10 * frame:
+            return False
+        for start in range(0, len(pixels), frame):
+            for x, y in ((4, 3), (6, 4), (7, 5)):
+                offset = start + (12 * y + x) * 3
+                r, g, b = pixels[offset:offset + 3]
+                if r > 45 or g > 55 or b < 155:
+                    return False
+        return True
+    samples = array("h", result.stdout)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not 6400 <= len(samples) <= 10800:
+        return False
+    # The central 0.6 seconds contain an uninterrupted 440 Hz tone.
+    samples = samples[800:5600]
+    unit = math.tau * 440 / 8000
+    energy = sum(x * x for x in samples)
+    real = sum(x * math.cos(i * unit) for i, x in enumerate(samples))
+    imag = sum(x * math.sin(i * unit) for i, x in enumerate(samples))
+    return energy >= 10000 * len(samples) and 2 * (real * real + imag * imag) > .85 * len(samples) * energy
+
+
+def _validate_session(session, admin, bot_id):
+    phases = {"sending", "sent", "forwarding", "forwarded"}
+    if (session.get("admin") != admin or session.get("bot_id") != bot_id
+            or session.get("phase") not in phases or not re.fullmatch(r"[a-f0-9]{12}", session.get("run", ""))):
+        raise ProbeError("previous_write_uncertain_or_identity_changed")
+    mids = []
+    for field in ("original", "forwarded"):
+        values = session.get(field)
+        if (not isinstance(values, dict) or set(values) - TYPES.keys()
+                or any(not isinstance(mid, str) or not mid or len(mid) > 250 for mid in values.values())):
+            raise ProbeError("invalid_session_messages")
+        mids.extend(values.values())
+    if len(set(mids)) != len(mids) or set(session["forwarded"]) - session["original"].keys():
+        raise ProbeError("invalid_session_messages")
+    pending = session.get("pending")
+    if pending is not None and (not isinstance(pending, list) or len(pending) != 2 or pending[0] not in (
+        "original", "forwarded"
+    ) or pending[1] not in TYPES or pending[1] in session[pending[0]]):
+        raise ProbeError("invalid_pending_write")
+    return session
+
+
+async def _recover_chat(bot, session, path, pid):
+    if type(session.get("chat")) is int:
+        return
+    scope = dict(admin=session["admin"], bot_id=session["bot_id"])
+    if session["original"]:
+        kind, mid = next(iter(session["original"].items()))
+        message = await bot.get_message(mid)
+        _, session["chat"] = _verified_message(message, **scope, mid=mid,
+                                                text=_synthetic_text(session["run"], kind))
+        _save(path, session)
+        return
+    answer = input("ID личного диалога, если известен. Enter — определить его одним служебным текстом: ").strip()
+    if answer:
+        if not re.fullmatch(r"-?[1-9][0-9]{0,18}", answer):
+            raise ProbeError("invalid_dialog_id")
+        chat = await bot.get_chat(int(answer))
+        peer = getattr(chat, "dialog_with_user", None)
+        if (getattr(chat, "type", None) != "dialog" or getattr(chat, "chat_id", None) != int(answer)
+                or getattr(peer, "user_id", None) != session["admin"]):
+            raise ProbeError("wrong_message_dialog")
+        session["chat"] = int(answer)
+    else:
+        if session.get("locator_attempt"):
+            raise ProbeError("dialog_locator_uncertain_provide_chat_id")
+        if _pid() != pid:
+            raise ProbeError("service_process_changed")
+        session["locator_attempt"] = True
+        _save(path, session)
+        text = f"Синтетический тест MAX {session['run']} — восстановление проверки"
+        message = await bot.send_private(text)
+        _, session["chat"] = _verified_message(message, **scope, text=text)
+        if getattr(message.body, "attachments", None):
+            raise ProbeError("unexpected_locator_attachment")
+    _save(path, session)
+
+
+def _message_attachment(message, session, kind, *, forwarded=False, mid=None):
+    if forwarded and kind not in session["original"]:
+        raise ProbeError("forward_without_original")
+    source = session["original"].get(kind) if forwarded else None
+    text = _synthetic_text(session["run"], kind, forward=forwarded)
+    confirmed, chat = _verified_message(message, admin=session["admin"], bot_id=session["bot_id"],
+                                        chat=session.get("chat"), text=text, mid=mid, source=source)
+    if forwarded and getattr(message.link.message, "text", None) != _synthetic_text(session["run"], kind):
+        raise ProbeError("unverified_forward_source")
+    return confirmed, chat, _media(message, kind, forwarded=forwarded)
+
+
+async def _recover_pending(bot, session, path, pid):
+    # The old script issued sequential sends and stopped before the next kind
+    # whenever an acknowledgement check failed.
+    if "pending" not in session and session["phase"] in ("sending", "forwarding"):
+        field = "original" if session["phase"] == "sending" else "forwarded"
+        kind = next((kind for kind in TYPES if kind not in session[field]), None)
+        session["pending"] = [field, kind] if kind is not None else None
+        _save(path, session)
+    if not session.get("pending"):
+        return
+    await _recover_chat(bot, session, path, pid)
+    candidates = await bot.dialog_messages(session["chat"])
+    field, pending = session["pending"]
+    marks = {_synthetic_text(session["run"], kind, forward=section == "forwarded"): (section, kind)
+             for section in ("original", "forwarded") for kind in TYPES}
+    found = {}
+    for message in candidates:
+        body = getattr(message, "body", None)
+        mark = marks.get(getattr(body, "text", None))
+        if mark is None:
+            continue
+        if mark in found:
+            raise ProbeError("duplicate_session_messages")
+        section, kind = mark
+        expected = session[section].get(kind)
+        if expected is None and mark != (field, pending):
+            raise ProbeError("unexpected_session_message")
+        mid, _, _ = _message_attachment(message, session, kind, forwarded=section == "forwarded", mid=expected)
+        found[mark] = mid
+    mid = found.get((field, pending))
+    known = {*session["original"].values(), *session["forwarded"].values()}
+    if not mid:
+        raise ProbeError("previous_write_uncertain_no_message_found")
+    if mid in known:
+        raise ProbeError("duplicate_message_id")
+    session[field][pending] = mid
+    session["pending"] = None
+    _save(path, session)
+
+
+async def _checked_downloads(bot, http, session, field, kinds, label):
+    if not kinds:
+        return {}
+    media, urls = {}, {}
+    for kind in kinds:
+        mid = session[field][kind]
+        saved = await bot.get_message(mid)
+        _, _, media[kind] = _message_attachment(saved, session, kind, forwarded=field == "forwarded", mid=mid)
+        urls[kind] = await _attachment_url(bot, media[kind])
+        if not urls[kind]:
+            raise ProbeError("attachment_preparing_retry_read")
+    hosts = _approve_hosts(list(urls.values()), label)
+    return {kind: await _fetch_attachment(bot, http, media[kind], hosts, url=urls[kind], synthetic=True)
+            for kind in kinds}
+
+
+async def _record_send(path, session, pid, bot, kind, *, attachment=None, source=None):
+    field = "forwarded" if source is not None else "original"
+    known = {*session["original"].values(), *session["forwarded"].values()}
+    if session.get("pending") or kind in session[field] or _pid() != pid:
+        raise ProbeError("unsafe_session_write")
+    session["pending"] = [field, kind]
+    _save(path, session)
+    text = _synthetic_text(session["run"], kind, forward=source is not None)
+    result = await bot.send_private(text, attachment=attachment, source=source)
+    mid, chat, _ = _message_attachment(result, session, kind, forwarded=source is not None)
+    if mid in known:
+        raise ProbeError("duplicate_message_id")
+    session["chat"] = chat
+    session[field][kind] = mid
+    session["pending"] = None
+    _save(path, session)
+
+
+async def _commercial_run(path, pid, admin, bot, http, *, resume=False):
     account = await bot.get_me()
     bot_id = getattr(account, "user_id", None)
     if (getattr(account, "username", None) != BOT_USERNAME or getattr(account, "is_bot", None) is not True
             or type(bot_id) is not int or bot_id <= 0 or bot_id == admin):
         raise ProbeError("commercial_bot_identity_mismatch")
-    if os.path.lexists(path):
-        session = _read(path)
-        if (session.get("admin") != admin or session.get("bot_id") != bot_id
-                or session.get("phase") not in {"sent", "forwarded"}
-                or not re.fullmatch(r"[a-f0-9]{12}", session.get("run", ""))):
-            raise ProbeError("previous_write_uncertain_or_identity_changed")
+    existing = os.path.lexists(path)
+    if existing:
+        session = _validate_session(_read(path), admin, bot_id)
+        if resume and input("Введите RESUME для продолжения сохранённой проверки: ").strip() != "RESUME":
+            raise ProbeError("cancelled")
+        await _recover_pending(bot, session, path, pid)
     else:
+        if resume:
+            raise ProbeError("no_saved_session")
         if input("Введите SEND для проверки трёх вложений в личном чате администратора: ").strip() != "SEND":
             raise ProbeError("cancelled")
+        session = {"phase": "sending", "admin": admin, "bot_id": bot_id, "run": uuid4().hex[:12],
+                   "original": {}, "forwarded": {}, "pending": None}
+    if resume:
+        session["skip_image_forward"] = True
+        if "image" not in session["original"]:
+            raise ProbeError("original_image_not_recovered")
+        _save(path, session)
+    recovered = {}
+    if existing:
+        recovered = await _checked_downloads(bot, http, session, "original", tuple(session["original"]),
+                                              "max_recovered_cdn_hosts")
+        if not all(recovered.values()):
+            raise ProbeError("recovered_attachment_not_verified")
+    missing = tuple(kind for kind in TYPES if kind not in session["original"])
+    if missing:
         if _pid() != pid:
             raise ProbeError("service_process_changed")
-        run = uuid4().hex[:12]
-        session = {"phase": "sending", "admin": admin, "bot_id": bot_id, "run": run, "original": {}, "forwarded": {}}
+        session["phase"] = "sending"
         with TemporaryDirectory(prefix="botmax-attachment-probe-") as work:
             sources = fixtures(Path(work))
-            uploads = {kind: await bot.prepare(kind) for kind in TYPES}
+            uploads = {kind: await bot.prepare(kind) for kind in missing}
             hosts = _approve_hosts([upload.url for upload in uploads.values()], "max_upload_hosts")
-            _write(path, session)
-            for kind, file in sources.items():
-                attachment = await bot.upload(kind, file, uploads[kind], hosts)
+            for kind in missing:
+                attachment = await bot.upload(kind, sources[kind], uploads[kind], hosts)
                 await asyncio.sleep(2)
-                if _pid() != pid:
-                    raise ProbeError("service_process_changed")
-                text = _synthetic_text(run, kind)
-                result = await bot.send_private(text, attachment=attachment)
-                mid, chat = _verified_message(result, admin=admin, bot_id=bot_id, text=text, chat=session.get("chat"))
-                received = _media(result, kind)
-                token = getattr(getattr(received, "payload", None), "token", None)
-                if token is not None and token != attachment["payload"]["token"]:
-                    raise ProbeError("wrong_attachment_token")
-                if mid in session["original"].values():
-                    raise ProbeError("duplicate_message_id")
-                session["chat"] = chat
-                session["original"][kind] = mid
-                file.unlink()
-                if file.exists():
-                    raise ProbeError("synthetic_source_still_present")
-                _save(path, session)
-        session["phase"] = "sent"
-        _save(path, session)
-
-    async def messages(field, *, forwarded=False):
-        items = session[field]
-        if set(items) != set(TYPES) or len(set(items.values())) != len(TYPES):
-            raise ProbeError("incomplete_message_ids")
-        media = {}
-        for kind, mid in items.items():
-            message = await bot.get_message(mid)
-            _verified_message(message, admin=admin, bot_id=bot_id, mid=mid, chat=session["chat"],
-                              text=_synthetic_text(session["run"], kind, forward=forwarded),
-                              source=session["original"][kind] if forwarded else None)
-            media[kind] = _media(message, kind, forwarded=forwarded)
-        return media
-
-    async def check_downloads(attachments, phase):
-        urls = {kind: await _attachment_url(bot, item) for kind, item in attachments.items()}
-        if not all(urls.values()):
-            raise ProbeError("attachment_preparing_retry_read")
-        hosts = _approve_hosts(list(urls.values()), phase)
-        return {kind: await _fetch_attachment(bot, http, item, hosts, url=urls[kind])
-                for kind, item in attachments.items()}
-
-    originals = await check_downloads(await messages("original"), "max_original_cdn_hosts")
-    if all(originals.values()) and session["phase"] == "sent":
+                await _record_send(path, session, pid, bot, kind, attachment=attachment)
+                sources[kind].unlink()
+    session["phase"] = "sent"
+    _save(path, session)
+    if missing:
+        recovered.update(await _checked_downloads(bot, http, session, "original", missing, "max_original_cdn_hosts"))
+    forward_kinds = tuple(kind for kind in TYPES if kind != "image" or not session.get("skip_image_forward")
+                          or "image" in session["forwarded"])
+    if all(recovered.values()):
         session["phase"] = "forwarding"
         _save(path, session)
-        for kind, source in session["original"].items():
-            if _pid() != pid:
-                raise ProbeError("service_process_changed")
-            text = _synthetic_text(session["run"], kind, forward=True)
-            result = await bot.send_private(text, source=source)
-            mid, _ = _verified_message(result, admin=admin, bot_id=bot_id, text=text, chat=session["chat"], source=source)
-            if mid in (*session["original"].values(), *session["forwarded"].values()):
-                raise ProbeError("duplicate_message_id")
-            session["forwarded"][kind] = mid
-            _save(path, session)
+        for kind in forward_kinds:
+            if kind not in session["forwarded"]:
+                await _record_send(path, session, pid, bot, kind, source=session["original"][kind])
         session["phase"] = "forwarded"
         _save(path, session)
-    forwarded = (await check_downloads(await messages("forwarded", forwarded=True), "max_forwarded_cdn_hosts")
-                 if session["phase"] == "forwarded" else {})
-    return {kind: {"after_source_removal": originals[kind], "after_forward": forwarded.get(kind, False)}
+    forwarded = await _checked_downloads(bot, http, session, "forwarded", tuple(session["forwarded"]),
+                                        "max_forwarded_cdn_hosts")
+    return {kind: {"after_source_removal": recovered[kind],
+                   "after_forward": forwarded.get(kind, False) if kind in forward_kinds else "skipped"}
             for kind in TYPES}
 
 
-async def commercial(path):
+async def commercial(path, *, resume=False):
     pid, admin, token, context = _service_settings()
     answer = input("Введите подтверждённый числовой ID администратора MAX: ").strip()
     if not POSITIVE_ID.fullmatch(answer) or int(answer) != admin:
@@ -585,13 +789,14 @@ async def commercial(path):
     with _exclusive_session(path):
         options = dict(timeout=20, verify=context, follow_redirects=False, trust_env=False)
         async with httpx.AsyncClient(**options) as api, httpx.AsyncClient(**options) as media:
-            return await _commercial_run(path, pid, admin, CommercialClient(api, token, admin), media)
+            return await _commercial_run(path, pid, admin, CommercialClient(api, token, admin), media, resume=resume)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("fixtures", "send", "verify", "commercial"))
     parser.add_argument("--session", type=Path)
+    parser.add_argument("--resume", action="store_true", help="Recover the existing commercial session without forwarding its image")
     parser.add_argument("--bot-id", type=int)
     parser.add_argument("--user-id", type=int)
     parser.add_argument("--forward", action="append", default=[])
@@ -603,9 +808,12 @@ def main():
             if args.bot_id is not None or args.user_id is not None or args.forward or args.cdn_host or args.discover_hosts:
                 raise ProbeError("test_mode_arguments_not_allowed")
             path = args.session or Path("/var/tmp") / f"botmax-attachment-probe-{os.getuid()}" / "session.json"
-            report = asyncio.run(commercial(path))
+            report = asyncio.run(commercial(path, resume=args.resume))
             print(json.dumps(report, sort_keys=True))
-            return 0 if all(all(row.values()) for row in report.values()) else 2
+            return 0 if all(row["after_source_removal"] is True and row["after_forward"] in (True, "skipped")
+                            for row in report.values()) else 2
+        if args.resume:
+            raise ProbeError("resume_requires_commercial_mode")
         if args.action == "fixtures":
             with TemporaryDirectory() as work:
                 files = fixtures(Path(work))

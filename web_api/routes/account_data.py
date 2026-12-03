@@ -116,6 +116,7 @@ async def deliver(request, ref, *, attachment=False):
         if not await recheck():
             raise APIError(409, 'material_unavailable')
         headers = {'Accept-Ranges': 'bytes', 'Content-Length': str(end - start + 1),
+                   'Cache-Control': 'private, no-store',
                    'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin',
                    'Content-Security-Policy': "default-src 'none'"}
         if status == 206:

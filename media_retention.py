@@ -80,7 +80,7 @@ def _hash(*parts):
 
 
 def attachment_receipt(response, uploaded, owner):
-    """Fingerprint a MAX message containing the media token issued by upload."""
+    """Fingerprint the attachment returned by the direct send to its owner."""
     kind = getattr(uploaded, "type", None)
     kind = getattr(kind, "value", kind)
     token = getattr(getattr(uploaded, "payload", None), "token", None)
@@ -94,11 +94,25 @@ def attachment_receipt(response, uploaded, owner):
         return None
     if not isinstance(mid, str) or not mid.strip():
         return None
+    matching = []
     for attachment in getattr(body, "attachments", None) or ():
         actual = getattr(attachment, "type", None)
-        if (getattr(actual, "value", actual) == kind
-                and getattr(getattr(attachment, "payload", None), "token", None) == token):
-            return _hash("max", mid, kind, token)
+        if getattr(actual, "value", actual) == kind:
+            matching.append(getattr(attachment, "payload", None))
+    if len(matching) != 1:
+        return None
+    payload, = matching
+    sent_token = getattr(payload, "token", None)
+    if sent_token == token:
+        return _hash("max", mid, kind, token)
+    # MAX can issue a different token for the delivered photo. This branch is
+    # restricted to a direct response from the bot with a single identified photo.
+    photo = getattr(payload, "photo_id", None)
+    chat = getattr(recipient, "chat_id", None)
+    if (kind == 'image' and getattr(getattr(message, 'sender', None), 'is_bot', None) is True
+            and getattr(message, 'link', None) is None and type(chat) is int and chat != 0
+            and type(photo) is int and photo > 0 and isinstance(sent_token, str) and sent_token.strip()):
+        return _hash("max-photo", mid, photo)
     return None
 
 

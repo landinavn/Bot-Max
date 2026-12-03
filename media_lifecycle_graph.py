@@ -1,6 +1,7 @@
 """Project current dependencies from the business database, including legacy schemas."""
 from collections import defaultdict
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 
@@ -131,15 +132,52 @@ def _business_rows(db, studio_closed=frozenset()):
         yield table, row, identity
 
 
-def dependencies(path, studio_closed=frozenset()):
+ORDER_TABLES = {'postcard_requests', 'photo_orders', 'audio_orders', 'musical_orders', 'cartoon_orders',
+                'cartoon_projects'}
+
+
+def _created(value):
+    if type(value) is int and value > 0:
+        return value
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return int(stamp.replace(tzinfo=timezone.utc).timestamp() if stamp.tzinfo is None else stamp.timestamp())
+
+
+def dependency_snapshot(path, studio_closed=frozenset()):
     rows = defaultdict(set)
+    births = {}
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        paid_parents = {}
+        for table in ('animation_orders', 'ded_moroz_payments'):
+            if table in tables:
+                for order, owner, created in db.execute(f'SELECT order_id,user_id,created_at FROM {_identifier(table)}'):
+                    paid_parents[table, order, owner] = _created(created)
         for table, row, identity in _business_rows(db, studio_closed):
+            if identity is not None and table in ORDER_TABLES and (created := _created(row.get('created_at'))) is not None:
+                births[identity] = min(created, births.get(identity, created))
+            if identity is not None and table == 'animation_jobs':
+                date = paid_parents.get(('animation_orders', row.get('order_id'), row.get('user_id')))
+                if date is not None:
+                    births[identity] = date
+            if identity is not None and table == 'ded_moroz_orders':
+                date = paid_parents.get(('ded_moroz_payments', row.get('payment_order_id'), row.get('user_id')))
+                if date is not None and (created := _created(row.get('created_at'))) is not None:
+                    births[identity] = min(date, created)
             for reference in _refs(table, row):
                 rows[digest(reference)].add(identity)
-    return rows
+    return rows, births
+
+
+def dependencies(path, studio_closed=frozenset()):
+    return dependency_snapshot(path, studio_closed)[0]
 
 
 def _primary_columns(db, table):

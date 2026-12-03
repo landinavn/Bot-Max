@@ -12,6 +12,8 @@ from media_lifecycle_graph import _refs, studio_fingerprint
 from media_lifecycle_runtime import _lock, _ledger, digest, normalized_refs, operation_hash
 from media_retention import RetentionError
 
+REVIEW_MAX = 30 * 86400
+
 
 def studio_project(path, identifier, owner):
     with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)) as db:
@@ -30,7 +32,7 @@ def studio_project(path, identifier, owner):
 
 def close_case(ledger, path, evidence, now):
     required = {'product', 'order', 'owner', 'delivery_sha256', 'confirmed_at', 'references', 'no_open_work'}
-    if set(evidence) != required or evidence['no_open_work'] is not True:
+    if set(evidence) not in (required, required | {'outputs'}) or evidence['no_open_work'] is not True:
         raise RetentionError('Explicit proof of manual completion required')
     product, order, owner = (evidence[k] for k in ('product', 'order', 'owner'))
     proof, stamp = evidence['delivery_sha256'], evidence['confirmed_at']
@@ -43,6 +45,13 @@ def close_case(ledger, path, evidence, now):
     refs = {digest(ref) for ref in normalized_refs(evidence['references'])}
     if not refs:
         raise RetentionError('Exact managed references required')
+    outputs = evidence.get('outputs')
+    if outputs is not None:
+        if not isinstance(outputs, list) or not outputs:
+            raise RetentionError('Identify the delivered output explicitly')
+        outputs = {digest(ref) for ref in normalized_refs(outputs)}
+        if not outputs or not outputs <= refs:
+            raise RetentionError('The delivered output must be within the reviewed references')
     if product == 'multstudio':
         project_refs, fingerprint = studio_project(path, order, owner)
         trusted = {digest(ref) for ref in project_refs}
@@ -61,12 +70,16 @@ def close_case(ledger, path, evidence, now):
             item = db.execute('SELECT owner,state FROM managed_objects WHERE ref=?', (ref,)).fetchone()
             if item is None or item['owner'] != digest(str(owner)) or item['state'] != 'retained':
                 raise RetentionError('A reviewed object is unavailable or has another owner')
-            db.execute('INSERT OR IGNORE INTO managed_uses VALUES(?,?,?,?)', (ref, product, op, 'input'))
+            kind = 'work' if outputs is None else 'output' if ref in outputs else 'input'
+            db.execute('INSERT OR IGNORE INTO managed_uses VALUES(?,?,?,?)', (ref, product, op, kind))
             db.execute('DELETE FROM managed_holds WHERE ref=? AND reason=?', (ref, 'manual:'+op))
+            db.execute('DELETE FROM managed_hold_review WHERE ref=? AND reason=?', (ref, 'manual:'+op))
         if product == 'multstudio':
             db.execute('INSERT OR IGNORE INTO studio_closures VALUES(?,?)', (op, fingerprint))
         db.execute('INSERT OR IGNORE INTO manual_cases VALUES(?,?,?,?)', (product, op, proof, now))
-        db.execute('INSERT OR IGNORE INTO managed_delivery VALUES(?,?,0,1,?,?)', (product, op, proof, now))
+        db.execute('INSERT OR IGNORE INTO managed_delivery VALUES(?,?,0,1,?,?)', (product, op, proof, stamp))
+        if outputs is not None:
+            ledger.record_delivery_window(db, product, op)
     return len(refs)
 
 
@@ -87,12 +100,19 @@ def main():
                 reason = record.get('reason')
                 if not keys or reason not in {'incident', 'dispute', 'service', 'external_dependency'}:
                     raise RetentionError('Invalid hold')
+                now = int(time.time())
+                review = record.get('review_at', now + 7 * 86400)
+                if args.action == 'hold' and (type(review) is not int or not now < review <= now + REVIEW_MAX):
+                    raise RetentionError('A current bounded hold review date is required')
                 with ledger._write() as db:
                     for key in keys:
                         if args.action == 'hold':
                             db.execute('INSERT OR IGNORE INTO managed_holds VALUES(?,?)', (key, reason))
+                            db.execute('''INSERT INTO managed_hold_review VALUES(?,?,?) ON CONFLICT(ref,reason)
+                                DO UPDATE SET review_at=excluded.review_at''', (key, reason, review))
                         elif record.get('confirmed_released') is True:
                             db.execute('DELETE FROM managed_holds WHERE ref=? AND reason=?', (key, reason))
+                            db.execute('DELETE FROM managed_hold_review WHERE ref=? AND reason=?', (key, reason))
                         else:
                             raise RetentionError('Release of the documented hold was not confirmed')
                 count = len(keys)

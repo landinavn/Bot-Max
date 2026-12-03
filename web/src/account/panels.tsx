@@ -38,19 +38,39 @@ export function SectionTitle({ title, link, label, navigate }: { title: string; 
   </div>;
 }
 
+function useMediaTime(deadline: Work["available_until"]) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!deadline || deadline * 1000 <= Date.now()) return;
+    const timer = window.setInterval(() => {
+      const observed = Date.now();
+      setNow(observed);
+      if (observed >= deadline * 1000) window.clearInterval(timer);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [deadline]);
+  return deadline ? Math.max(0, Math.ceil((deadline * 1000 - Math.max(now, Date.now())) / 1000)) : null;
+}
+
+const moscowTime = new Intl.DateTimeFormat("ru-RU", {
+  timeZone: "Europe/Moscow", dateStyle: "medium", timeStyle: "short",
+});
+
 function WorkTile({ work, onOpen }: { work: Work; onOpen: (work: Work) => void }) {
   const [broken, setBroken] = useState(false);
+  const seconds = useMediaTime(work.available_until);
+  const available = work.content_available && seconds !== 0;
   return <article className="account-work">
-    {work.kind === "image" && work.content_available && !broken
+    {work.kind === "image" && available && !broken
       ? <img className="account-work-cover" src={workContent(work.id)} alt="" width="480" height="300" loading="lazy"
           referrerPolicy="no-referrer" onError={() => setBroken(true)} />
       : <div className="account-work-cover account-work-placeholder" aria-hidden="true">✧</div>}
     <div className="account-work-copy">
       <small>{workTypes[work.type]}</small>
       <h3>{work.title}</h3>
-      <Status>{workStates[work.state]}</Status>
-      {work.content_available && work.available_until && <small>
-        Скачать до {new Date(work.available_until * 1000).toLocaleString("ru-RU")}
+      <Status>{seconds === 0 ? "Срок скачивания истёк" : workStates[work.state]}</Status>
+      {available && work.available_until && <small>
+        Скачать до {moscowTime.format(work.available_until * 1000)} МСК
       </small>}
       <button className="text-link" onClick={() => onOpen(work)} aria-label={`Открыть работу «${work.title}»`}>Открыть</button>
     </div>
@@ -61,6 +81,7 @@ function WorkMedia({ work }: { work: Work }) {
   const [play, setPlay] = useState(false);
   const [failed, setFailed] = useState(false);
   const player = useRef<HTMLMediaElement | null>(null);
+  const seconds = useMediaTime(work.available_until);
   useEffect(() => {
     const active = player.current;
     return () => {
@@ -69,7 +90,8 @@ function WorkMedia({ work }: { work: Work }) {
       active.removeAttribute("src");
       active.load();
     };
-  }, [play]);
+  }, [play, seconds === 0]);
+  if (seconds === 0) return <Notice>Срок скачивания этой работы истёк. Если вы сохранили её, можно загрузить файл повторно.</Notice>;
   if (!work.content_available || failed) return <Notice>Материал сейчас недоступен.</Notice>;
   const source = workContent(work.id);
   if (work.kind === "image") {
@@ -97,6 +119,14 @@ function WorkMedia({ work }: { work: Work }) {
     : <video {...properties} aria-label="Тестовое видео" />;
 }
 
+function WorkAvailability({ work }: { work: Work }) {
+  const seconds = useMediaTime(work.available_until);
+  if (!work.content_available || !work.available_until || !seconds) return null;
+  const remaining = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return <p>Скачайте и сохраните работу до {moscowTime.format(work.available_until * 1000)} МСК.
+    Осталось <span role="timer">{remaining.map(part => String(part).padStart(2, "0")).join(":")}</span>.</p>;
+}
+
 function WorkDialog({ api, preview, close }: { api: AccountApi; preview: Work; close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const load = useCallback(() => api.work(preview.id), [api, preview.id]);
@@ -114,7 +144,7 @@ function WorkDialog({ api, preview, close }: { api: AccountApi; preview: Work; c
       <h2 id="work-title">{preview.title}</h2>
       <button type="button" onClick={close} className="text-link">Закрыть просмотр</button>
     </div>
-    <DataQuery load={load}>{work => <WorkMedia work={work} />}</DataQuery>
+    <DataQuery load={load}>{work => <><WorkAvailability work={work} /><WorkMedia work={work} /></>}</DataQuery>
   </dialog>;
 }
 

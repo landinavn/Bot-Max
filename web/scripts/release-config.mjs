@@ -35,6 +35,7 @@ export function readReleaseConfig(file, mode, enableAnalytics = false) {
     consent: document,
     cookies: document,
     photoRules: document,
+    mediaRetentionVerified: value => typeof value === 'boolean',
   };
   for (const [key, value] of Object.entries(input)) {
     if (!Object.hasOwn(checks, key) || !checks[key](value)) throw Error('Invalid release setting: ' + key);
@@ -44,6 +45,9 @@ export function readReleaseConfig(file, mode, enableAnalytics = false) {
   }
   if (enableAnalytics && !(input.privacy && input.cookies)) {
     throw Error('Provide approved privacy and cookie documents to enable analytics');
+  }
+  if (input.mediaRetentionVerified && !(input.offer && input.privacy && input.photoRules)) {
+    throw Error('Confirm the aligned offer, privacy and photo rules before claiming active media retention');
   }
   return { ...input, ...(enableAnalytics ? { metrikaCounterId: counterId } : {}) };
 }

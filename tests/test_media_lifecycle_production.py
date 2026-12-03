@@ -289,3 +289,81 @@ async def test_live_snapshot_excludes_only_same_finished_context_after_grace(led
             await asyncio.to_thread(current_fsm, target, getpid() + 1)
     finally:
         await stop_fsm_snapshot(service)
+
+
+def test_new_contract_separates_inputs_and_complete_output_window(ledger, monkeypatch):
+    from media_retention_policy import MINIMAL_MEDIA_START, RESULT_WINDOW
+
+    monkeypatch.setenv(MINIMAL_MEDIA_START, '2026-12-03T10:00:00Z')
+    cutover = int(TIMESTAMP.timestamp())
+    source, result, old = 'legacy:new-source.png', 'legacy:new-result.png', 'legacy:old-result.png'
+    registered = [(source, cutover + 1), (result, cutover + 2), (old, cutover - 1)]
+    for ref, created in registered:
+        ledger.register(ref, 's3:'+BUCKET, ref[7:], IDENTITY, OWNER, created)
+    ops = {('photosession', operation_hash('photosession', 'photo-op', OWNER)): cutover}
+    born = cutover + 50
+    ledger.observe_managed('photosession', 'photo-op', OWNER, 0, 2, 'one', [('input', source), ('output', result),
+                           ('output', old)], born)
+    assert sweep(ledger, {}, set(), PRODUCTS, {}, born+1, order_created=ops)['incomplete_delivery'] == 3
+    full = born + 120
+    ledger.observe_managed('photosession', 'photo-op', OWNER, 1, 2, 'two', [], full)
+    assert sweep(ledger, {}, set(), PRODUCTS, {}, full, order_created=ops)['eligible'] == 1
+    assert sweep(ledger, {}, set(), PRODUCTS, {}, full, order_created={})['waiting'] == 3
+    assert sweep(ledger, {}, {digest(source)}, PRODUCTS, {}, full, order_created=ops)['held'] == 1
+    assert sweep(ledger, {}, set(), PRODUCTS, {}, full + RESULT_WINDOW - 1, order_created=ops)['waiting'] == 2
+    assert sweep(ledger, {}, set(), PRODUCTS, {}, full + RESULT_WINDOW, order_created=ops)['eligible'] == 2
+    from media_lifecycle_runtime import result_window_closed
+
+    value = 'https://storage.yandexcloud.net/' + BUCKET + '/new-result.png'
+    assert not result_window_closed(value, 'photosession', 'photo-op', OWNER, cutover, now=full+10)
+    assert result_window_closed(value, 'photosession', 'photo-op', OWNER, cutover, now=full+RESULT_WINDOW)
+    assert not result_window_closed(value, 'photosession', 'photo-op', OWNER+1, cutover, now=full+RESULT_WINDOW)
+    ledger.observe_managed('photosession', 'photo-op', OWNER, 1, 2, 'two', [], full+1000)
+    with ledger._connection() as db:
+        assert tuple(db.execute('SELECT delivered_at,expires_at FROM managed_delivery_windows').fetchone()) == (full, full+RESULT_WINDOW)
+
+
+def test_batch_stops_and_refreshes_new_dependencies_before_removal(ledger, monkeypatch):
+    monkeypatch.setenv(APPLY, 'true')
+    backend = Mock(return_value='deleted_and_verified')
+    refs = [f'legacy:batch-{i}' for i in range(12)]
+    for i, ref in enumerate(refs):
+        ledger.register(ref, 's3:'+BUCKET, ref[7:], IDENTITY, OWNER, i)
+        ledger.observe_managed('postcards', f'order-{i}', OWNER, 0, 1, f'delivery-{i}', [('output', ref)], 20)
+    now = GRACE+25
+    with _lock(exclusive=True):
+        counts = sweep(ledger, {}, set(), PRODUCTS, {'s3:'+BUCKET:backend}, now, apply=True, limit=3,
+                       refresh=lambda: ({}, {digest(refs[0])}, {}, {}), stopping=lambda: backend.call_count >= 2)
+    assert counts['changed_dependency'] == 1 and counts['deleted'] == 2
+    assert backend.call_count == 2
+    assert ledger.summary()['confirmed_freed_bytes'] == 2*IDENTITY['size']
+    with _lock(exclusive=True):
+        second = sweep(ledger, {}, {digest(refs[0])}, PRODUCTS, {'s3:'+BUCKET:backend}, now, apply=True, limit=3)
+    assert second['held'] == 1 and second['deleted'] == 3
+
+
+def test_destroy_evidence_excludes_previous_absence_and_protects_owner(ledger, monkeypatch):
+    from media_destruction_evidence import draft
+
+    monkeypatch.setenv(APPLY, 'true')
+    backend = Mock(side_effect=['deleted_and_verified', 'absence_verified'])
+    for i in range(2):
+        ref = f'legacy:evidence-{i}'
+        ledger.register(ref, 's3:'+BUCKET, 'private-key-'+str(i), IDENTITY, OWNER, i)
+        ledger.observe_managed('postcards', f'order-{i}', OWNER, 0, 1, f'delivery-{i}', [('output', ref)], 20)
+    with _lock(exclusive=True):
+        assert sweep(ledger, {}, set(), PRODUCTS, {'s3:'+BUCKET:backend}, GRACE+50, apply=True)['deleted'] == 2
+    manifest = {'operator':{'name':'TEST','address':'TEST address'},'processors':[],
+                'performers':[{'name':'TEST signer','role':'operator'}],'subject_mapping_reviewed':True,
+                'entries':[{'event':2,'owner':str(OWNER),'subject':'TEST subject','system':'TEST storage',
+                            'category':'image','reason':'retention'}]}
+    report = draft(ledger, manifest)
+    assert report['act']['status'] == 'draft_requires_signature'
+    assert report['journal_extract'][0]['confirmation'] == 'deleted_and_verified'
+    assert 'private-key' not in json.dumps(report)
+    manifest['entries'][0]['owner'] = 'another-owner'
+    with pytest.raises(RetentionError):
+        draft(ledger, manifest)
+    manifest['entries'][0].update(owner=str(OWNER), event=4)
+    with pytest.raises(RetentionError):
+        draft(ledger, manifest)

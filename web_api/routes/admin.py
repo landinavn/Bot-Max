@@ -1,6 +1,7 @@
 """Allowlisted commercial reporting over the existing payment and order ledgers."""
 
 import csv
+import asyncio
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -104,8 +105,11 @@ Epoch = Annotated[int | None, Query(ge=0, le=4102444800)]
 
 @router.get('/commerce')
 async def overview(request: Request, start: Epoch = None, end: Epoch = None):
+    from media_lifecycle_runtime import operator_summary
+
     scope = await administrator(request)
-    return await snapshot(scope, *period(scope, start, end))
+    report = await snapshot(scope, *period(scope, start, end))
+    return {**report, 'media_lifecycle': await asyncio.to_thread(operator_summary)}
 
 
 @router.get('/commerce.csv')

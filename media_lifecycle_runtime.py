@@ -10,10 +10,11 @@ from pathlib import Path
 import time
 
 from media_retention import Ledger, RetentionError, attachment_receipt
+from media_retention_policy import LEGACY_MAX_WINDOW, minimal_media_cutoff
 
 STATE = 'BOTMAX_MEDIA_RETENTION_LEDGER'
 APPLY = 'BOTMAX_MEDIA_PERMANENT_DELETE'
-GRACE = 7 * 86400
+GRACE = LEGACY_MAX_WINDOW
 RETRY = (60, 300, 1800, 7200, 86400)
 _fenced = ContextVar('retention_has_shared_lock', default=False)
 _exclusive = ContextVar('retention_has_exclusive_lock', default=False)
@@ -30,11 +31,25 @@ CREATE TABLE IF NOT EXISTS managed_uses (
  ref TEXT NOT NULL, product TEXT NOT NULL, operation TEXT NOT NULL, role TEXT NOT NULL,
  PRIMARY KEY(ref, product, operation, role));
 CREATE TABLE IF NOT EXISTS managed_holds (ref TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(ref,reason));
+CREATE TABLE IF NOT EXISTS managed_hold_review (
+ ref TEXT NOT NULL, reason TEXT NOT NULL, review_at INTEGER NOT NULL, PRIMARY KEY(ref,reason));
 CREATE TABLE IF NOT EXISTS manual_cases (product TEXT NOT NULL, operation TEXT NOT NULL,
  proof TEXT NOT NULL, closed INTEGER NOT NULL, PRIMARY KEY(product,operation));
+CREATE TABLE IF NOT EXISTS manual_case_opening (operation TEXT PRIMARY KEY, opened INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS studio_closures (operation TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS managed_events (seq INTEGER PRIMARY KEY, ref TEXT NOT NULL, action TEXT NOT NULL,
  observed INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_retention_contracts (
+ ref TEXT PRIMARY KEY REFERENCES managed_objects(ref), cutoff INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_delivery_windows (
+ product TEXT NOT NULL, operation TEXT NOT NULL, delivered_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+ PRIMARY KEY(product,operation));
+CREATE TABLE IF NOT EXISTS managed_deletion_evidence (
+ event INTEGER PRIMARY KEY REFERENCES managed_events(seq), store TEXT NOT NULL, bytes INTEGER NOT NULL,
+ method TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_scheduler_status (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), observed INTEGER NOT NULL, mode TEXT NOT NULL,
+ eligible INTEGER NOT NULL, unsupported INTEGER NOT NULL, main_verified INTEGER NOT NULL, private_verified INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS managed_uses_operation ON managed_uses(product,operation);
 '''
 
@@ -71,6 +86,9 @@ class ManagedLedger(Ledger):
             else:
                 db.execute('INSERT INTO managed_objects(ref,store,locator,generation,owner,created) VALUES(?,?,?,?,?,?)',
                            (ref, store, locator, fingerprint, digest(str(owner)), now))
+                cutoff = minimal_media_cutoff()
+                if cutoff is not None and now >= cutoff:
+                    db.execute('INSERT INTO managed_retention_contracts VALUES(?,?)', (ref, cutoff))
             if scope is not None:
                 product, operation = scope
                 db.execute("INSERT OR IGNORE INTO managed_uses VALUES(?,?,?,'work')",
@@ -96,6 +114,15 @@ class ManagedLedger(Ledger):
                 row = db.execute('SELECT owner,state FROM managed_objects WHERE ref=?', (ref,)).fetchone()
                 if row and row['owner'] == digest(str(owner)) and row['state'] == 'retained':
                     db.execute('INSERT OR IGNORE INTO managed_uses VALUES(?,?,?,?)', (ref, product, key, role))
+            self.record_delivery_window(db, product, key)
+
+    def record_delivery_window(self, db, product, operation):
+        from media_retention_policy import RESULT_WINDOW
+
+        db.execute('''INSERT OR IGNORE INTO managed_delivery_windows
+            SELECT product,operation,MAX(observed),MAX(observed)+? FROM managed_delivery
+            WHERE product=? AND operation=? GROUP BY product,operation HAVING COUNT(*)=MAX(slots)''',
+                   (RESULT_WINDOW, product, operation))
 
     def require_readable(self, reference):
         with self._connection() as db:
@@ -105,9 +132,26 @@ class ManagedLedger(Ledger):
 
     def delivery_groups(self, db, ref):
         return db.execute('''SELECT u.product,u.operation,COUNT(DISTINCT d.slot) AS received,
-            MAX(d.slots) AS expected, MAX(d.observed) AS finished FROM managed_uses u
+            MAX(d.slots) AS expected, MAX(d.observed) AS finished, w.expires_at,
+            MAX(u.role='output') AS output, MAX(u.role IN ('input','intermediate')) AS consumable
+            FROM managed_uses u
             LEFT JOIN managed_delivery d ON d.product=u.product AND d.operation=u.operation
+            LEFT JOIN managed_delivery_windows w ON w.product=u.product AND w.operation=u.operation
             WHERE u.ref=? GROUP BY u.product,u.operation''', (ref,)).fetchall()
+
+    def summary(self):
+        with self._connection() as db:
+            states = dict(db.execute('SELECT state,COUNT(*) FROM managed_objects GROUP BY state'))
+            held, = db.execute('SELECT COUNT(DISTINCT ref) FROM managed_holds').fetchone()
+            reviews, = db.execute('''SELECT COUNT(*) FROM managed_holds h LEFT JOIN managed_hold_review r
+                ON r.ref=h.ref AND r.reason=h.reason WHERE r.review_at IS NULL OR r.review_at<=?''', (int(time.time()),)).fetchone()
+            errors, = db.execute("SELECT COUNT(*) FROM managed_events WHERE action='retry'").fetchone()
+            freed, = db.execute('SELECT COALESCE(SUM(bytes),0) FROM managed_deletion_evidence').fetchone()
+            status = db.execute('SELECT observed,mode,eligible,unsupported,main_verified,private_verified '
+                                'FROM managed_scheduler_status WHERE singleton=1').fetchone()
+        return {'files': states.get('retained', 0) + states.get('fenced', 0), 'deleted': states.get('deleted', 0),
+                'manual_holds': held, 'holds_to_review': reviews, 'errors': errors, 'confirmed_freed_bytes': freed,
+                'scheduler': dict(status) if status else None}
 
     def checkpoint(self):
         with self._connection() as db:
@@ -166,6 +210,17 @@ def _ledger():
 def ensure_configured():
     if configured():
         _ledger().initialize_managed()
+
+
+def operator_summary():
+    if not configured():
+        return None
+    import sqlite3
+
+    try:
+        return _ledger().summary()
+    except (OSError, sqlite3.Error, RetentionError):
+        return None
 
 
 @contextmanager
@@ -279,17 +334,47 @@ def retired(value):
     return False
 
 
-def hold_manual(case, owner, materials):
+def confirmed_removed(value):
+    if not configured():
+        return False
+    with _ledger()._connection() as db:
+        for ref in normalized_refs(value):
+            if db.execute("SELECT 1 FROM managed_objects WHERE ref=? AND state='deleted'", (digest(ref),)).fetchone():
+                return True
+    return False
+
+
+def result_window_closed(value, product, operation, owner, created, *, now=None):
+    if not configured() or type(created) is not int:
+        return False
+    key = operation_hash(product, operation, owner)
+    checked_at = int(time.time()) if now is None else now
+    with _ledger()._connection() as db:
+        for ref in normalized_refs(value):
+            if db.execute('''SELECT 1 FROM managed_objects o
+                JOIN managed_retention_contracts c ON c.ref=o.ref
+                JOIN managed_uses u ON u.ref=o.ref AND u.role='output'
+                JOIN managed_delivery_windows w ON w.product=u.product AND w.operation=u.operation
+                WHERE o.ref=? AND o.owner=? AND u.product=? AND u.operation=? AND c.cutoff<=? AND w.expires_at<=?''',
+                (digest(ref), digest(str(owner)), product, key, created, checked_at)).fetchone():
+                return True
+    return False
+
+
+def hold_manual(case, owner, materials, opened=None):
     if not configured():
         return
     op = operation_hash('custom_order', case, owner)
     with _ledger()._write() as db:
+        if type(opened) is int and 0 < opened <= int(time.time()):
+            db.execute('INSERT OR IGNORE INTO manual_case_opening VALUES(?,?)', (op, opened))
         for value in normalized_refs(materials):
             ref = digest(value)
             row = db.execute('SELECT owner,state FROM managed_objects WHERE ref=?', (ref,)).fetchone()
             if row and row['owner'] == digest(str(owner)) and row['state'] == 'retained':
                 db.execute("INSERT OR IGNORE INTO managed_uses VALUES(?,'custom_order',?,'input')", (ref, op))
                 db.execute('INSERT OR IGNORE INTO managed_holds VALUES(?,?)', (ref, 'manual:'+op))
+                db.execute('INSERT OR IGNORE INTO managed_hold_review VALUES(?,?,?)', (ref, 'manual:'+op, int(time.time())+GRACE))
 
 
 def normalized_refs(value):

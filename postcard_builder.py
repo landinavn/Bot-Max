@@ -1,6 +1,7 @@
 """Isolated postcard FSM. No handlers of other products are registered here."""
 import asyncio
 import json
+import time
 from uuid import uuid4
 
 from maxapi import F
@@ -11,6 +12,7 @@ from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from media_share import SHARE_TEXT, share_keyboard
 from media_retention import observe_delivery
 from media_lifecycle_runtime import mark_completed_context
+from media_retention_policy import AFTER_REMOVAL, AT_DELIVERY, BEFORE_UPLOAD, max_notice_active
 import database
 from config import POSTCARD_TEMPLATES, POSTCARD_REFERENCE_RULES
 from image_service import (generate_builder_postcard, validate_card_text, ImageModerationError,
@@ -80,7 +82,8 @@ async def open_builder(event,context,reply):
     await context.clear()
     data=await context.update_data(postcard_builder=True,token=uuid4().hex)
     await context.set_state(PostcardBuilderStates.event)
-    await reply(event,INTRO,attachments=[keyboard(data,'event',EVENTS.items())])
+    notice = BEFORE_UPLOAD + '\n\n' if max_notice_active('postcards', int(time.time())) else ''
+    await reply(event,notice+INTRO,attachments=[keyboard(data,'event',EVENTS.items())])
 
 
 def build_prompt(data):
@@ -156,17 +159,24 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                 await payment_needed(event,key,user);return
             row=await database.get_postcard_request(key,user)
         if row['status'] in ('generated','delivered'):
-            from media_lifecycle_runtime import retired
+            from media_lifecycle_graph import _created
+            from media_lifecycle_runtime import confirmed_removed, result_window_closed, retired
 
-            if row['status'] == 'delivered' and (not row['result_url'] or retired(row['result_url'])):
-                await reply(event, 'Откройте готовое вложение в истории чата. Для песни можно загрузить эту открытку снова.',
+            created = _created(row.get('created_at'))
+            expired = row['status'] == 'delivered' and result_window_closed(row['result_url'], 'postcards', key, user, created)
+            if row['status'] == 'delivered' and (not row['result_url'] or expired or retired(row['result_url'])):
+                removed = row['result_url'] and confirmed_removed(row['result_url'])
+                warning = AFTER_REMOVAL if removed else 'Срок скачивания этой работы истёк.' if expired else ''
+                await reply(event, (warning + '\n\n' if warning else '') +
+                            'Откройте готовое вложение в истории MAX. Для песни можно загрузить эту открытку снова.',
                             attachments=[result_keyboard(key)])
                 return
             try:
                 with owned_delivery(row['result_url'],user):
                     image=await upload_image(event.bot,row['result_url'])
+                notice = AT_DELIVERY if max_notice_active('postcards', created) else 'Ваша открытка готова! 🎉'
                 sent = await reply(
-                    event, 'Ваша открытка готова! 🎉\n\n🎵 Хотите добавить персональную песню? '
+                    event, notice + '\n\n🎵 Хотите добавить персональную песню? '
                     'Это можно сделать отдельно за 149 ₽.\n\n' + SHARE_TEXT,
                     attachments=[image, result_keyboard(key), share_keyboard()],
                 )
@@ -207,9 +217,11 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                 if not row or row['status'] not in ('generated', 'delivered'):
                     await reply(event, 'Сначала получите готовую открытку.')
                     return
-                from media_lifecycle_runtime import retired
+                from media_lifecycle_graph import _created
+                from media_lifecycle_runtime import result_window_closed, retired
 
-                if value == 'music_reload' or not row.get('result_url') or retired(row['result_url']):
+                expired = result_window_closed(row.get('result_url'), 'postcards', token, user, _created(row.get('created_at')))
+                if value == 'music_reload' or not row.get('result_url') or expired or retired(row['result_url']):
                     await context.set_data({'music_card_request': token})
                     await context.set_state(PostcardBuilderStates.music_photo)
                     await reply(event, 'Пришлите ранее полученную открытку как одно изображение. '

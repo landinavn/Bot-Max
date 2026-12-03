@@ -94,8 +94,8 @@ def _scrub_snapshot(path, ledger, *, restore=False):
         with db:
             sanitize_database(db, operations, blocked_refs=blocked if restore else frozenset(),
                               eligible_refs=None if restore else blocked, studio_closed=studio_closed)
-        allowed = {ref.removeprefix('studio-local:') for table, row, identity in _business_rows(db)
-                   if identity not in operations for ref in _refs(table, row)
+        allowed = {ref.removeprefix('studio-local:') for table, row, identity in _business_rows(db, studio_closed)
+                   if identity is None for ref in _refs(table, row)
                    if ref.startswith('studio-local:') and not ref.startswith('studio-local:retired/')
                    and digest(ref) not in blocked}
         db.execute('VACUUM')

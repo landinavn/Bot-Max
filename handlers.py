@@ -1939,6 +1939,21 @@ def create_router(
             f"🔄 Вернулись на 2-й день: {activity['total_returned']}\n"
             f"💳 Покупателей: {data['total_paid_users']}\n\n"
         )+mother_stats_text(c,dm_counters,mother_paid)+"🎵 Настройки и создание песен:\n"+song_settings_report)
+        from media_lifecycle_runtime import operator_summary
+
+        media_summary = await asyncio.to_thread(operator_summary)
+        if media_summary:
+            scheduler = media_summary['scheduler'] or {}
+            await stats_reply(event, (
+                '🔒 Хранение медиа\n'
+                f"В хранении: {media_summary['files']}, подтверждённо удалено: {media_summary['deleted']}\n"
+                f"Учтено освобождённых байт: {media_summary['confirmed_freed_bytes']}\n"
+                f"Удержания: {media_summary['manual_holds']}, сбои и повторы: {media_summary['errors']}\n"
+                f"Очередь готовых к сверке: {scheduler.get('eligible', 'нет данных')}\n"
+                f"Последний режим планировщика: {scheduler.get('mode', 'нет данных')}\n"
+                f"Подтверждение удаления: основной бакет — {bool(scheduler.get('main_verified'))}, "
+                f"приватный бакет — {bool(scheduler.get('private_verified'))}"
+            ))
         await stats_reply(event, newyear_cards_report(counters))
         await stats_reply(event,
             "💰 ПРОДАЖИ:\n"
@@ -3342,6 +3357,7 @@ def create_router(
             return
         await context.clear()
         await context.set_state(PosterStates.waiting_for_custom_occasion)
+        await context.update_data(custom_lifecycle_opened=time_ns() // 1_000_000_000)
         if friday.active():
             await context.update_data(custom_sale_campaign=friday.CAMPAIGN)
         await _reply(event, CUSTOM_FORM_STEPS[0][3])
@@ -3378,7 +3394,7 @@ def create_router(
                 await observe_manual_handoff(case, materials)
                 from media_lifecycle_runtime import configured, hold_manual
 
-                await asyncio.to_thread(hold_manual, case, user_id, materials)
+                await asyncio.to_thread(hold_manual, case, user_id, materials, data.get('custom_lifecycle_opened'))
                 if configured():
                     text += '\nКод заявки: ' + case
                 # Не повторяем уже доставленные части при сбое следующей отправки.

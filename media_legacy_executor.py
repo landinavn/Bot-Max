@@ -156,8 +156,9 @@ def main():
                                   int(datetime.now(timezone.utc).timestamp()))
 
             if args.apply:
-                remover = exact_s3_remover(sdk, BUCKET, conditional_verified=BUCKET in proof['conditional_buckets'],
-                                           exclusive_policy=proof['exclusive_bucket_policies'].get(BUCKET))
+                if BUCKET not in proof['conditional_buckets']:
+                    raise UnsafeBatch('The historical bucket requires verified conditional deletion')
+                remover = exact_s3_remover(sdk, BUCKET, conditional_verified=True)
                 removal = lambda key, identity: remover(key, {**identity, 'version': None})
             result = execute(previous, approval, refresh, lambda key: sdk.head_object(Bucket=BUCKET, Key=key),
                              journal=journal, atomic_remove=removal, fence=lambda: _lock(exclusive=True), apply=args.apply)

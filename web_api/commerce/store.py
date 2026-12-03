@@ -106,6 +106,8 @@ class Store:
                 raise APIError(503, 'store_unavailable') from None
 
     async def install(self):
+        from media_lifecycle_web import DELIVERY_SCHEMA
+
         async with self.write() as db:
             if await one(db, 'SELECT version FROM account_data_test_format') != {'version': SNAPSHOT_VERSION}:
                 raise ValueError('The commerce adapter requires a detached Account Data TEST store.')
@@ -133,6 +135,14 @@ class Store:
                 await db.execute('UPDATE web_commerce_format SET version=?', (SCHEMA_VERSION,))
             elif marker != {'version': SCHEMA_VERSION}:
                 raise ValueError('Unexpected TEST commerce schema.')
+            await db.execute(DELIVERY_SCHEMA)
+
+
+    async def admit_media_retention(self, db, identifier, owner, now, product):
+        from media_retention_policy import minimal_media_applies
+
+        if minimal_media_applies(now):
+            await db.execute('INSERT INTO web_media_delivery(order_id,owner,product) VALUES(?,?,?)', (identifier, owner, product))
 
     async def read(self, table, owner, identifier):
         async with connect(self.path, 3, readonly=True) as db:

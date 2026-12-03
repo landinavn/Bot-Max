@@ -1,5 +1,6 @@
 import { commonFAQ, products } from "./catalog.ts";
 import { media, season, seasonalCards } from "./config.ts";
+import { release } from "./release.ts";
 import { Comparison, FAQ, Gallery, MediaPlayer, OrderAction, Picture, ProductGrid, SectionHeading, WorkCaption } from "./components.tsx";
 
 const work = (id: string) => media.find(item => item.id === id)!;
@@ -66,6 +67,16 @@ export function Home() {
     <section id="how" className="section container reveal"><SectionHeading eyebrow="Проще, чем кажется" title="От вашей идеи — к тёплым эмоциям."/><div className="steps">{[['Выберите свою историю','Открытка, мечта, песня или мультфильм — начните с того, что откликается.'],['Добавьте немного личного','Отправьте фото и расскажите о важном. Порядок шагов подскажет выбранный продукт в MAX.'],['Получите свой подарок','Готовый результат приходит в чат MAX. Сохраните его и подарите близким.']].map(([title,text],i)=><article key={title}><span>{String(i+1).padStart(2,'0')}</span><h3>{title}</h3><p>{text}</p></article>)}</div></section>
     <section id="home-pricing" className="container pricing-note reveal"><div><p className="eyebrow">Подарок под ваш повод</p><h2>Выберите эмоцию.<br/>Стоимость уточним перед заказом.</h2><p>Первая генерация открытки бесплатная. Актуальные тарифы и условия остальных услуг показываем в MAX до оплаты.</p><a className="text-link" href="/prices">Все услуги и условия</a></div><OrderAction label="Выбрать подарок в MAX"/></section>
     <section id="home-faq" className="section container faq-section reveal"><SectionHeading eyebrow="Осталось чуть-чуть узнать" title="Частые вопросы"/><FAQ items={commonFAQ}/></section>
+    {release.mediaRetentionVerified && <section id="media-protection" className="section container">
+      <h2>Ваши фотографии под защитой</h2>
+      <p>Мы создаём воспоминания, а не архивы ваших личных фотографий.</p>
+      <ul>
+        <li>Исходные фотографии удаляются после обработки.</li>
+        <li>Готовые работы хранятся 24 часа после выдачи.</li>
+        <li>Закрытое хранение клиентских материалов.</li>
+        <li>Не публикуем ваши фотографии без разрешения.</li>
+      </ul>
+    </section>}
     <section className="closing-section"><div className="container"><p className="eyebrow">Повод не обязательно искать</p><h2>Порадуйте того,<br/>кто вам <em>дорог.</em></h2><OrderAction product={product('postcards')} label="Начать с открытки"/><p>Создавайте подарки в MAX — и делитесь настоящими эмоциями.</p></div></section>
   </>;
 }

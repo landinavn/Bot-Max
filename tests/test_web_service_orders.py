@@ -183,3 +183,30 @@ async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount, r
         file = await c.get('/api/v1/account/works/' + result['work_id'] + '/download')
         assert file.status_code == 200 and file.headers['content-type'] == 'video/mp4'
         assert file.content[4:8] == b'ftyp' and await rights(app, owner) == available
+
+
+async def test_new_web_notice_keeps_one_day_window_and_never_extends_it(tmp_path, monkeypatch):
+    from media_retention_policy import MINIMAL_MEDIA_START, RESULT_WINDOW
+
+    monkeypatch.setenv(MINIMAL_MEDIA_START, '2026-01-01T00:00:00Z')
+    app = await make_preview(tmp_path, upload_enabled=True)
+    async with client(app) as c:
+        owner, headers = await login(c, app, 'empty@example.test')
+        path, checkout = await purchase(c, headers)
+        jobs = app.state.commerce.service_orders
+        assert (await c.get(path)).json()['available_until'] is None
+        assert await jobs.tick() and await jobs.tick()
+        served = (await c.get(path)).json()
+        async with jobs.store.write() as db:
+            entry = await (await db.execute('SELECT processed_at,notice_available_at,available_until FROM web_media_delivery WHERE owner=?',
+                                             (owner,))).fetchone()
+        assert entry['processed_at'] == entry['notice_available_at']
+        assert served['available_until'] == entry['notice_available_at'] + RESULT_WINDOW == entry['available_until']
+        file_path = '/api/v1/account/works/' + served['work_id'] + '/download'
+        monkeypatch.setenv(MINIMAL_MEDIA_START, '2027-01-01T00:00:00Z')
+        app.state.account_data.media_clock = lambda: served['available_until'] - 1
+        ready = await c.get(file_path)
+        assert ready.status_code == 200 and 'no-store' in ready.headers['cache-control']
+        app.state.account_data.media_clock = lambda: served['available_until']
+        error(await c.get(file_path), 409, 'material_unavailable')
+        assert (await c.get(path)).json()['checkout']['id'] == checkout['id']

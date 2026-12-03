@@ -1,6 +1,7 @@
 [Unit]
 Description=Clean abandoned Bot-Max media scratch directories
 ConditionPathIsDirectory=/var/lib/botmax/media-scratch
+ConditionPathExists=!/var/lib/botmax-media-lifecycle/pause
 
 [Service]
 Type=oneshot

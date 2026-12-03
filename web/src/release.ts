@@ -10,6 +10,7 @@ export interface ReleaseSettings {
   cookies?: DocumentContent;
   photoRules?: DocumentContent;
   metrikaCounterId?: string;
+  mediaRetentionVerified?: boolean;
 }
 
 declare const __WISH_RELEASE__: ReleaseSettings;

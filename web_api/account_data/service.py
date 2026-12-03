@@ -4,6 +4,7 @@ import time
 from uuid import UUID
 
 from accounts.models import account_id
+from media_retention_policy import RESULT_WINDOW
 from entitlements.errors import LegacySchemaError, UnverifiedLink
 from entitlements.legacy_reader import LegacyReader
 from entitlements.service import EntitlementService
@@ -31,7 +32,7 @@ class SyntheticAccountData:
         self.payment = None
         self.service_orders = None
         self.media_clock = time.time
-        self.image_window_seconds = 24 * 3600
+        self.image_window_seconds = RESULT_WINDOW
         self.ledger = EntitlementService(path)
         self.legacy = LegacyReader(path)
 
@@ -119,6 +120,11 @@ class SyntheticAccountData:
                             'result_hash': binding['result_hash'], 'result_size': binding['result_size'],
                             'download_deadline': binding['ready_at'] + self.service_orders.audio_window,
                             'service_work': True}
+            if owned and order['source'] in ('web_postcards', 'web_service_drafts') and self.service_orders is not None:
+                notice = await one(db, 'SELECT available_until FROM web_media_delivery WHERE owner=? AND order_id=?',
+                                   (owner, order['source_ref']))
+                if notice is not None:
+                    item = {**item, 'download_deadline': notice['available_until'] or 0}
             complete = state in ('ready', 'delivered') or (order['source'] == 'payment_orders' and state == 'paid')
             verified.append((item, (owned, complete)))
         return verified

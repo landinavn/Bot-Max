@@ -9,6 +9,8 @@ type Report = {
   linked: number;
   sales: { channel: string; product: string; sales: number; buyers: number; amount_kopecks: number }[];
   service_jobs: { product: string; stage: string; count: number }[];
+  media_lifecycle?: { files: number; deleted: number; manual_holds: number; errors: number; confirmed_freed_bytes: number;
+    scheduler: { observed: number; mode: string; eligible: number; unsupported: number; main_verified: number; private_verified: number } | null } | null;
 };
 
 const labels: Record<string, string> = {
@@ -59,6 +61,18 @@ export function AdminReport({ api }: { api: AccountApi }) {
         </li>)}
       </ul> : <Notice>За этот период подтверждённых продаж нет.</Notice>}
       <a className="text-link" href={"/api/v1/admin/commerce.csv" + (query ? "?" + query : "")} download>Скачать CSV</a>
+      {data.media_lifecycle && <>
+        <h3>Хранение медиа</h3>
+        <p>В хранении — {data.media_lifecycle.files}. Подтверждённо удалено — {data.media_lifecycle.deleted}.</p>
+        <p>Учтено освобождённых байт — {data.media_lifecycle.confirmed_freed_bytes}.
+          Удержания — {data.media_lifecycle.manual_holds}. Сбои и повторы — {data.media_lifecycle.errors}.</p>
+        {data.media_lifecycle.scheduler && <>
+          <p>Очередь — {data.media_lifecycle.scheduler.eligible}. Без подтверждённого способа удаления — {data.media_lifecycle.scheduler.unsupported}.</p>
+          <p>Последний сеанс — {data.media_lifecycle.scheduler.mode}.
+            Основной бакет — {data.media_lifecycle.scheduler.main_verified ? "проверен" : "без подтверждения"}.
+            Приватный бакет — {data.media_lifecycle.scheduler.private_verified ? "проверен" : "без подтверждения"}.</p>
+        </>}
+      </>}
       {data.service_jobs.length > 0 && <>
         <h3>Состояние Web-заказов</h3>
         <ul>{data.service_jobs.map(row => <li key={row.product + row.stage}>

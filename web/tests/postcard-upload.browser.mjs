@@ -198,6 +198,9 @@ try {
     await next.getByRole("link", { name: "Открыть «Мои работы»" }).click();
     const theme = themeChoice === "winter" ? "Морозное утро" : "Тепло зимних огней";
     await button(next, `Открыть работу «Новогодняя открытка · ${theme}»`).click();
+    await next.getByRole("timer").waitFor();
+    assert.match(await next.getByRole("timer").textContent(), /^\d{2}:\d{2}:\d{2}$/);
+    await next.getByText(/Скачайте и сохраните работу до .* МСК/).waitFor();
     const work = next.locator("dialog img");
     await work.evaluate(photo => photo.decode());
     assert.equal(await work.evaluate(photo => photo.naturalWidth), provider ? 1024 : 720);

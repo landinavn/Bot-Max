@@ -35,7 +35,7 @@ def _not_found(error):
             and error.response.get('Error', {}).get('Code') in {'404', 'NotFound', 'NoSuchKey', 'NoSuchVersion'})
 
 
-def exact_s3_remover(client, bucket, *, conditional_verified=False, exclusive_policy=None):
+def exact_s3_remover(client, bucket, *, conditional_verified=False, exclusive_policy=None, evidence=False):
     """Use version identity or an attested, server-enforced If-Match precondition."""
     from media_lifecycle_runtime import _exclusive, version_identity
     import hashlib
@@ -66,7 +66,7 @@ def exact_s3_remover(client, bucket, *, conditional_verified=False, exclusive_po
             current = client.head_object(**args)
         except ClientError as error:
             if _not_found(error):
-                return True
+                return 'absence_verified' if evidence else True
             raise
         if version_identity(current) != expected:
             return False
@@ -79,14 +79,14 @@ def exact_s3_remover(client, bucket, *, conditional_verified=False, exclusive_po
             client.head_object(**args)
         except ClientError as error:
             if _not_found(error):
-                return True
+                return 'deleted_and_verified' if evidence else True
             raise
         return False
 
     return remove
 
 
-def exact_local_remover(root):
+def exact_local_remover(root, *, evidence=False):
     """Remove an exact immutable local inode in a directory exclusively held by the service UID."""
     from contextlib import ExitStack
     import hashlib
@@ -120,7 +120,7 @@ def exact_local_remover(root):
                     verify_directory(dir_fd)
                 file = os.open(parts[-1], os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, dir_fd=dir_fd)
             except FileNotFoundError:
-                return True
+                return 'absence_verified' if evidence else True
             with os.fdopen(file, 'rb') as stream:
                 initial = os.fstat(stream.fileno())
                 if not stat.S_ISREG(initial.st_mode) or initial.st_uid != os.getuid() or initial.st_nlink != 1:
@@ -131,6 +131,6 @@ def exact_local_remover(root):
                 return False
             os.unlink(parts[-1], dir_fd=dir_fd)
             os.fsync(dir_fd)
-            return True
+            return 'deleted_and_verified' if evidence else True
 
     return remove

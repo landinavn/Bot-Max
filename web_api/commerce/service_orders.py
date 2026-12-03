@@ -15,6 +15,8 @@ from commercial_catalog import service_offers
 from entitlements import VerifiedOutcome
 from entitlements.errors import InsufficientRights
 from media_lifecycle_runtime import fenced
+from media_lifecycle_web import PUBLISH_NOTICE, notice_values
+from media_retention_policy import LEGACY_WEB_AUDIO_WINDOW
 from media_scratch import temporary_media
 from media_service import render_musical_files
 from personal_song import build_request, validate_lyrics
@@ -39,7 +41,7 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS web_service_drafts (
     created INTEGER NOT NULL, updated INTEGER NOT NULL, ready_at INTEGER,
     UNIQUE(owner,command)
 ) STRICT"""
-READY_FOR_DOWNLOAD = 72 * 3600
+READY_FOR_DOWNLOAD = LEGACY_WEB_AUDIO_WINDOW
 
 
 class SongRejected(RuntimeError):
@@ -133,6 +135,7 @@ class ServiceOrders:
                 VALUES (?,?,?,?,?,'review',?,?,?,?,?,?,?,?,?,?,?)""",
                              (identifier, owner, command, product, offer, details, occasion, style, voice,
                               lyrics, tags, title, work, asset, now, now))
+            await self.store.admit_media_retention(db, identifier, owner, now, 'musical_card' if mode else 'song')
             if source_work is not None:
                 await db.execute('UPDATE web_service_drafts SET source_work=? WHERE id=?', (source_work, identifier))
             name = MUSIC_OFFERS[mode].name if mode else self.offers()[(product, offer)].name
@@ -224,6 +227,8 @@ class ServiceOrders:
         async with self.store.write() as db:
             row = await self._read(db, owner, identifier)
             order = await self._order(db, owner, identifier)
+            delivery = await one(db, 'SELECT available_until FROM web_media_delivery WHERE owner=? AND order_id=?',
+                                 (owner, identifier))
         pay = self.commerce.payment
         view = await pay.read(owner, order[4:]) if order else None
         checkout = None
@@ -246,7 +251,8 @@ class ServiceOrders:
                 'checkout': checkout, 'source_ready': source_ready,
                 'source_work': row['source_work'],
                 'audio_reused': bool(row['audio_work']), 'work_id': row['work'] if row['stage'] == 'ready' else None,
-                'available_until': row['ready_at'] + self.audio_window if row['ready_at'] is not None else None}
+                'available_until': delivery['available_until'] if delivery is not None else
+                row['ready_at'] + self.audio_window if row['ready_at'] is not None else None}
 
     async def latest(self, owner):
         async with self.store.write() as db:
@@ -435,6 +441,7 @@ class ServiceOrders:
             await db.execute("""INSERT INTO account_data_works VALUES (?,?,?,?,?,?,'ready',?,?,?)""",
                              (row['work'], owner, identifier, now, 'musical-postcards' if musical else 'songs',
                               'Музыкальная открытка' if musical else 'Готовая песня', kind, timestamp(now), row['asset']))
+            await db.execute(PUBLISH_NOTICE, notice_values(now, identifier, owner))
 
     @asynccontextmanager
     async def running(self):

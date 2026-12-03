@@ -45,6 +45,7 @@ class Postcards:
                 (id,owner,command,theme,photo,wish,material_id,work_id,asset_id,created,state)
                 VALUES (?,?,?,?,?,?,?,?,?,?,'draft')""",
                 (identifier, owner, command, theme, photo, wish, material, work, asset, now))
+            await self.store.admit_media_retention(db, identifier, owner, now, 'postcards')
             await index_order(db, owner, identifier, 'web_postcards', 'Новогодняя открытка · ' + THEMES[theme], now)
             return await owned(db, 'postcard', owner, identifier)
 
@@ -189,6 +190,8 @@ class Postcards:
             return await self._hold(row)
 
         def publish():
+            from media_lifecycle_web import PUBLISH_NOTICE, notice_values
+
             context = self.privacy.context(row, Stage.BEFORE_PAID_OPERATION)
             if (not self.privacy.gate_for(row).allows(context) or not self.media.lifecycle.processing_allowed_in_executor(
                     context.actor, row['material_id'])):
@@ -203,6 +206,7 @@ class Postcards:
                     ON CONFLICT(public_id) DO NOTHING""",
                     (row['work_id'], row['owner'], row['id'], now, category, title,
                      timestamp(now), identifier))
+                db.execute(PUBLISH_NOTICE, notice_values(now, row['id'], row['owner']))
                 return dict(db.execute('SELECT * FROM web_postcards WHERE owner=? AND id=?',
                                        (row['owner'], row['id'])).fetchone())
 

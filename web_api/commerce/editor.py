@@ -111,6 +111,7 @@ class Editor:
                 (id,owner,command,theme,photo,wish,material_id,work_id,asset_id,created,state,editor,expires,private_provider,product)
                 VALUES (?,?,?,?,'','',?,?,?,?,'draft',1,?,?,?)""",
                 (identifier, owner, command, theme, material, work, asset, now, now + DRAFT_LIFETIME, int(self.private_media is not None), product))
+            await self.store.admit_media_retention(db, identifier, owner, now, 'vision_board' if product == 'vision_board' else 'postcards')
             category, title = ('vision-board', 'Карта желаний') if product == 'vision_board' else ('postcards', 'Новогодняя открытка')
             await index_order(db, owner, identifier, 'web_postcards', title + ' · ' + themes[theme], now, product=category)
             return await editor_row(db, owner, identifier)

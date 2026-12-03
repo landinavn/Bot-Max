@@ -16,6 +16,7 @@ from maxapi.types import CallbackButton, LinkButton, InputMedia
 from maxapi.enums import UploadType
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from media_retention import observe_delivery
 import database
 from config import Config, BASE_DIR
 from heygen import HeyGenAdapter
@@ -862,6 +863,7 @@ class Worker:
             message=getattr(sent,'message',sent)
             mid=getattr(getattr(message,'body',None),'mid',None)
             if isinstance(mid,str):await update(key,result_mid=mid)
+            await observe_delivery('ded_moroz', key, user, sent, video)
             async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                 await db.execute('BEGIN IMMEDIATE')
                 cursor=await db.execute('SELECT notified,status FROM ded_moroz_orders WHERE id=?',(key,))

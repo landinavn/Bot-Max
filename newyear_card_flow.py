@@ -11,6 +11,8 @@ from maxapi.context.state_machine import State, StatesGroup
 from maxapi.types import CallbackButton, MessageCallback, MessageCreated, PhotoAttachmentPayload
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from media_share import SHARE_TEXT, share_keyboard
+from media_retention import observe_delivery
 import database
 from legacy_image_storage import owned_delivery, uses_attachment
 from legacy_media import is_bucket_url
@@ -250,9 +252,11 @@ def register_newyear_cards(
             current = await context.get_data()
             if current.get("newyear_session") != data["newyear_session"]:
                 return
-            sent = await reply(event, "🎄 Ваша новогодняя открытка готова!", attachments=[image, keyboard])
+            sent = await reply(event, "🎄 Ваша новогодняя открытка готова!\n\n" + SHARE_TEXT,
+                               attachments=[image, keyboard, share_keyboard()])
             if sent is None:
                 raise RuntimeError("MAX did not confirm delivery")
+            await observe_delivery("postcards", token, event.get_ids()[1], sent, image)
         except Exception as exc:
             logger.event("request_failed", product="postcards", error=exc)
             current = await context.get_data()

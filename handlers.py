@@ -10,7 +10,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from urllib.parse import unquote, urlencode, urlsplit, parse_qsl, urlunsplit
+from urllib.parse import urlencode, urlsplit, parse_qsl, urlunsplit
 from uuid import uuid4
 from time import time_ns
 from weakref import WeakValueDictionary
@@ -32,6 +32,8 @@ from maxapi.types import (
     PhotoAttachmentPayload,
     AttachmentUpload,
 )
+from media_share import RETIRED_SHARE_TEXT, SHARE_TEXT, share_keyboard
+from media_retention import observe_delivery
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard, home_button
 from newyear_card_flow import HOME_BUTTON as NEWYEAR_HOME_BUTTON
@@ -62,7 +64,7 @@ from database import (
     get_musical_order, create_prepaid_musical_order, create_prepaid_musical_upsell,
     save_musical_draft, set_musical_inputs,
     deduct_credit, get_user, grant_free_trial, get_global_stats, increment_generations,
-    record_first_start, save_yclid, get_source_stats, get_stats_by_source, get_ad_source_counts, AD_SOURCE_LABELS, register_shared_image, get_shared_image,
+    record_first_start, save_yclid, get_source_stats, get_stats_by_source, get_ad_source_counts, AD_SOURCE_LABELS,
     get_all_counters, increment_counter,
     get_advanced_stats, update_user_activity, mark_user_inactive, get_active_user_ids,
     is_promo_active, PromoUnavailableError, get_users_by_activity, start_broadcast_promo,
@@ -347,9 +349,8 @@ CARD_TEXT_PROMPT = (
     "• «С Новым годом, [Имя]! Пусть новый год принесёт только лучшее, а все мечты обязательно сбудутся!»\n\n"
     "Напиши свой текст (до 200 символов) или /cancel для отмены:"
 )
-SHARED_WELCOME = (
-    "Привет! Твой друг поделился с тобой этой открыткой. Хочешь создать такую же с твоим лицом?"
-)
+
+
 CHANNEL_TEXT = (
     "✨ Понравилась твоя карта желаний?\n\n"
     "Присоединяйся к нашему каналу «Жизнь мечты | Как изменить свою жизнь». "
@@ -1588,7 +1589,7 @@ def create_router(
         message = event.message
         if message is None:
             return
-        from legacy_image_storage import enabled as legacy_auth_images, owned_delivery, uses_attachment
+        from legacy_image_storage import enabled as legacy_auth_images, owned_delivery
         if legacy_auth_images() and getattr(message.recipient, 'chat_type', None) != 'dialog':
             await _reply(event, 'Для получения изображения откройте личный чат с ботом.')
             return
@@ -1646,7 +1647,6 @@ def create_router(
                     fixed_text = data.get("fixed_card_text")
                     if data.get("fixed_card_text_source") != text or not fixed_text:
                         fixed_text = await fix_text_with_ai(text)
-                        logger.info("Исходный текст: %s | Исправленный: %s", text, fixed_text)
                         data = await context.update_data(
                             fixed_card_text=fixed_text, fixed_card_text_source=text,
                         )
@@ -1692,6 +1692,8 @@ def create_router(
                     raise
                 if sent is None:
                     raise RuntimeError("MAX не подтвердил отправку плаката.")
+                await observe_delivery("postcards" if is_postcard else "vision_board", data["batch_id"],
+                                       credit_user_id, sent, image, slot=index)
                 await context.update_data(
                     sent_count=index + 1, last_image_url=urls[index],
                     last_image_batch_id=data["batch_id"],
@@ -1709,14 +1711,8 @@ def create_router(
                 ).as_markup()
                 await _reply(event, CHANNEL_TEXT, attachments=[keyboard])
                 await context.update_data(channel_invite_sent=True)
-            from private_media import is_private
-            from legacy_media import is_bucket_url
-            if (not data.get("share_prompt_sent") and not is_private(urls[0])
-                    and not uses_attachment(urls[0]) and not is_bucket_url(urls[0])):
-                token = await register_shared_image(urls[0])
-                share_url = bot_link + "?" + urlencode({"start": "share_" + token})
-                keyboard = InlineKeyboardBuilder().row(LinkButton(text="🔗 Поделиться", url=share_url)).as_markup()
-                await _reply(event, "👇 Хочешь поделиться с друзьями?", attachments=[keyboard])
+            if not data.get("share_prompt_sent"):
+                await _reply(event, SHARE_TEXT, attachments=[share_keyboard()])
                 await context.update_data(share_prompt_sent=True)
             if not is_admin:
                 user = await get_user(credit_user_id)
@@ -2505,6 +2501,11 @@ def create_router(
                 return
         await context.clear()
         await context.set_state(PosterStates.waiting_for_mode)
+        if isinstance(payload, str) and payload.startswith("share_"):
+            await _reply(event, RETIRED_SHARE_TEXT, attachments=[create_own_keyboard()])
+            if trial_granted:
+                await _reply(event, "Вам начислен 1 бесплатный кредит!")
+            return
         from commercial_recovery import allowed
         if allowed('ded_moroz') and isinstance(payload,str) and payload.startswith('dm_paid_'):
             from ded_moroz import enter
@@ -2518,21 +2519,6 @@ def create_router(
             if active:
                 from ded_moroz import enter
                 await enter(event,context,admin_user_id,key=active['id']);return
-        if isinstance(payload, str) and payload.startswith("share_"):
-            image_url = await get_shared_image(unquote(payload.removeprefix("share_")))
-            from legacy_media import is_bucket_url
-            if image_url is not None and not is_bucket_url(image_url):
-                try:
-                    image = await upload_image_for_max(event.bot, image_url)
-                    await _reply(event, SHARED_WELCOME, attachments=[image, create_own_keyboard()])
-                except Exception as exc:
-                    await log_max_error(exc, logger)
-                    await _reply(event, SHARED_WELCOME + "\nКартинку сейчас не удалось загрузить.",
-                                 attachments=[create_own_keyboard()])
-                if trial_granted:
-                    await _reply(event, "Вам начислен 1 бесплатный кредит!")
-                return
-            await _reply(event, "Эта ссылка на картинку недоступна. Вы можете создать свою.")
         try:
             path = EXAMPLES_DIR / MAIN_SCREEN_IMAGE
             if not path.is_file():
@@ -3859,7 +3845,6 @@ def create_router(
                 data['video_merged_url'] = await render_video_with_song(data, original, data['chosen_song'])
             else:
                 source = [original, prompt]
-                logger.info('Промпт для Kling (%s): %s', data['cartoon_theme'], prompt)
                 if data.get('cartoon_kling_source') != source:
                     data.update(cartoon_kling_source=source, cartoon_kling_task_id=None, cartoon_kling_video_url=None)
                 async def save_created_task(task_id):
@@ -3899,6 +3884,7 @@ def create_router(
             if sent is None:
                 raise RuntimeError('MAX не подтвердил отправку мульт-открытки.')
             if (await context.get_data()).get('cartoon_session_id') == session:
+                await observe_delivery('cartoon', data.get('cartoon_order_id') or session, user_id, sent, video)
                 if data.get('cartoon_order_id'):
                     await finish_cartoon_order(data['cartoon_order_id'], user_id)
                 await increment_counter('video_success', user_id=user_id)

@@ -10,6 +10,7 @@ from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard
 
 from audio_orders import SUPPORT_URL
+from media_retention import observe_delivery
 from database import (get_pending_photo_jobs,update_photo_order,get_photo_order,get_photo_results,
                       save_photo_result,mark_photo_result_delivered,PHOTO_PACKAGE_SIZES)
 from promo_service import send_repeat_offer
@@ -85,6 +86,7 @@ async def deliver_photo_result(bot,order_id,slot,image_url,*,admin_user_id=None,
             text=f"Фотография {slot} из {PHOTO_PACKAGE_SIZES[order['tariff']]}",attachments=[attachment,completed_keyboard()])
         if sent is None:
             raise RuntimeError('MAX не подтвердил отправку фотографии.')
+        await observe_delivery('photosession', order_id, order['user_id'], sent, attachment, slot=slot)
     complete=await mark_photo_result_delivered(order_id,slot)
     if complete:
         await send_repeat_offer(bot,order['user_id'],'photo','photo:'+order_id,admin_user_id=admin_user_id)

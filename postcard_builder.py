@@ -8,6 +8,8 @@ from maxapi.context.state_machine import State, StatesGroup
 from maxapi.types import CallbackButton, PhotoAttachmentPayload
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from media_share import SHARE_TEXT, share_keyboard
+from media_retention import observe_delivery
 import database
 from config import POSTCARD_TEMPLATES, POSTCARD_REFERENCE_RULES
 from image_service import (generate_builder_postcard, validate_card_text, ImageModerationError,
@@ -150,7 +152,14 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
             try:
                 with owned_delivery(row['result_url'],user):
                     image=await upload_image(event.bot,row['result_url'])
-                await reply(event,'Ваша открытка готова! 🎉\n\n🎵 Хотите добавить персональную песню? Это можно сделать отдельно за 149 ₽.',attachments=[image,result_keyboard(key)])
+                sent = await reply(
+                    event, 'Ваша открытка готова! 🎉\n\n🎵 Хотите добавить персональную песню? '
+                    'Это можно сделать отдельно за 149 ₽.\n\n' + SHARE_TEXT,
+                    attachments=[image, result_keyboard(key), share_keyboard()],
+                )
+                if sent is None:
+                    raise RuntimeError('MAX did not confirm delivery')
+                await observe_delivery("postcards", key, user, sent, image)
                 await database.postcard_delivered(key,user)
                 if (await context.get_data()).get('token')==key:
                     await context.update_data(last_image_url=row['result_url'],card_text=data['text'],

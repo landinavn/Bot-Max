@@ -223,7 +223,7 @@ async def test_empty_unavailable_default_and_no_production_backend(app):
         await login(c, app, 'empty@example.test')
         overview = (await c.get(ROOT + '/overview')).json()
         assert overview['works'] == overview['orders'] == []
-        assert overview['entitlements'] == {'rights': [], 'max_reference': None}
+        assert overview['entitlements'] == {'rights': [], 'max_reference': None, 'shared_images': None}
         with closing(database(app)) as db, db:
             db.execute("UPDATE account_data_test_format SET version='unverified'")
         error(await c.get(ROOT + '/overview'), 503, 'account_data_unavailable')
@@ -269,3 +269,27 @@ async def test_media_stream_stops_at_next_chunk_after_revocation(tmp_path):
     allowed = False
     with pytest.raises(StopAsyncIteration):
         await anext(reader)
+
+
+async def test_common_image_capacity_requires_confirmed_link_and_shared_store(app, monkeypatch):
+    from accounts.storage import connect
+    from shared_image_wallet import install
+
+    path = app.state.settings.database
+    monkeypatch.setenv('BOTMAX_SHARED_IMAGE_WALLET_DB', str(path))
+    async with connect(path, 3) as db:
+        await install(db)
+        await db.execute("CREATE TABLE postcard_requests(request_id,user_id,credit_source,status)")
+        await db.execute("INSERT INTO postcard_requests VALUES ('active',?,NULL,'submitting')", (MAX_ACTOR,))
+        await db.commit()
+    async with client(app) as c:
+        _, headers = await login(c, app)
+        assert (await c.get(ROOT + '/entitlements')).json()['shared_images'] is None
+        start = (await c.post(ROOT + '/max-link/start', json={}, headers=headers)).json()
+        operation = start['operation']['operation_id']
+        await app.state.linking.claim_from_max(MAX_ACTOR, start['code'])
+        await app.state.linking.confirm_from_max(MAX_ACTOR, operation)
+        assert (await c.get(ROOT + '/entitlements')).json()['shared_images'] is None
+        confirmed = await c.post(ROOT + '/max-link/confirm', json={'operation_id': operation}, headers=headers)
+        assert confirmed.status_code == 200
+        assert (await c.get(ROOT + '/entitlements')).json()['shared_images'] == 19

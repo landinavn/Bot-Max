@@ -117,6 +117,18 @@ class Snapshot:
 
 async def order_status(db, entry, native_owner):
     table = entry['source']
+    if table == 'web_service_drafts':
+        if entry['source_ref'] != entry['public_id']:
+            return 'needs_review', False
+        record = await one(db, 'SELECT stage,product FROM web_service_drafts WHERE id=? AND owner=?',
+                           (entry['source_ref'], entry['account_id']))
+        scope = {'song_short': 'songs', 'song_full': 'songs', 'musical_direct': 'musical-postcards',
+                 'musical_upsell': 'musical-postcards'}
+        if not record or entry['product'] != scope.get(record['product']):
+            return 'needs_review', False
+        return {'review': 'awaiting_payment', 'checkout': 'awaiting_payment', 'queued': 'queued',
+                'submitting': 'running', 'polling': 'running', 'ready': 'ready',
+                'held': 'needs_review', 'failed': 'needs_review'}[record['stage']], True
     if table == 'web_postcards':
         if entry['source_ref'] != entry['public_id']:
             return 'needs_review', False

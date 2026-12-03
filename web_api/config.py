@@ -4,6 +4,7 @@ import ipaddress
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from auth.settings import AuthSettings
 
@@ -31,10 +32,17 @@ class APISettings:
     web_postcard_private_media_enabled: bool = False
     web_prodamus_enabled: bool = False
     payment_receipt_enforcement: bool = False
+    admin_accounts: tuple[str, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
         AuthSettings(secret=self.secret, environment=self.environment)
+        if (not isinstance(self.admin_accounts, tuple) or len(self.admin_accounts) > 20
+                or len(set(self.admin_accounts)) != len(self.admin_accounts)
+                or any(not isinstance(value, str) or str(UUID(value)) != value for value in self.admin_accounts)):
+            raise ValueError('Invalid operator configuration')
+        if self.admin_accounts and not self.web_commerce_enabled:
+            raise ValueError('Reporting requires a configured commerce authority')
         if type(self.max_linking_enabled) is not bool:
             raise ValueError('Linking flag must be boolean')
         if type(self.web_privacy_enabled) is not bool:

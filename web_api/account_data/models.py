@@ -35,6 +35,7 @@ class WorkView(StrictSchema):
     created_at: str | None
     # The browser constructs the relative authenticated route from the opaque work ID.
     content_available: bool
+    available_until: int | None = None
 
 
 class OrderPage(StrictSchema):
@@ -65,6 +66,7 @@ class MaxReference(StrictSchema):
 class EntitlementView(StrictSchema):
     rights: list[RightView]
     max_reference: MaxReference | None
+    shared_images: int | None = Field(default=None, ge=0)
 
 
 class Overview(StrictSchema):

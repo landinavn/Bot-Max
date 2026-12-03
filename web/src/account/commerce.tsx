@@ -6,6 +6,8 @@ import type { Navigate } from "./preview.tsx";
 import { DataQuery } from "./query.tsx";
 import "./commerce.css";
 import { PostcardEditor } from "./postcard-editor.tsx";
+import { ServiceStudio } from "./service-orders.tsx";
+import type { ServiceOrder } from "./service-orders.tsx";
 
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
 type Catalogue = { items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean };
@@ -49,7 +51,8 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
   const [checkout, setCheckout] = useState<Checkout | null>(null);
   const [options, setOptions] = useState<Options>();
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [step, setStep] = useState<"shop" | "simulator" | "studio">("shop");
+  const [step, setStep] = useState<"shop" | "simulator" | "studio" | "services">("shop");
+  const [returnedService, setReturnedService] = useState<ServiceOrder>();
   const [packageCode, setPackageCode] = useState("one");
   const [terms, setTerms] = useState<DocumentDetail>();
   const [busy, setBusy] = useState("");
@@ -65,6 +68,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     setCatalogue(offers);
     setCheckout(latest.checkout);
     const params = new URLSearchParams(location.search);
+    if (offers.editor_enabled && params.has("service")) setStep("services");
     const id = params.get("checkout");
     if (id && /^(?:web-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) &&
         (params.get("return") === "success" || params.get("return") === "cancel" || id.startsWith("web-"))) {
@@ -72,6 +76,17 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       setCheckout(null);
       setStep("simulator");
       try {
+        if (offers.editor_enabled) {
+          try {
+            const service = await api.commerceGet<ServiceOrder>("/services/checkout/" + id.replace(/^web-/, ""));
+            setReturnedService(service);
+            setStep("services");
+            setLoaded(true);
+            return;
+          } catch (failure) {
+            if (!(failure instanceof ApiError) || failure.code !== "not_found") throw failure;
+          }
+        }
         const current = await api.commerceGet<Checkout>("/checkout/" + encodeURIComponent(id.replace(/^web-/, "")));
         setCheckout(current);
         if (offers.editor_enabled && current.draft_id) setStep("studio");
@@ -122,6 +137,8 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
         disabled={!!busy} onClick={() => run("Обновляем права…", async () => {
           await refreshOptions(); setStep("studio");
         })}>Создать открытку</button>}
+      {catalogue?.editor_enabled && <button className={step === "services" ? "button" : "button secondary"}
+        disabled={!!busy} onClick={() => setStep("services")}>Песни и музыка</button>}
       <a className="text-link" href="/account/balance" onClick={navigate("/account/balance")}>Баланс и права</a>
     </div>
     {busy && <p role="status" aria-live="polite">{busy}</p>}
@@ -190,6 +207,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       initialProduct={returned ? checkout?.draft_product ?? undefined : undefined} />}
     {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}
       refreshOptions={refreshOptions} navigate={navigate} />}
+    {step === "services" && catalogue?.editor_enabled && <ServiceStudio api={api} initial={returnedService} />}
   </div>;
 }
 

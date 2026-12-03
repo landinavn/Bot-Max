@@ -1,4 +1,4 @@
-"""Synthetic Web checkout on the Payment Core order model. No settlement or live Web transport."""
+"""Canonical Web checkout shared by the synthetic and production transports."""
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -8,19 +8,21 @@ import json
 import time
 from types import MappingProxyType
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import aiohttp
 from aiohttp import ClientError
 import aiosqlite
 
 import black_friday as friday
+from commercial_catalog import service_offers
 from database import MUSICAL_TARIFFS
 from generation_packages import PACKAGES as STANDARD_PACKAGES
 from payment_identity import OrderIdentity
 from payment_identity_store import WEB_SCHEMA, WebOrderStore
-from prodamus import checked_payform_link, request_payform_link, signed_link_fields
+from prodamus import ProdamusPayments, checked_payform_link, request_payform_link, signed_link_fields
 
 
 FORM_HOST = 'fixture.payform.invalid'
@@ -107,8 +109,7 @@ OFFERS = MappingProxyType({offer.code: offer for offer in (
 class MusicOffer:
     code: Literal['direct', 'upsell']
     seasonal: bool = False
-
-    version = 'TEST-musical-1'
+    version: str = 'TEST-musical-1'
     currency = 'RUB'
     credits = 1
 
@@ -173,6 +174,10 @@ class CheckoutView:
 
 class WebCheckoutStore(WebOrderStore):
     """Checkout terms and attempts are children of the single authoritative Web order."""
+
+    def __init__(self, path, *, hostname=FORM_HOST):
+        super().__init__(path)
+        self.hostname = hostname
 
     async def install(self):
         async with aiosqlite.connect(self.path) as db:
@@ -252,15 +257,25 @@ class WebCheckoutStore(WebOrderStore):
                     valid = await _one(db, """SELECT 1 FROM web_postcards WHERE id=? AND owner=? AND editor=1
                         AND state='draft' AND cancelled=0 AND expires>? AND photo_sha256 IS NOT NULL AND wish!=''""",
                                        (draft, owner, now))
-                else:
+                elif offer.product in ('musical_direct', 'musical_upsell'):
                     valid = await _one(db, """SELECT 1 FROM web_payment_music_drafts
                         WHERE draft_id=? AND owner=? AND mode=?
                         AND (mode='direct' OR (source_work IS NOT NULL AND lyrics_approved_at<=?))""",
                                        (draft, owner, offer.code, now))
+                    if not valid and await _one(db, "SELECT 1 FROM sqlite_schema WHERE name='web_service_drafts'"):
+                        valid = await _one(db, """SELECT 1 FROM web_service_drafts
+                            WHERE id=? AND owner=? AND product=? AND (
+                                (?='musical_direct' AND stage IN ('review','checkout'))
+                                OR (stage='checkout' AND source_work IS NOT NULL))""",
+                                           (draft, owner, offer.product, offer.product))
+                else:
+                    valid = await _one(db, """SELECT 1 FROM web_service_drafts
+                        WHERE id=? AND owner=? AND product=? AND offer=? AND stage='checkout'""",
+                                       (draft, owner, offer.product, offer.code))
                 if not valid:
                     raise CheckoutConflict('The draft is no longer available for checkout')
             elif offer.product != 'postcards':
-                raise CheckoutConflict('Music must belong to a saved draft')
+                raise CheckoutConflict('This purchase must belong to a saved draft')
             order = self._new_order(
                 owner, product=offer.product, sku=offer.sku, offer_version=offer.version,
                 amount_kopecks=offer.amount_kopecks, currency=offer.currency, product_name=offer.name,
@@ -281,7 +296,7 @@ class WebCheckoutStore(WebOrderStore):
         async with aiosqlite.connect(self.path.as_uri() + '?mode=ro', uri=True) as db:
             db.row_factory = aiosqlite.Row
             row = await _owned_checkout(db, owner, order_num)
-        return _view(row, now) if row is not None else None
+        return _view(row, now, self.hostname) if row is not None else None
 
     async def claim(self, owner, order_num, now) -> EntitlementIntent | None:
         async with aiosqlite.connect(self.path.as_uri() + '?mode=rw', uri=True) as db:
@@ -315,7 +330,7 @@ class WebCheckoutStore(WebOrderStore):
         return intent
 
     async def complete(self, intent, link) -> None:
-        link = checked_payform_link(link, FORM_HOST)
+        link = checked_payform_link(link, self.hostname)
         async with aiosqlite.connect(self.path.as_uri() + '?mode=rw', uri=True) as db:
             await db.execute('BEGIN IMMEDIATE')
             db.row_factory = aiosqlite.Row
@@ -354,7 +369,7 @@ def _intent(row):
     return EntitlementIntent(order, row['credits'], tuple(json.loads(row['products'])), row['deadline'])
 
 
-def _view(row, now):
+def _view(row, now, hostname=FORM_HOST):
     intent = _intent(row)
     if row['state'] is not None and (row['state'] == 'link_unknown' or row['binding'] != intent.binding):
         return CheckoutView(intent, 'link_unknown')
@@ -362,7 +377,7 @@ def _view(row, now):
         return CheckoutView(intent, 'expired')
     if row['state'] == 'link_ready':
         try:
-            return CheckoutView(intent, 'link_ready', checked_payform_link(row['link'], FORM_HOST))
+            return CheckoutView(intent, 'link_ready', checked_payform_link(row['link'], hostname))
         except (TypeError, ValueError):
             return CheckoutView(intent, 'link_unknown')
     return CheckoutView(intent, 'awaiting_link')
@@ -382,10 +397,46 @@ class SyntheticPayform:
         return 200, f'{FORM}payment/synthetic'
 
 
+class ProdamusPayform:
+    """Same configured Payform as MAX. Web requests never follow a redirect."""
+
+    def __init__(self, payments, *, session=aiohttp.ClientSession):
+        if type(payments) is not ProdamusPayments:
+            raise ValueError('Use the configured MAX payment form')
+        self.endpoint = payments.domain
+        self.hostname = urlsplit(self.endpoint).hostname
+        self.notification = payments.webhook_url
+        self.secret = payments.secret
+        self.session = session
+        self.browser_return = 'https://app.wish-bot.ru/account'
+
+    async def send(self, url):
+        if url.scheme != 'https' or url.raw_host != self.hostname or url.path != '/':
+            raise ValueError('Unexpected payment endpoint')
+        async with self.session(timeout=aiohttp.ClientTimeout(total=30), trust_env=False) as session:
+            async with session.get(url, allow_redirects=False) as response:
+                if response.status != 200:
+                    return response.status, None
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(4096):
+                    body.extend(chunk)
+                    if len(body) > 4096:
+                        raise ValueError('Oversized payment link response')
+                return 200, body.decode('utf-8')
+
+
 class WebCheckoutService:
     def __init__(self, store: WebCheckoutStore, transport: SyntheticPayform, key: str, *, clock=time.time, issue_enabled=True):
-        if type(transport) is not SyntheticPayform or not isinstance(key, str) or not key:
-            raise ValueError('Explicit synthetic Payform transport and key required')
+        if type(transport) not in (SyntheticPayform, ProdamusPayform) or not isinstance(key, str) or not key:
+            raise ValueError('Explicit Payform transport and key required')
+        live = type(transport) is ProdamusPayform
+        self.endpoint = transport.endpoint if live else FORM
+        self.hostname = transport.hostname if live else FORM_HOST
+        self.browser_return = transport.browser_return if live else BROWSER_RETURN
+        self.notification = transport.notification if live else NOTIFICATION
+        if store.hostname != self.hostname or (live and not compare_digest(key.encode(), transport.secret.encode())):
+            raise ValueError('Payform transport and checkout authority differ')
+        self.offer_prefix = 'WEB' if live else 'TEST'
         self.store = store
         self.transport = transport
         self.key = key
@@ -398,14 +449,27 @@ class WebCheckoutService:
         if not isinstance(package, str) or package not in OFFERS:
             raise ValueError('Unknown Web package')
         now = int(self.clock())
-        order_num = await self.store.create_checkout(owner, command, image_offers(now)[package], now, draft=draft)
+        offer = image_offers(now)[package]
+        if self.offer_prefix == 'WEB':
+            offer = replace(offer, version='WEB-postcards-1')
+        order_num = await self.store.create_checkout(owner, command, offer, now, draft=draft)
         return await self.issue_link(owner, order_num)
 
     async def create_music(self, owner: str, *, mode: str, command: str, draft: str) -> CheckoutView:
         if not self.issue_enabled:
             raise CheckoutConflict('New Web links are paused')
         now = int(self.clock())
-        offer = replace(MUSIC_OFFERS[mode], seasonal=friday.active(now))
+        offer = replace(MUSIC_OFFERS[mode], seasonal=friday.active(now), version=self.offer_prefix + '-musical-1')
+        order_num = await self.store.create_checkout(owner, command, offer, now, draft=draft)
+        return await self.issue_link(owner, order_num)
+
+    async def create_service(self, owner: str, *, product: str, code: str, command: str, draft: str) -> CheckoutView:
+        if not self.issue_enabled:
+            raise CheckoutConflict('New Web links are paused')
+        now = int(self.clock())
+        offer = service_offers(now, prefix=self.offer_prefix).get((product, code))
+        if offer is None:
+            raise CheckoutConflict('This offer is unavailable')
         order_num = await self.store.create_checkout(owner, command, offer, now, draft=draft)
         return await self.issue_link(owner, order_num)
 
@@ -417,8 +481,8 @@ class WebCheckoutService:
             # The claim and the purchase survived a commit before we can call the transport.
             fields = self._fields(intent)
             try:
-                link = await request_payform_link(FORM, fields, self.transport.send, allowed_host=FORM_HOST)
-            except (ClientError, OSError, RuntimeError, ValueError, TypeError):
+                link = await request_payform_link(self.endpoint, fields, self.transport.send, allowed_host=self.hostname)
+            except (ClientError, OSError, RuntimeError, ValueError, TypeError, TimeoutError):
                 return await self.return_status(owner, order_num)
             await self.store.complete(intent, link)
         return await self.return_status(owner, order_num)
@@ -447,8 +511,8 @@ class WebCheckoutService:
                           'price': f'{rubles}.{kopecks:02d}', 'quantity': '1'}],
             'payments_limit': '1',
             'link_expired': datetime.fromtimestamp(intent.deadline, ZoneInfo('Europe/Moscow')).strftime('%Y-%m-%d %H:%M'),
-            'urlNotification': NOTIFICATION,
+            'urlNotification': self.notification,
         }
-        return_url = BROWSER_RETURN + '?' + urlencode({'checkout': order.order_num})
+        return_url = self.browser_return + '?' + urlencode({'checkout': order.order_num})
         fields['urlReturn'] = fields['urlSuccess'] = return_url
         return signed_link_fields(fields, self.key)

@@ -12,10 +12,13 @@ import { DataRequests, Grants, LegalPreview, Notice, OrderList, OrdersPanel, Sec
 import { Linking } from "./linking.tsx";
 import { Permissions } from "./permissions.tsx";
 import { Commerce } from "./commerce.tsx";
+import { AdminReport } from "./admin.tsx";
 
+const adminPath = "/account?test=admin";
 const commercePath = "/account?test=postcard";
 const browserPath = () => {
   const params = new URLSearchParams(location.search);
+  if (location.pathname === "/account" && params.get("test") === "admin") return adminPath;
   const number = params.get("checkout") ?? "";
   const checkout = /^web-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(number);
   return location.pathname === "/account" && (params.get("test") === "postcard" || checkout)
@@ -335,6 +338,7 @@ export function Workspace() {
     "/account": <DataQuery load={api.overview}>{data =>
       <Overview api={api} data={data} linked={linked} navigate={navigate} />}</DataQuery>,
     [commercePath]: <Commerce api={api} navigate={navigate} />,
+    [adminPath]: <AdminReport api={api} />,
     "/account/works": <WorksPanel api={api} />,
     "/account/orders": <OrdersPanel api={api} />,
     "/account/balance": <div className="account-stack">

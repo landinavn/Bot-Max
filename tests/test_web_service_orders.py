@@ -1,0 +1,151 @@
+from uuid import uuid4
+
+import pytest
+
+from test_web_account_data import client, error, login
+from test_web_postcard_commerce import positive_terms, simulate
+from web.fixtures.account_server import make_preview
+
+ROOT = '/api/v1/commerce/services'
+PRIVACY = '/api/v1/account/privacy'
+
+
+async def personal_data(c, headers):
+    documents = (await c.get(PRIVACY + '/documents')).json()['documents']
+    policy = next(item for item in documents if item['permission'] == 'personal_data_processing')
+    challenge = await c.post(PRIVACY + '/challenge', headers=headers, json={
+        'document': {key: policy[key] for key in ('id', 'version', 'sha256')},
+        'permission': 'personal_data_processing', 'action': 'grant',
+    })
+    assert challenge.status_code == 200, challenge.text
+    result = await c.post(PRIVACY + '/decision', headers=headers, json={'challenge': challenge.json()['challenge']})
+    assert result.status_code == 200, result.text
+
+
+async def purchase(c, headers, product='song_short'):
+    await positive_terms(c, headers)
+    await personal_data(c, headers)
+    payload = {'idempotency_key': str(uuid4()), 'product': product,
+               'offer': 'fun' if product == 'song_short' else 'gift',
+               'details': 'Синтетический герой любит весну', 'occasion': 'Подарок', 'voice': 'female'}
+    draft = await c.post(ROOT, headers=headers, json=payload)
+    assert draft.status_code == 200, draft.text
+    path = ROOT + '/' + draft.json()['id']
+    error(await c.post(path + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())}),
+          409, 'checkout_unavailable')
+    lyric = await c.post(path + '/lyrics', headers=headers, json={})
+    assert lyric.status_code == 200 and '[Chorus]' in lyric.json()['lyrics']
+    approve = await c.post(path + '/approve', headers=headers, json={'lyrics': lyric.json()['lyrics']})
+    assert approve.status_code == 200, approve.text
+    first = await c.post(path + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())})
+    assert first.status_code == 200, first.text
+    checkout = first.json()['checkout']
+    duplicate = await c.post(path + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())})
+    assert duplicate.json()['checkout'] == checkout
+    error(await c.post(path + '/start', headers=headers, json={}), 409, 'payment_required')
+    assert (await simulate(c, headers, checkout)).json()['state'] == 'paid'
+    assert (await simulate(c, headers, checkout)).json()['state'] == 'paid'
+    assert (await c.post(path + '/start', headers=headers, json={})).status_code == 202
+    return path, checkout
+
+
+@pytest.mark.parametrize('product,amount', [('song_short', 15900), ('song_full', 29000)])
+async def test_song_purchase_review_worker_and_private_download(tmp_path, product, amount):
+    app = await make_preview(tmp_path, upload_enabled=True)
+    async with client(app) as c, client(app) as other:
+        _, headers = await login(c, app, 'empty@example.test')
+        _, other_headers = await login(other, app, 'guest@example.test')
+        path, checkout = await purchase(c, headers, product)
+        assert checkout['amount_kopecks'] == amount
+        error(await other.get(path), 404, 'not_found')
+        error(await other.post(path + '/start', headers=other_headers, json={}), 404, 'not_found')
+        jobs = app.state.commerce.service_orders
+        assert await jobs.tick()
+        assert (await c.get(path)).json()['stage'] == 'polling'
+        assert await jobs.tick()
+        result = (await c.get(path)).json()
+        assert result['stage'] == 'ready' and result['lyrics'] is None
+        assert result['available_until'] - jobs.store.now() <= 72 * 3600
+        file_path = '/api/v1/account/works/' + result['work_id'] + '/download'
+        reply = await c.get(file_path)
+        assert reply.status_code == 200 and reply.headers['content-type'] == 'audio/mpeg'
+        assert reply.content == (await c.get(file_path)).content
+        error(await other.get(file_path), 404, 'not_found')
+        assert not await jobs.tick()
+
+
+async def test_unknown_provider_submission_is_not_replayed(tmp_path):
+    app = await make_preview(tmp_path, upload_enabled=True)
+    async with client(app) as c:
+        _, headers = await login(c, app, 'empty@example.test')
+        path, _ = await purchase(c, headers)
+        jobs = app.state.commerce.service_orders
+        calls = 0
+
+        async def submit(*args):
+            nonlocal calls
+            calls += 1
+            raise TimeoutError
+
+        jobs.provider.submit = submit
+        assert await jobs.tick()
+        assert (await c.get(path)).json()['stage'] == 'held'
+        assert (await c.post(path + '/start', headers=headers, json={})).status_code == 202
+        assert not await jobs.tick()
+        assert calls == 1
+
+
+@pytest.mark.parametrize('mode,amount', [('direct', 29900), ('upsell', 14900)])
+async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount):
+    from test_web_postcard_upload import action, prepared, status, trial, rights
+
+    app = await make_preview(tmp_path, upload_enabled=True, provider_mock=True)
+    async with client(app) as c:
+        owner, headers = await login(c, app, 'empty@example.test')
+        await positive_terms(c, headers)
+        await personal_data(c, headers)
+        photo = await prepared(c, headers)
+        params = {}
+        if mode == 'upsell':
+            await trial(c, headers)
+            assert (await action(c, headers, photo)).status_code == 202
+            assert await app.state.postcard_worker.tick()
+            params['source_work'] = (await status(c, photo))['work_id']
+        available = await rights(app, owner)
+        response = await c.post(ROOT, headers=headers, json={
+            'idempotency_key':str(uuid4()), 'product': 'musical_' + mode, 'offer': mode, 'voice':'mixed',
+            'occasion':'Поздравление', 'details':'Герой синтетического теста', **params,
+        })
+        assert response.status_code == 200, response.text
+        path = ROOT + '/' + response.json()['id']
+
+        async def checkout():
+            first = await c.post(path + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())})
+            assert first.status_code == 200, first.text
+            order = first.json()['checkout']
+            assert order['amount_kopecks'] == amount
+            assert (await simulate(c, headers, order)).json()['state'] == 'paid'
+            returned = await c.get(ROOT + '/checkout/' + order['id'])
+            assert returned.json()['id'] == response.json()['id']
+
+        if mode == 'direct':
+            error(await c.post(path + '/media', headers=headers, json={'source_draft':photo['id']}),
+                  409, 'payment_required')
+            await checkout()
+            attach = await c.post(path + '/media', headers=headers, json={'source_draft':photo['id']})
+            assert attach.status_code == 200, attach.text
+        lyric = await c.post(path + '/lyrics', headers=headers, json={})
+        assert lyric.status_code == 200, lyric.text
+        approved = await c.post(path + '/approve', headers=headers, json={'lyrics':lyric.json()['lyrics']})
+        assert approved.status_code == 200, approved.text
+        if mode == 'upsell':
+            await checkout()
+        queued = await c.post(path + '/start', headers=headers, json={})
+        assert queued.status_code == 202, queued.text
+        jobs = app.state.commerce.service_orders
+        assert await jobs.tick() and await jobs.tick()
+        result = (await c.get(path)).json()
+        assert result['stage'] == 'ready', result
+        file = await c.get('/api/v1/account/works/' + result['work_id'] + '/download')
+        assert file.status_code == 200 and file.headers['content-type'] == 'video/mp4'
+        assert file.content[4:8] == b'ftyp' and await rights(app, owner) == available

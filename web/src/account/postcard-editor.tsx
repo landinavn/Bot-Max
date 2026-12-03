@@ -173,6 +173,10 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct }: 
         {draft.state === "ready" && draft.work_id && <>
           <DataQuery load={loadWork}>{work => <WorkList api={api} works={[work]} />}</DataQuery>
           <a className="text-link" href="/account/works" onClick={navigate("/account/works")}>Открыть «Мои работы»</a>
+          {draft.product === "postcard" && <a className="text-link"
+            href={"/account?test=postcard&service=musical_upsell&work=" + encodeURIComponent(draft.work_id)}>
+            Добавить персональную песню
+          </a>}
         </>}
         {(draft.state === "draft" || draft.state === "queued") &&
           <button className="text-link" disabled={!!busy} onClick={() => run("Отменяем черновик…", async () => {

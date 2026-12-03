@@ -103,7 +103,7 @@ async def payment_scope(directory, witness_path, key, *, clock, sales_open, exis
 
 async def make_preview(directory: Path, *, account_data_enabled=True, commerce_enabled=True, generation_enabled=True,
                        clock=time.time, upload_enabled=False, sales_open=True, witness_path=None, webhook_request=None,
-                       provider_mock=False, ai_transport=None, s3_fault=None, origin=TEST_ORIGIN, operators=None, payment_emulator=True):
+                       admin_accounts=(), provider_mock=False, ai_transport=None, s3_fault=None, origin=TEST_ORIGIN, operators=None, payment_emulator=True):
     if not payment_emulator and sales_open:
         raise ValueError('Closed pilot requires paused checkout')
     directory = directory.resolve(strict=True)
@@ -208,6 +208,14 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
             commerce.postcards.editor_provider = MockOpenAI(transport, commerce.postcards.renderer.cpu)
         worker = PostcardWorker(Editor(commerce, directory, private_media=media), directory)
 
+    if upload_enabled and commerce is not None:
+        from web_api.commerce.service_orders import ServiceOrders, SyntheticSongProvider
+
+        commerce.service_orders = ServiceOrders(commerce, SyntheticSongProvider(fixtures / 'test-tone.mp3'))
+        commerce.service_orders.editor = worker.editor
+        await commerce.service_orders.install()
+        account_data.service_orders = commerce.service_orders
+
     mail = FakeEmailSender()
     settings = APISettings(database=path, secret=token_bytes(32), environment="test",
                            origin=origin, secure_cookies=False, max_linking_enabled=True,
@@ -216,6 +224,7 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
                            web_commerce_enabled=commerce is not None,
                            web_postcard_generation_enabled=commerce is not None and generation_enabled,
                            web_postcard_upload_enabled=upload_enabled, web_postcard_provider_mock=provider_mock,
+                           admin_accounts=admin_accounts,
                            web_prodamus_enabled=scope is not None, payment_receipt_enforcement=scope is not None)
     auth_settings = AuthSettings(secret=settings.secret, environment="test", resend_interval=5)
     app = create_app(settings, sender=mail, auth_settings=auth_settings,
@@ -261,7 +270,7 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         return {"status": "ok"}
 
     if commerce is not None and payment_emulator:
-        @app.post("/__account-test/payments/{identifier}", include_in_schema=False, response_model=CheckoutView)
+        @app.post("/__account-test/payments/{identifier}", include_in_schema=False, response_model=CheckoutView | dict[str, str])
         async def fixture_payment(identifier: UUIDText, body: PaymentFixture, request: Request):
             account = await current_account(request)
             mutation(request, request.cookies.get(settings.session_cookie))
@@ -281,7 +290,9 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
                 raise APIError(503, 'payment_response_unknown')
             if body.scenario == 'lost_response':
                 raise APIError(503, 'payment_response_unknown')
-            return await checkout_view(view, payment)
+            if view.intent.order.product == 'postcards':
+                return await checkout_view(view, payment)
+            return {'state': await payment.display(view)}
 
     return app
 
@@ -314,7 +325,7 @@ async def serve(directory, *, upload_enabled, provider_mock, sales_open, witness
             server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=api_port, access_log=False,
                                                    proxy_headers=False))
             if upload_enabled:
-                async with app.state.postcard_worker.running():
+                async with app.state.postcard_worker.running(), app.state.commerce.service_orders.running():
                     await server.serve()
             else:
                 await server.serve()

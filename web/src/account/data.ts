@@ -32,6 +32,7 @@ export interface Work {
   kind: "image" | "audio" | "video";
   created_at: string | null;
   content_available: boolean;
+  available_until?: number | null;
 }
 export const unitLabels = {
   image_credit: "Общие генерации изображений", photo_frame: "Кадры нейрофотосессии",
@@ -51,6 +52,7 @@ export interface Right {
   state: "available" | "held" | "expired" | "exhausted" | "needs_review" | "reference_only";
 }
 export interface Entitlements {
+  shared_images?: number | null;
   rights: Right[];
   max_reference: { rights: Right[]; trial_granted: boolean } | null;
 }

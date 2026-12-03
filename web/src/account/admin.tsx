@@ -1,0 +1,70 @@
+import { useState } from "react";
+import type { AccountApi } from "./api.ts";
+import { errorMessage } from "./api.ts";
+import { Notice } from "./panels.tsx";
+
+type Report = {
+  max_users: number;
+  web_accounts: number;
+  linked: number;
+  sales: { channel: string; product: string; sales: number; buyers: number; amount_kopecks: number }[];
+  service_jobs: { product: string; stage: string; count: number }[];
+};
+
+const labels: Record<string, string> = {
+  credits: "Генерации изображений", postcards: "Пакеты открыток", photo: "Нейрофотосессии",
+  audio: "Песни", musical: "Музыкальные открытки", cartoon: "Мульт-открытки", animation: "Оживление фото",
+  ded_moroz: "Дед Мороз", song_short: "Короткие песни", song_full: "Песни в подарок",
+  musical_direct: "Самостоятельные музыкальные открытки", musical_upsell: "Песни к готовым открыткам",
+};
+const stages: Record<string, string> = {
+  review: "Подготовка текста", checkout: "Оформление", queued: "В очереди", submitting: "Отправка провайдеру",
+  polling: "Проверка результата", held: "Требуется сверка", ready: "Готово", failed: "Ошибка провайдера",
+};
+const money = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
+
+export function AdminReport({ api }: { api: AccountApi }) {
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [data, setData] = useState<Report>();
+  const [query, setQuery] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function load() {
+    setBusy(true); setData(undefined); setError("");
+    try {
+      const current = start && end ? new URLSearchParams({
+        start: String(Date.parse(start + "T00:00:00+03:00") / 1000),
+        end: String(Date.parse(end + "T00:00:00+03:00") / 1000 + 86400),
+      }).toString() : "";
+      setData(await api.adminGet<Report>(current));
+      setQuery(current);
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  }
+  return <section className="account-card account-stack">
+    <h2>Продажи и заказы</h2>
+    <form className="account-form" onSubmit={event => { event.preventDefault(); void load(); }}>
+      <label className="account-field">С<input type="date" value={start} onChange={event => setStart(event.target.value)} /></label>
+      <label className="account-field">По<input type="date" value={end} min={start || undefined} onChange={event => setEnd(event.target.value)} /></label>
+      <button className="button" disabled={busy || Boolean(start) !== Boolean(end)}>Показать отчёт</button>
+    </form>
+    {error && <p role="alert" className="account-error">{error}</p>}
+    {data && <>
+      <p>Пользователи MAX — {data.max_users}. Аккаунты Web — {data.web_accounts}. Привязано — {data.linked}.</p>
+      <h3>Подтверждённые продажи</h3>
+      {data.sales.length ? <ul>
+        {data.sales.map(row => <li key={row.channel + row.product}>
+          {row.channel === "max" ? "MAX" : "Web"} · {labels[row.product] ?? row.product} · {row.sales} продаж · {money.format(row.amount_kopecks / 100)}
+        </li>)}
+      </ul> : <Notice>За этот период подтверждённых продаж нет.</Notice>}
+      <a className="text-link" href={"/api/v1/admin/commerce.csv" + (query ? "?" + query : "")} download>Скачать CSV</a>
+      {data.service_jobs.length > 0 && <>
+        <h3>Состояние Web-заказов</h3>
+        <ul>{data.service_jobs.map(row => <li key={row.product + row.stage}>
+          {labels[row.product] ?? row.product} · {stages[row.stage] ?? row.stage} · {row.count}
+        </li>)}</ul>
+      </>}
+    </>}
+  </section>;
+}

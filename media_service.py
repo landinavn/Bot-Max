@@ -134,6 +134,25 @@ async def merge_video_and_audio(video_url: str, audio_url: str) -> str:
         await asyncio.to_thread(client.close)
 
 
+async def render_musical_files(image: Path, audio: Path, target: Path, *, binary=None) -> float:
+    """Encode the existing still-image musical card from already verified local files."""
+    binary = binary or shutil.which('ffmpeg')
+    if not binary:
+        raise MediaServiceError('Для музыкальной открытки установите ffmpeg.')
+    duration = await audio_duration(audio)
+    logger.info('Кодирую музыкальную открытку в MP4, длительность %.2f секунд.', duration)
+    # Масштабируем картинку один раз и повторяем готовый кадр на всю песню.
+    await run_media_process(binary, '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
+        '-y', '-framerate', '25', '-i', str(image), '-i', str(audio),
+        '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage',
+        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,tpad=stop_mode=clone:stop=-1', '-c:a', 'aac', '-b:a', '192k',
+        '-pix_fmt', 'yuv420p', '-t', f'{duration:.6f}', '-shortest', '-movflags', '+faststart',
+        '-map_metadata', '-1', '-map_chapters', '-1', str(target), timeout=600)
+    if not target.is_file() or not target.stat().st_size:
+        raise MediaServiceError('ffmpeg не создал музыкальную открытку.')
+    return duration
+
+
 async def create_musical_video(image_url: str, audio_url: str, *, animated_video_url: str | None = None) -> str:
     """Статичная картинка или готовая анимация и полная песня в MP4."""
     if animated_video_url is not None:
@@ -150,17 +169,7 @@ async def create_musical_video(image_url: str, audio_url: str, *, animated_video
             async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
                 await _download(http, image_url, image, 32 * 1024 * 1024)
                 await _download(http, audio_url, audio, 32 * 1024 * 1024)
-            duration = await audio_duration(audio)
-            logger.info('Кодирую музыкальную открытку в MP4, длительность %.2f секунд.', duration)
-            # Масштабируем картинку один раз и повторяем готовый кадр на всю песню.
-            await run_media_process(binary, '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-                '-y', '-framerate', '25', '-i', str(image), '-i', str(audio),
-                '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage',
-                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,tpad=stop_mode=clone:stop=-1', '-c:a', 'aac', '-b:a', '192k',
-                '-pix_fmt', 'yuv420p', '-t', f'{duration:.6f}', '-shortest', '-movflags', '+faststart',
-                '-map_metadata', '-1', '-map_chapters', '-1', str(target), timeout=600)
-            if not target.is_file() or not target.stat().st_size:
-                raise MediaServiceError('ffmpeg не создал музыкальную открытку.')
+            duration = await render_musical_files(image, audio, target, binary=binary)
             logger.info('Загружаю музыкальную открытку в Object Storage.')
             result = await asyncio.to_thread(_upload_video, client, settings, target)
             logger.info('Музыкальная открытка готова, длительность %.2f секунд.', duration)

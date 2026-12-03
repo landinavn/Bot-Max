@@ -1,5 +1,6 @@
 """Authorized projections over an explicitly provided synthetic snapshot."""
 from contextlib import asynccontextmanager
+import time
 from uuid import UUID
 
 from accounts.models import account_id
@@ -28,6 +29,9 @@ class SyntheticAccountData:
         self.media = media
         self.private_postcards = None
         self.payment = None
+        self.service_orders = None
+        self.media_clock = time.time
+        self.image_window_seconds = 24 * 3600
         self.ledger = EntitlementService(path)
         self.legacy = LegacyReader(path)
 
@@ -89,6 +93,19 @@ class SyntheticAccountData:
                             'result_hash': binding['result_hash'], 'result_size': binding['result_size'],
                             'private_provider': binding.get('private_provider', 0),
                             'input_ref': binding['material_id']}
+                    if binding.get('editor') and binding['ready_at'] is not None:
+                        item['download_deadline'] = binding['ready_at'] + self.image_window_seconds
+            if owned and order['source'] == 'web_service_drafts':
+                binding = await one(db, """SELECT d.*,r.state AS credit_state FROM web_service_drafts d
+                    JOIN entitlement_reservations r ON r.id=d.reservation AND r.account_id=d.owner
+                    WHERE d.owner=? AND d.id=? AND d.stage='ready'""", (owner, order['source_ref']))
+                owned = bool(binding and binding['credit_state'] == 'committed'
+                             and (binding['work'], binding['asset']) == (item['public_id'], item['asset_id']))
+                if owned:
+                    item = {**item, 'operation_id': f"web-service:{binding['id']}",
+                            'result_hash': binding['result_hash'], 'result_size': binding['result_size'],
+                            'download_deadline': binding['ready_at'] + self.service_orders.audio_window,
+                            'service_work': True}
             complete = state in ('ready', 'delivered') or (order['source'] == 'payment_orders' and state == 'paid')
             verified.append((item, (owned, complete)))
         return verified
@@ -120,9 +137,13 @@ class SyntheticAccountData:
             state = 'unavailable'
         return WorkView(id=UUID(item['public_id']), order_id=UUID(item['order_id']), type=item['product'],
                         title=item['title'], kind=item['kind'], state=state,
-                        created_at=item['created_at'], content_available=available)
+                        created_at=item['created_at'], content_available=available, available_until=item.get('download_deadline'))
 
     async def media_metadata(self, owner, item):
+        if 'download_deadline' in item and self.media_clock() >= item['download_deadline']:
+            raise APIError(409, 'material_unavailable')
+        if item.get('service_work') and not await self.service_orders.allowed(owner):
+            raise APIError(409, 'material_unavailable')
         if item.get('private_provider'):
             if self.private_postcards is None:
                 raise APIError(409, 'material_unavailable')
@@ -201,7 +222,16 @@ class SyntheticAccountData:
                               products=['postcards', 'vision-board'] if right.kind == 'image_credit' else ['animation'])
                     for right in legacy_rights if right.table == 'users'
                 ])
-        return EntitlementView(rights=rights, max_reference=max_reference)
+        shared_images = None
+        if allowed is not None:
+            from shared_image_wallet import configured, legacy_open, max_buckets, web_available
+
+            if configured(self.snapshot.path):
+                max_user = allowed['max_user_id']
+                legacy_available = sum((await max_buckets(db, max_user)).values())
+                web_images = await web_available(self.ledger, db, owner, 'postcard')
+                shared_images = max(0, legacy_available + web_images - await legacy_open(db, max_user))
+        return EntitlementView(rights=rights, max_reference=max_reference, shared_images=shared_images)
 
     async def overview(self, owner):
         async with self.snapshot.read(account_id(owner)) as (db, native):

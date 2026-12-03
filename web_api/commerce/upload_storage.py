@@ -69,9 +69,10 @@ async def thread_call(function, *args, **kwargs):
         raise
 
 
-def save_private(media, identifier, owner, order, operation, data, now, *, retry=False):
+def save_private(media, identifier, owner, order, operation, data, now, *, retry=False, kind="image"):
     if not _HEX.fullmatch(identifier):
         raise ValueError('Expected a server-generated media identifier.')
+    mime = {'image': 'image/webp', 'audio': 'audio/mpeg', 'video': 'video/mp4'}[kind]
     root = media.directory
     filename = root / identifier
     digest = hashlib.sha256(data).hexdigest()
@@ -95,7 +96,7 @@ def save_private(media, identifier, owner, order, operation, data, now, *, retry
         os.close(fd)
     with registry_connection(media.registry.path, write=True) as db:
         expected = (identifier, 'TEST-private', identifier, 'account', owner, order,
-                    operation, digest, len(data), 'image/webp', 'ready')
+                    operation, digest, len(data), mime, 'ready')
         current = db.execute('SELECT * FROM media_objects WHERE id=?', (identifier,)).fetchone()
         if current is None:
             db.execute('INSERT INTO media_objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (*expected, now, 'order'))

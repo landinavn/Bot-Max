@@ -34,6 +34,9 @@ function WorkTile({ work, onOpen }: { work: Work; onOpen: (work: Work) => void }
       <small>{workTypes[work.type]}</small>
       <h3>{work.title}</h3>
       <Status>{workStates[work.state]}</Status>
+      {work.content_available && work.available_until && <small>
+        Скачать до {new Date(work.available_until * 1000).toLocaleString("ru-RU")}
+      </small>}
       <button className="text-link" onClick={() => onOpen(work)} aria-label={`Открыть работу «${work.title}»`}>Открыть</button>
     </div>
   </article>;
@@ -156,8 +159,13 @@ function RightsGrid({ rights }: { rights: Right[] }) {
 export function Grants({ entitlements, showMax = false }: { entitlements: Entitlements; showMax?: boolean }) {
   const { rights, max_reference: max } = entitlements;
   return <>
+    {entitlements.shared_images != null && <section className="account-card account-grant">
+      <h3>Общий доступный остаток MAX и Web</h3>
+      <strong>{entitlements.shared_images}</strong>
+      <small>Генерации открыток и карт желаний</small>
+    </section>}
     <RightsGrid rights={rights} />
-    {showMax && max && <section className="account-stack" aria-label="Справка по правам MAX">
+    {showMax && max && entitlements.shared_images == null && <section className="account-stack" aria-label="Справка по правам MAX">
       <h2>MAX · справочно</h2>
       <Notice>Права MAX показаны отдельно. Бесплатное право {max.trial_granted ? "выдавалось" : "не выдавалось"}.</Notice>
       <RightsGrid rights={max.rights} />

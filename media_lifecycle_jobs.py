@@ -176,6 +176,8 @@ def main():
     parser.add_argument('--pid', type=int, required=True)
     parser.add_argument('--approval', type=Path)
     parser.add_argument('--studio', type=Path)
+    parser.add_argument('--web-db', type=Path)
+    parser.add_argument('--web-media-registry', type=Path)
     parser.add_argument('--limit', type=int, default=8)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
@@ -184,12 +186,18 @@ def main():
     try:
         if args.apply and (os.environ.get(APPLY) != 'true' or args.approval is None):
             raise RetentionError('Permanent media deletion is disabled')
+        if (args.web_db is None) != (args.web_media_registry is None):
+            raise RetentionError('Web dependencies require both the orders and media registry databases')
         ledger = ManagedLedger(os.environ[STATE])
         with _lock(exclusive=True), ExitStack() as stack:
             if args.apply:
                 ledger.verify_checkpoint()
             now = int(time.time())
             live = current_fsm(args.fsm, args.pid)
+            if args.web_db is not None:
+                from media_lifecycle_web import pending_web_refs
+
+                live.update(pending_web_refs(args.web_db, args.web_media_registry, now=now))
             proof = load_approval(args.approval, now=now) if args.approval else None
             stores = backends(Config.from_env(), proof, stack, args.studio) if args.apply else {}
             with ledger._connection() as db:

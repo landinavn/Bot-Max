@@ -1,0 +1,123 @@
+import subprocess
+from types import SimpleNamespace
+from uuid import uuid4
+
+import aiosqlite
+import pytest
+
+import database
+from accounts import AccountRepository
+from accounts.migrations import migrate
+from payment_receipts.ed25519 import public_pin
+from payment_receipts.guard import install_target_guard
+from payment_receipts.live import LiveSettlement
+from payment_receipts.split import Endpoint, SplitPayment, Writer, signer_action, writer_action
+from payment_receipts.witness import IndependentWitness
+from prodamus import ProdamusPayments, sign_payload
+from web_api.commerce.core_checkout import CoreCheckout
+from web_payment_checkout import ProdamusPayform
+
+
+class LocalPayformReply:
+    def __init__(self):
+        self.requests = []
+
+    async def content(self, size):
+        assert size == 4096
+        yield b'https://fixture.payform.ru/pay/synthetic'
+
+    def session(self, *, timeout, trust_env):
+        assert timeout.total == 30 and trust_env is False
+
+        class Session:
+            async def __aenter__(inner):
+                return inner
+
+            async def __aexit__(inner, *args):
+                pass
+
+            def get(inner, url, *, allow_redirects):
+                assert allow_redirects is False
+                self.requests.append(url)
+                from contextlib import asynccontextmanager
+
+                @asynccontextmanager
+                async def reply():
+                    yield SimpleNamespace(status=200, content=SimpleNamespace(iter_chunked=self.content))
+                return reply()
+
+        return Session()
+
+
+async def test_production_shape_uses_common_form_signature_receipt_and_distinct_grants(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(prodamus_domain='fixture.payform.ru', prodamus_secret_key='synthetic-form-key',
+                          prodamus_return_url='https://max.ru/example_bot',
+                          prodamus_webhook_url='https://app.wish-bot.ru/prodamus/webhook', bot_link='https://max.ru/example_bot')
+    payments = ProdamusPayments(cfg)
+    payform = LocalPayformReply()
+    witness = IndependentWitness.provision(tmp_path / 'witness', {})
+    private, public = tmp_path / 'sign.key', tmp_path / 'verify.pub'
+    subprocess.run(['/usr/bin/openssl','genpkey','-algorithm','ED25519','-out',str(private)], check=True)
+    subprocess.run(['/usr/bin/openssl','pkey','-in',str(private),'-pubout','-out',str(public)], check=True)
+    private.chmod(0o600)
+    max_db, web_db = tmp_path / 'bot.sqlite3', tmp_path / 'accounts.sqlite3'
+    for path in (max_db, web_db):
+        path.touch(mode=0o600)
+    await database.init_db(database_path=max_db)
+    await migrate(web_db)
+    owner = (await AccountRepository(web_db).create_account()).id
+    assert owner
+    profile = SplitPayment(public, public_pin(public), 10001, Endpoint(tmp_path/'signer',10001),
+                           Writer(max_db, Endpoint(tmp_path/'max',10002)), Writer(web_db, Endpoint(tmp_path/'web',10003)))
+    # This unit test exercises actual Ed25519 permits in-process. OS identity isolation
+    # remains a property of the separately tested Unix-socket pilot.
+    monkeypatch.setattr(SplitPayment, 'verify_target', lambda self, audience: None)
+    root = tmp_path / 'registry'
+    root.mkdir(mode=0o700)
+    scope = LiveSettlement(root, payments, witness, profile, issue_enabled=True,
+                           transport=ProdamusPayform(payments, session=payform.session))
+    identifier = scope.registry.provision()
+    await scope.web.store.install()
+    for audience, path in scope.target_paths.items():
+        async with aiosqlite.connect(path) as db:
+            await db.execute('CREATE TABLE live_payment_scope(identity TEXT PRIMARY KEY NOT NULL) STRICT')
+            await db.execute('INSERT INTO live_payment_scope VALUES (?)', (identifier,))
+            await install_target_guard(db, identifier, audience, public, profile.public_pin)
+            await db.commit()
+    signer = signer_action(scope.registry, private, scope.form.merchant_id)
+
+    async def sign(self, reference, audience, operation, receipt, order_num, binding):
+        return await signer(dict(merchant=reference.merchant_id, reference=reference.provider_payment_id,
+                                 audience=audience, operation=operation, receipt=receipt, order_num=order_num, binding=binding))
+
+    async def apply(self, audience, payload):
+        return await writer_action(self, audience, live_hostname=scope.form.hostname)(payload)
+
+    monkeypatch.setattr(SplitPayment, 'sign', sign)
+    monkeypatch.setattr(SplitPayment, 'apply', apply)
+
+    cmd = str(uuid4())
+    checkout = await scope.web.create(owner, package='three', command=cmd)
+    assert checkout == await scope.web.create(owner, package='three', command=cmd)
+    assert len(payform.requests) == 1
+    outgoing = payform.requests[0]
+    assert outgoing.host == 'fixture.payform.ru'
+    assert outgoing.query['urlNotification'] == cfg.prodamus_webhook_url
+    assert outgoing.query['urlReturn'].startswith('https://app.wish-bot.ru/account?checkout=web-')
+    assert checkout.intent.order.offer_version.startswith('WEB-')
+    projection = CoreCheckout(scope, web_db)
+    assert projection.link_token(checkout) is None
+    with pytest.raises(ValueError):
+        projection.fixture_notice(checkout)
+    receipt = {'order_num':checkout.intent.order.order_num, 'order_id':'fixture-01',
+               'payment_status':'success','sum':'199.00',
+               'products':[{'name':checkout.intent.order.product_name,'price':'199.00','quantity':'1'}]}
+    assert (await scope.receive(receipt, 'invalid')).outcome == 'rejected'
+    assert not await scope.ledger.get_available(owner, 'image_credit', 'postcard')
+    receipt_signature = sign_payload(receipt, cfg.prodamus_secret_key)
+    await scope.receive(receipt, receipt_signature)
+    await scope.receive(receipt, receipt_signature)
+    assert await scope.registry.order_state(receipt['order_num']) == 'settled'
+    async with aiosqlite.connect(web_db) as db:
+        assert await (await db.execute('SELECT source FROM entitlement_events')).fetchall() == [('payment.prodamus',)]
+    assert await scope.ledger.get_available(owner, 'image_credit', 'postcard') == 3

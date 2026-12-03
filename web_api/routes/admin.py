@@ -1,0 +1,122 @@
+"""Allowlisted commercial reporting over the existing payment and order ledgers."""
+
+import csv
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from io import StringIO
+from typing import Annotated
+
+from fastapi import APIRouter, Query, Request
+from starlette.responses import Response
+
+from accounts.storage import connect
+from entitlements.repository import rows
+from payment_identity_store import MAX_TABLES
+from web_api.dependencies import current_account
+from web_api.security import APIError
+
+
+router = APIRouter(prefix='/api/v1/admin', tags=['Commercial reporting'])
+PERIODS = 31 * 86400
+
+
+async def administrator(request):
+    account = await current_account(request, query_keys={'start', 'end'})
+    if account.id not in request.app.state.settings.admin_accounts:
+        raise APIError(404, 'not_found')
+    return request.app.state.commerce.payment.scope
+
+
+@asynccontextmanager
+async def read(path):
+    async with connect(path, 3, readonly=True) as db:
+        await db.execute('BEGIN')
+        yield db
+
+
+async def snapshot(scope, start, end):
+    await scope._verify_scope()
+    amounts = defaultdict(lambda: {'sales': 0, 'amount_kopecks': 0, 'buyers': set()})
+    paid_max = set()
+
+    def add(channel, product, owner, amount):
+        entry = amounts[channel, product]
+        entry['sales'] += 1
+        entry['amount_kopecks'] += amount
+        entry['buyers'].add(owner)
+
+    async with read(scope.max_path) as db:
+        for table, product in MAX_TABLES.items():
+            items = await rows(db, f"""SELECT provider_payment_id,amount_kopecks,user_id
+                FROM {table} WHERE status IN ('paid','manual','completed') AND provider_payment_id IS NOT NULL
+                  AND CAST(strftime('%s',paid_at) AS INTEGER)>=? AND CAST(strftime('%s',paid_at) AS INTEGER)<?
+                ORDER BY provider_payment_id LIMIT 50001""", (start,end))
+            if len(items) > 50000:
+                raise APIError(422, 'report_period_too_large')
+            for item in items:
+                receipt = item['provider_payment_id']
+                if receipt in paid_max or not isinstance(item['amount_kopecks'], int) or item['amount_kopecks'] <= 0:
+                    raise APIError(409, 'report_reconciliation_required')
+                paid_max.add(receipt)
+                add('max', product, item['user_id'], item['amount_kopecks'])
+        registered_max = (await rows(db, 'SELECT COUNT(*) AS count FROM users'))[0]['count']
+
+    settled = await scope.registry._run(lambda db, _: [tuple(item) for item in db.execute(
+        """SELECT order_num,receipt,product FROM receipts WHERE channel='web' AND state='settled'
+           AND received_at>=? AND received_at<? ORDER BY receipt LIMIT 50001""", (start, end),
+    )])
+    if len(settled) > 50000:
+        raise APIError(422, 'report_period_too_large')
+
+    async with read(scope.rights_path) as db:
+        registered_web = (await rows(db, 'SELECT COUNT(*) AS count FROM accounts'))[0]['count']
+        linked = (await rows(db, """SELECT COUNT(*) AS count FROM account_identities
+            WHERE provider='max' AND verified_at IS NOT NULL"""))[0]['count']
+        for order, receipt, product in settled:
+            saved = await rows(db, 'SELECT owner,amount_kopecks,product FROM web_payment_orders WHERE order_num=?',
+                               (order,))
+            if receipt in paid_max or len(saved) != 1 or saved[0]['product'] != product:
+                raise APIError(409, 'report_reconciliation_required')
+            add('web', product, saved[0]['owner'], saved[0]['amount_kopecks'])
+        jobs = await rows(db, '''SELECT product,stage,COUNT(*) AS count FROM web_service_drafts
+            GROUP BY product,stage ORDER BY product,stage''')
+    return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
+            'web_accounts': registered_web, 'linked': linked, 'service_jobs': jobs,
+            'sales': [dict(channel=channel, product=product, sales=data['sales'],
+                           amount_kopecks=data['amount_kopecks'], buyers=len(data['buyers']))
+                      for (channel, product), data in sorted(amounts.items())]}
+
+
+def period(scope, start, end):
+    if start is None and end is None:
+        now = datetime.fromtimestamp(scope.clock(), ZoneInfo('Europe/Moscow'))
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return int(midnight.timestamp()), int((midnight + timedelta(days=1)).timestamp())
+    if start is None or end is None or not 0 < end - start <= PERIODS:
+        raise APIError(422, 'invalid_report_period')
+    return start, end
+
+
+Epoch = Annotated[int | None, Query(ge=0, le=4102444800)]
+
+
+@router.get('/commerce')
+async def overview(request: Request, start: Epoch = None, end: Epoch = None):
+    scope = await administrator(request)
+    return await snapshot(scope, *period(scope, start, end))
+
+
+@router.get('/commerce.csv')
+async def export(request: Request, start: Epoch = None, end: Epoch = None):
+    scope = await administrator(request)
+    report = await snapshot(scope, *period(scope, start, end))
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=('channel', 'product', 'sales', 'amount_kopecks', 'buyers'))
+    writer.writeheader()
+    for entry in report['sales']:
+        # Product values come from the trusted catalog or fixed legacy table map.
+        writer.writerow(entry)
+    return Response(content=output.getvalue(), media_type='text/csv',
+                    headers={'Content-Disposition': 'attachment; filename="botmax-sales.csv"'})

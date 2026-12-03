@@ -52,7 +52,7 @@ class CheckoutView(StrictSchema):
     package: Package
     state: Literal['pending', 'confirmed', 'paid', 'declined', 'cancelled', 'expired', 'link_unknown', 'late_confirmed', 'reconciliation_required']
     expires_at: int
-    payment_flow: Literal['prodamus_mock'] = 'prodamus_mock'
+    payment_flow: Literal['prodamus_mock', 'prodamus'] = 'prodamus_mock'
     payment_url: str | None
     draft_id: UUIDText | None
     draft_product: Literal['postcard', 'vision_board'] | None
@@ -118,6 +118,7 @@ async def checkout_view(view, payment):
     order = intent.order
     draft = await payment.image_draft(order)
     return {'id': order.order_num[4:], 'draft_id': draft['id'] if draft else None,
+            'payment_flow': 'prodamus_mock' if payment.synthetic else 'prodamus',
             'draft_product': draft['product'] if draft else None, 'state': state, 'expires_at': intent.deadline,
             'package': {'code': order.sku.rsplit('-', 1)[-1], 'version': order.offer_version,
                         'credits': intent.credits, 'amount_kopecks': order.amount_kopecks, 'currency': order.currency},

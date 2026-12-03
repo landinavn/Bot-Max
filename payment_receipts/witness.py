@@ -215,12 +215,13 @@ def _registry_hash(db):
 
 
 class MandatoryRegistry(ReceiptRegistry):
-    def __init__(self, root, witness, *, clock, checkout_path, split=None):
+    def __init__(self, root, witness, *, clock, checkout_path, split=None, grant_source="synthetic"):
         super().__init__(root, clock=clock)
         self.root = root
         self.witness = witness
         self.checkout_path = checkout_path
         self.split = split
+        self.grant_source = grant_source
 
     def provision(self):
         identity = super().provision()
@@ -274,14 +275,17 @@ class MandatoryRegistry(ReceiptRegistry):
                 from .settlement import web_grant_event
 
                 path = self.checkout_path
-                verify_private_file(path)
+                if self.split is not None and path == self.split.web.database:
+                    self.split.verify_target('web')
+                else:
+                    verify_private_file(path)
                 with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as checkout:
                     checkout.row_factory = sqlite3.Row
                     row = checkout.execute(CHECKOUT_QUERY + ' WHERE o.order_num=?', (order_num,)).fetchone()
                 if not row:
                     raise PaymentAuthorizationError('Authoritative Web attempt is missing')
                 intent = _intent(row)
-                event, command = web_grant_event(intent.order, intent, job, reference)
+                event, command = web_grant_event(intent.order, intent, job, reference, source=self.grant_source)
                 if (operation != 'entitlement' or receipt != event.external_id
                         or row['binding'] != job['entitlement'] or intent.binding != job['entitlement']
                         or intent.order.snapshot != job['snapshot'] or grant_binding(event, command) != binding):

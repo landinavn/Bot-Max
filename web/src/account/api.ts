@@ -233,6 +233,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       privatePhoto<T>(id, slot, signal, { file, progress }) as Promise<T>,
     editorPreview: (id: string, slot: string, signal: AbortSignal) =>
       privatePhoto<never>(id, slot, signal) as Promise<Blob>,
+    adminGet: <T,>(query: string) => get<T>("/admin/commerce" + (query ? "?" + query : "")),
     commerceGet: <T,>(path: string) => get<T>("/commerce" + path),
     commercePost: <T,>(path: string, body: object) => post<T>("/commerce" + path, body),
     fixturePayment: <T,>(id: string, token: string, scenario: string) =>

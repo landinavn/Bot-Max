@@ -1,0 +1,483 @@
+"""Durable service drafts and resumable audio generation for the cabinet."""
+
+import asyncio
+from contextlib import asynccontextmanager
+import fcntl
+import os
+from hashlib import sha256
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from audio_service import validate_song_arguments
+import black_friday as friday
+from commercial_catalog import service_offers
+from entitlements import VerifiedOutcome
+from entitlements.errors import InsufficientRights
+from media_lifecycle_runtime import fenced
+from media_scratch import temporary_media
+from media_service import render_musical_files
+from personal_song import build_request, validate_lyrics
+from privacy.models import Actor, Permission, Scope
+from song_review import VOICES
+from web_api.security import APIError
+from web_payment_checkout import CheckoutConflict, MUSIC_OFFERS
+
+from .store import one, index_order, timestamp
+from .upload_storage import read_checked, regular, save_private, thread_call
+
+
+SONGS = {'song_short': 'fun', 'song_full': 'gift'}
+MUSICAL = {'musical_direct': 'direct', 'musical_upsell': 'upsell'}
+SCHEMA = """CREATE TABLE IF NOT EXISTS web_service_drafts (
+    id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL REFERENCES accounts(id),
+    command TEXT NOT NULL, product TEXT NOT NULL, offer TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('review','checkout','queued','submitting','polling','held','ready','failed')),
+    details TEXT NOT NULL, occasion TEXT NOT NULL, style TEXT NOT NULL, voice TEXT NOT NULL,
+    lyrics TEXT, tags TEXT, title TEXT, reservation TEXT, provider_job TEXT,
+    work TEXT NOT NULL, asset TEXT NOT NULL, result_hash TEXT, result_size INTEGER,
+    created INTEGER NOT NULL, updated INTEGER NOT NULL, ready_at INTEGER,
+    UNIQUE(owner,command)
+) STRICT"""
+READY_FOR_DOWNLOAD = 72 * 3600
+
+
+class SongRejected(RuntimeError):
+    """The provider confirmed terminal failure without a usable result."""
+
+
+class ServiceOrders:
+    def __init__(self, commerce, provider, *, audio_window=READY_FOR_DOWNLOAD):
+        if type(audio_window) is not int or audio_window <= 0:
+            raise ValueError('A positive audio access window is required')
+        self.commerce, self.provider = commerce, provider
+        self.store, self.ledger = commerce.store, commerce.data.ledger
+        self.audio_window = audio_window
+        self.editor = None
+
+    async def install(self):
+        async with self.store.write() as db:
+            await db.execute(SCHEMA)
+            columns = {row['name'] for row in await (await db.execute("PRAGMA table_info(web_service_drafts)")).fetchall()}
+            for field in ('source_work', 'source_draft', 'audio_work'):
+                if field not in columns:
+                    await db.execute(f'ALTER TABLE web_service_drafts ADD COLUMN {field} TEXT')
+            await db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS web_service_one_upsell ON web_service_drafts(owner,source_work)
+                              WHERE product='musical_upsell'""")
+
+    async def _read(self, db, owner, identifier):
+        row = await one(db, 'SELECT * FROM web_service_drafts WHERE id=? AND owner=?', (identifier, owner))
+        if not row:
+            raise APIError(404, 'not_found')
+        return row
+
+    async def _order(self, db, owner, identifier):
+        row = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?', (owner, identifier))
+        return row['order_num'] if row else None
+
+    async def allowed(self, owner):
+        privacy = self.commerce.consent
+        return await privacy.backend.run(lambda: all(
+            privacy.service.has_permission(Actor.from_web(owner), permission, Scope())
+            for permission in (Permission.PERSONAL_DATA, Permission.TERMS)
+        ))
+
+    async def _require(self, owner):
+        if not await self.allowed(owner):
+            raise APIError(409, 'consent_required')
+
+    def offers(self):
+        return service_offers(self.store.now(), prefix=self.commerce.payment.scope.web.offer_prefix)
+
+    def public_offers(self):
+        prices = [dict(product=item.product, code=item.code, amount_kopecks=item.amount_kopecks, name=item.name)
+                  for item in self.offers().values() if item.product in SONGS]
+        for mode, offer in MUSIC_OFFERS.items():
+            amount = friday.discount(offer.amount_kopecks) if friday.active(self.store.now()) else offer.amount_kopecks
+            prices.append(dict(product=offer.product, code=mode, amount_kopecks=amount, name=offer.name))
+        return prices
+
+    async def create(self, owner, command, product, offer, details, occasion, style, voice, lyrics=None,
+                     *, source_work=None):
+        await self._require(owner)
+        mode = MUSICAL.get(product)
+        valid_offer = mode == offer if mode else product in SONGS and (product, offer) in self.offers()
+        if not valid_offer or voice not in VOICES or (source_work is not None) != (mode == 'upsell'):
+            raise APIError(422, 'invalid_service_offer')
+        if source_work is not None:
+            owned = await self.commerce.data.work(owner, source_work)
+            if owned.type != 'postcards' or owned.kind != 'image':
+                raise APIError(422, 'invalid_service_source')
+        try:
+            _, tags, title = build_request(details, occasion, SONGS.get(product, 'gift'), style or None)
+            tags += ', ' + VOICES[voice][1]
+            validate_song_arguments(lyrics or 'draft', tags, title)
+        except ValueError:
+            raise APIError(422, 'invalid_song') from None
+        now, identifier, work, asset = self.store.now(), str(uuid4()), str(uuid4()), uuid4().hex
+        async with self.store.write() as db:
+            previous = await one(db, 'SELECT * FROM web_service_drafts WHERE owner=? AND command=?', (owner, command))
+            if previous:
+                if tuple(previous[key] for key in ('product', 'offer', 'occasion', 'style', 'voice', 'source_work')) != (
+                    product, offer, occasion, style, voice, source_work
+                ) or previous['details'] not in ('', details):
+                    raise APIError(409, 'idempotency_conflict')
+                return previous['id']
+            if source_work is not None:
+                saved = await one(db, "SELECT id FROM web_service_drafts WHERE owner=? AND source_work=? AND product='musical_upsell'",
+                                  (owner, source_work))
+                if saved:
+                    return saved['id']
+            await db.execute("""INSERT INTO web_service_drafts
+                (id,owner,command,product,offer,stage,details,occasion,style,voice,lyrics,tags,title,work,asset,created,updated)
+                VALUES (?,?,?,?,?,'review',?,?,?,?,?,?,?,?,?,?,?)""",
+                             (identifier, owner, command, product, offer, details, occasion, style, voice,
+                              lyrics, tags, title, work, asset, now, now))
+            if source_work is not None:
+                await db.execute('UPDATE web_service_drafts SET source_work=? WHERE id=?', (source_work, identifier))
+            name = MUSIC_OFFERS[mode].name if mode else self.offers()[(product, offer)].name
+            await index_order(db, owner, identifier, 'web_service_drafts', name, now,
+                              product='musical-postcards' if mode else 'songs')
+        return identifier
+
+    async def draft_lyrics(self, owner, identifier):
+        await self._require(owner)
+        async with self.store.write() as db:
+            row = await self._read(db, owner, identifier)
+            order = await self._order(db, owner, identifier)
+            if row['stage'] != 'review':
+                raise APIError(409, 'draft_locked')
+            if row['lyrics']:
+                return
+        if row['product'] == 'musical_direct' and (
+            not order or await self.commerce.payment.scope.registry.order_state(order) != 'settled'
+        ):
+            raise APIError(409, 'payment_required')
+        async with self.store.write() as db:
+            lyrics = self.provider.review_text(SONGS.get(row['product'], 'gift'))
+            validate_lyrics(lyrics, SONGS.get(row['product'], 'gift'))
+            await db.execute("UPDATE web_service_drafts SET lyrics=?,updated=? WHERE id=? AND stage='review' AND lyrics IS NULL",
+                             (lyrics, self.store.now(), identifier))
+
+    async def approve(self, owner, identifier, lyrics):
+        await self._require(owner)
+        async with self.store.write() as db:
+            row = await self._read(db, owner, identifier)
+            try:
+                validate_song_arguments(lyrics, row['tags'], row['title'])
+                validate_lyrics(lyrics, SONGS.get(row['product'], 'gift'))
+            except ValueError:
+                raise APIError(422, 'invalid_song') from None
+            if row['stage'] != 'review':
+                if row['lyrics'] == lyrics:
+                    return
+                raise APIError(409, 'draft_locked')
+            await db.execute("""UPDATE web_service_drafts SET lyrics=?,stage='checkout',updated=?
+                                WHERE id=? AND owner=?""", (lyrics, self.store.now(), identifier, owner))
+
+    async def attach(self, owner, identifier, source, audio):
+        async with self.store.write() as db:
+            row = await self._read(db, owner, identifier)
+            order = await self._order(db, owner, identifier)
+        await self._require(owner)
+        if row['product'] not in MUSICAL or row['stage'] not in ('review', 'checkout'):
+            raise APIError(409, 'draft_locked')
+        if row['product'] == 'musical_direct' and (
+            order is None or await self.commerce.payment.scope.registry.order_state(order) != 'settled'
+        ):
+            raise APIError(409, 'payment_required')
+        if source:
+            photo = await self.editor.read(owner, source)
+            await self.editor.require(photo)
+            async with self.editor.open_source(photo):
+                pass
+        if audio:
+            owned = await self.commerce.data.work(owner, audio)
+            if owned.kind != 'audio' or not owned.content_available:
+                raise APIError(409, 'material_unavailable')
+        async with self.store.write() as db:
+            result = await db.execute("""UPDATE web_service_drafts
+                SET source_draft=COALESCE(?,source_draft),audio_work=COALESCE(?,audio_work)
+                WHERE id=? AND owner=? AND stage IN ('review','checkout')""",
+                                      (source, audio, identifier, owner))
+            if result.rowcount != 1:
+                raise APIError(409, 'draft_locked')
+
+    async def checkout(self, owner, identifier, command):
+        await self._require(owner)
+        async with self.store.write() as db:
+            row = await self._read(db, owner, identifier)
+            order = await self._order(db, owner, identifier)
+        scope = self.commerce.payment.scope
+        await scope._verify_scope()
+        try:
+            if order:
+                return await scope.web.return_status(owner, order)
+            if row['product'] in MUSICAL:
+                return await scope.web.create_music(owner, mode=MUSICAL[row['product']], command=command, draft=identifier)
+            return await scope.web.create_service(owner, product=row['product'], code=row['offer'],
+                                                  command=command, draft=identifier)
+        except CheckoutConflict:
+            raise APIError(409, 'checkout_unavailable') from None
+
+    async def status(self, owner, identifier):
+        async with self.store.write() as db:
+            row = await self._read(db, owner, identifier)
+            order = await self._order(db, owner, identifier)
+        pay = self.commerce.payment
+        view = await pay.read(owner, order[4:]) if order else None
+        checkout = None
+        if view:
+            state = await pay.display(view)
+            checkout = {'id': order[4:], 'state': state, 'amount_kopecks': view.intent.order.amount_kopecks,
+                        'payment_url': view.payment_link if state == 'pending' else None,
+                        'simulator': pay.link_token(view) if state in ('pending', 'paid') and view.state == 'link_ready' else None}
+        return {'id': row['id'], 'product': row['product'], 'stage': row['stage'], 'lyrics': row['lyrics'],
+                'checkout': checkout, 'source_ready': bool(row['source_draft'] or row['source_work']),
+                'source_work': row['source_work'],
+                'audio_reused': bool(row['audio_work']), 'work_id': row['work'] if row['stage'] == 'ready' else None,
+                'available_until': row['ready_at'] + self.audio_window if row['ready_at'] is not None else None}
+
+    async def latest(self, owner):
+        async with self.store.write() as db:
+            row = await one(db, 'SELECT id FROM web_service_drafts WHERE owner=? ORDER BY created DESC,id DESC LIMIT 1', (owner,))
+        return await self.status(owner, row['id']) if row else None
+
+    async def from_payment(self, owner, identifier):
+        async with self.store.write() as db:
+            row = await one(db, """SELECT d.id FROM web_checkout_drafts c JOIN web_service_drafts d
+                ON c.owner=d.owner AND c.draft_id=d.id WHERE c.owner=? AND c.order_num=?""",
+                            (owner, 'web-' + identifier))
+        if not row:
+            raise APIError(404, 'not_found')
+        return await self.status(owner, row['id'])
+
+    async def start(self, owner, identifier):
+        async with self.store.write() as db:
+            row = await self._read(db, owner, identifier)
+            order = await self._order(db, owner, identifier)
+        await self._require(owner)
+        if not order or await self.commerce.payment.scope.registry.order_state(order) != 'settled':
+            raise APIError(409, 'payment_required')
+        if row['stage'] != 'checkout':
+            return
+        sources = tuple(row[name] for name in ('source_draft', 'source_work', 'audio_work'))
+        if row['product'] in MUSICAL:
+            if not any(sources[:2]):
+                raise APIError(409, 'photo_required')
+            async with self._image_asset(row):
+                pass
+        if row['audio_work']:
+            async with self.commerce.data.open_content(owner, row['audio_work']):
+                pass
+        key = f'web-service:{identifier}'
+        try:
+            async with self.store.write() as db:
+                row = await self._read(db, owner, identifier)
+                if row['stage'] != 'checkout':
+                    return
+                if sources != tuple(row[name] for name in ('source_draft', 'source_work', 'audio_work')):
+                    raise APIError(409, 'draft_changed')
+                musical = row['product'] in MUSICAL
+                if musical and not (row['source_work'] or row['source_draft']):
+                    raise APIError(409, 'photo_required')
+                if row['reservation']:
+                    if row['provider_job'] or row['audio_work']:
+                        await db.execute("UPDATE web_service_drafts SET stage='polling',updated=? WHERE id=?",
+                                         (self.store.now() - 3, identifier))
+                    return
+                payload = dict(kind='musical_order' if musical else 'audio_order', product=row['product'],
+                               quantity=1, order_ref=order,
+                               generation_ref=key)
+                reservation = await self.ledger._reserve_in(db, owner, payload, key + ':reserve')
+                await db.execute("UPDATE web_service_drafts SET stage='queued',reservation=?,updated=? WHERE id=?",
+                                 (reservation.id, self.store.now(), identifier))
+        except InsufficientRights:
+            raise APIError(409, 'payment_required') from None
+
+    @fenced
+    async def tick(self):
+        async with self.store.write() as db:
+            # Progress one attempt at a time. A crash with no provider ID requires reconciliation.
+            row = await one(db, """SELECT * FROM web_service_drafts
+                        WHERE stage='queued' OR (stage='polling' AND updated<=?)
+                        ORDER BY updated,id LIMIT 1""", (self.store.now() - 3,))
+            if row is None:
+                return False
+            owner, identifier = row['owner'], row['id']
+            key = f'web-service:{identifier}'
+            await db.execute("UPDATE web_service_drafts SET updated=? WHERE id=?", (self.store.now(), identifier))
+            if row['stage'] == 'queued':
+                await self.ledger._transition_in(db, owner, row['reservation'], 'submitting', key + ':submit')
+                await db.execute("UPDATE web_service_drafts SET stage='submitting' WHERE id=?", (identifier,))
+        if not await self.allowed(owner):
+            await self._hold(row)
+            return True
+        if row['stage'] == 'queued' and row['audio_work']:
+            async with self.store.write() as db:
+                await db.execute("UPDATE web_service_drafts SET stage='polling',updated=? WHERE id=? AND stage='submitting'",
+                                 (self.store.now() - 3, identifier))
+            return True
+        if row['stage'] == 'queued':
+            try:
+                job = await self.provider.submit(row['lyrics'], row['tags'], row['title'])
+                if not isinstance(job, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,150}', job):
+                    raise ValueError('Invalid provider job')
+            except Exception:
+                await self._hold(row)
+                return True
+            async with self.store.write() as db:
+                await db.execute("UPDATE web_service_drafts SET stage='polling',provider_job=?,updated=? WHERE id=? AND stage='submitting'",
+                                 (job, self.store.now() - 3, identifier))
+            return True
+        try:
+            if row['audio_work']:
+                async with self.commerce.data.open_content(owner, row['audio_work']) as (asset, _):
+                    data = await thread_call(self._read_bytes, asset)
+            else:
+                data = await self.provider.poll(row['provider_job'])
+        except SongRejected:
+            async with self.store.write() as db:
+                current = await self._read(db, owner, identifier)
+                if current['stage'] != 'polling':
+                    return True
+                await self.ledger._transition_in(db, owner, row['reservation'], 'released', key + ':fail',
+                                                 VerifiedOutcome('failed', key))
+                await db.execute("UPDATE web_service_drafts SET stage='failed' WHERE id=? AND stage='polling'", (identifier,))
+            return True
+        if data is not None and await self.allowed(owner):
+            if row['product'] in MUSICAL:
+                try:
+                    data = await self._render_music(row, data)
+                except APIError as exc:
+                    if exc.code != 'material_unavailable':
+                        raise
+                    async with self.store.write() as db:
+                        await db.execute("UPDATE web_service_drafts SET stage='checkout',source_draft=NULL WHERE id=? AND stage='polling'",
+                                         (identifier,))
+                    return True
+            if await self.allowed(owner):
+                await self._publish(row, data)
+            else:
+                await self._hold(row)
+        return True
+
+    async def _hold(self, row):
+        async with self.store.write() as db:
+            await self.ledger._transition_in(db, row['owner'], row['reservation'], 'uncertain', f"web-service:{row['id']}:hold")
+            await db.execute("UPDATE web_service_drafts SET stage='held' WHERE id=?", (row['id'],))
+
+    @staticmethod
+    def _read_bytes(asset):
+        with read_checked(asset.path, asset.version) as file:
+            return file.read(24 * 1024 * 1024 + 1)
+
+    async def _render_music(self, row, data):
+        with temporary_media(prefix='web-music-') as directory:
+            image, audio, target = (Path(directory) / name for name in ('image.webp', 'song.mp3', 'output.mp4'))
+            async with self._image_asset(row) as asset:
+                img = await thread_call(self._read_bytes, asset)
+            if len(data) > 24 * 1024 * 1024 or len(img) > 24 * 1024 * 1024:
+                raise ValueError('Music media exceeds the supported size')
+            await thread_call(image.write_bytes, img)
+            await thread_call(audio.write_bytes, data)
+            await render_musical_files(image, audio, target)
+            if target.stat().st_size > 32 * 1024 * 1024:
+                raise ValueError('Music output exceeds the supported size')
+            return await thread_call(target.read_bytes)
+
+    @asynccontextmanager
+    async def _image_asset(self, row):
+        if row['source_draft']:
+            try:
+                photo = await self.editor.read(row['owner'], row['source_draft'])
+                await self.editor.require(photo)
+                async with self.editor.open_source(photo) as (asset, _):
+                    yield asset
+            except APIError:
+                raise APIError(409, 'material_unavailable') from None
+        elif row['source_work']:
+            async with self.commerce.data.open_content(row['owner'], row['source_work']) as (asset, _):
+                yield asset
+        else:
+            raise APIError(409, 'material_unavailable')
+
+    async def _publish(self, row, data):
+        musical = row['product'] in MUSICAL
+        kind = 'video' if musical else 'audio'
+        if not isinstance(data, bytes) or not 0 < len(data) <= (32 if musical else 24) * 1024 * 1024:
+            raise ValueError('Invalid song result')
+        owner, identifier = row['owner'], row['id']
+        key, now = f'web-service:{identifier}', self.store.now()
+        checksum, size = await thread_call(save_private, self.commerce.data.media, row['asset'], owner, identifier,
+                                           key, data, now, kind=kind, retry=True)
+        async with self.store.write() as db:
+            current = await self._read(db, owner, identifier)
+            if current['stage'] == 'ready':
+                return
+            if current['stage'] != 'polling':
+                raise APIError(409, 'reconciliation_required')
+            await self.ledger._transition_in(db, owner, row['reservation'], 'committed', key + ':commit',
+                                             VerifiedOutcome('success', checksum))
+            await db.execute("""UPDATE web_service_drafts SET stage='ready',result_hash=?,result_size=?,ready_at=?,
+                                details='',lyrics=NULL,tags=NULL,title=NULL,provider_job=NULL WHERE id=?""",
+                             (checksum, size, now, identifier))
+            await db.execute("""INSERT INTO account_data_works VALUES (?,?,?,?,?,?,'ready',?,?,?)""",
+                             (row['work'], owner, identifier, now, 'musical-postcards' if musical else 'songs',
+                              'Музыкальная открытка' if musical else 'Готовая песня', kind, timestamp(now), row['asset']))
+
+    @asynccontextmanager
+    async def running(self):
+        path = self.store.path.with_name('service-worker.lock')
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        task = None
+
+        async def loop():
+            while True:
+                try:
+                    while await self.tick():
+                        pass
+                except (APIError, RuntimeError, OSError):
+                    pass
+                await asyncio.sleep(.8)
+
+        try:
+            if not regular(os.fstat(fd)):
+                raise ValueError('Invalid service worker lock')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            async with self.store.write() as db:
+                rows = await db.execute("SELECT id,owner,reservation FROM web_service_drafts WHERE stage='submitting'")
+                for row in await rows.fetchall():
+                    key = f"web-service:{row['id']}:hold"
+                    await self.ledger._transition_in(db, row['owner'], row['reservation'], 'uncertain', key)
+                    await db.execute("UPDATE web_service_drafts SET stage='held' WHERE id=?", (row['id'],))
+            task = asyncio.create_task(loop())
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            os.close(fd)
+
+
+class SyntheticSongProvider:
+    def __init__(self, fixture):
+        self.fixture = fixture
+
+    @staticmethod
+    def review_text(format):
+        verse = "Сегодня свет\nИ ветер тих"
+        chorus = "Звучит напев\nДля тёплых слов\nИ каждый день\nХранит тепло"
+        if format == 'fun':
+            return f"[Verse 1]\n{verse}\n[Chorus]\n{chorus}"
+        verse += "\nГорит восход\nВдоль новых троп\nЦветёт заря\nНа краешке"
+        chorus += "\nМерцает ночь\nИ мы поём"
+        bridge = "Бежит река\nНесёт рассказ\nСреди огней\nОдна звезда"
+        return (f"[Verse 1]\n{verse}\n[Chorus]\n{chorus}\n[Verse 2]\n{verse}\n"
+                f"[Chorus]\n{chorus}\n[Bridge]\n{bridge}\n[Chorus]\n{chorus}")
+
+    async def submit(self, lyrics, tags, title):
+        return sha256((lyrics + '\0' + tags + '\0' + title).encode()).hexdigest()
+
+    async def poll(self, job):
+        return await thread_call(self.fixture.read_bytes)

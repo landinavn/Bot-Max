@@ -1,4 +1,4 @@
-"""Settlement through the existing webhook, exclusively in a provisioned test scope."""
+"""Shared Prodamus receipt settlement and isolated TEST provisioning."""
 
 from dataclasses import asdict
 from datetime import datetime
@@ -10,6 +10,7 @@ import aiosqlite
 from aiohttp import web
 
 from accounts.errors import AccountStorageError, AccountStoreBusy
+from commercial_catalog import SERVICE_RIGHTS
 from entitlements import EntitlementService, GrantSpec, VerifiedGrantEvent
 from entitlements.errors import EntitlementError
 from entitlements.schema import DDL as RIGHTS_DDL
@@ -66,72 +67,27 @@ async def _one(db, query, values=()):
         return await cursor.fetchone()
 
 
-class SyntheticSettlement:
-    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True, witness=None, web_accounts=False, split=None):
-        self.root = directory.absolute()
-        self.form = ProdamusForm(MERCHANT, FORM_HOST, secret)
-        self.clock = clock
-        if witness is not None and type(witness) is not IndependentWitness:
-            raise ValueError('Explicit independent synthetic witness required')
-        self.witness = witness
-        self.max_path = self.root / 'max-synthetic.sqlite3'
-        if web_accounts and witness is None:
-            raise ValueError('Integrated Web requires its independent payment witness')
-        if split is not None and (witness is None or web_accounts):
-            raise ValueError('Split rehearsal needs its own witnessed MAX and Web targets')
-        self.split = split
-        self.web_accounts = web_accounts
-        self.rights_path = (self.root.parent / 'accounts.sqlite3' if web_accounts
-                            else self.root / 'web-rights-synthetic.sqlite3')
-        if split is not None:
-            self.max_path = split.max.database
-            self.rights_path = split.web.database
-        self.checkout_path = self.rights_path if web_accounts else self.root / 'web-orders-synthetic.sqlite3'
-        self.registry = (ReceiptRegistry(self.root, clock=clock) if witness is None
-                         else MandatoryRegistry(self.root, witness, clock=clock, checkout_path=self.checkout_path, split=split))
-        self.web = WebCheckoutService(
-            WebCheckoutStore(self.checkout_path), SyntheticPayform(), secret,
-            clock=clock, issue_enabled=web_links,
-        )
-        self.ledger = EntitlementService(self.rights_path, clock=lambda: int(self.clock()))
-        self.orders = SqliteOrderSource(self.max_path, self.web.store)
-        # Native evidence distinguishes a migrated historical success from an
-        # unfinished registry submission. Registry conflicts are resolved atomically in accept.
-        self.identifier = PaymentIdentifier(self.form, self.orders)
+class ReceiptSettlement:
+    grant_source = 'synthetic'
 
-    @classmethod
-    async def provision(cls, directory: Path, secret: str, *, clock=time.time, witness=None, web_accounts=False, web_links=True, split=None):
-        """One-time setup. Opening a scope and accepting webhooks never create it."""
-        scope = cls(directory, secret, clock=clock, witness=witness, web_accounts=web_accounts, web_links=web_links, split=split)
-        if web_accounts:
-            verify_private_file(scope.rights_path)
-            async with aiosqlite.connect(scope.rights_path.as_uri() + '?mode=ro', uri=True) as db:
-                if await _one(db, 'SELECT version FROM account_data_test_format') != ('account-data-test-v1',):
-                    raise RegistryUnavailable('Integrated accounts must be an isolated TEST snapshot')
-        scope.root.mkdir(mode=0o700, exist_ok=False)
-        identity = scope.registry.provision()
-        for path in scope.database_paths:
-            if not (web_accounts and path == scope.rights_path):
-                new_private_file(path)
-        await database.init_db(database_path=scope.max_path)
-        await scope.web.store.install()
-        for path in scope.database_paths:
-            async with aiosqlite.connect(path.as_uri() + '?mode=rw', uri=True) as db:
-                await db.execute('BEGIN IMMEDIATE')
-                await db.execute('CREATE TABLE synthetic_payment_scope(identity TEXT PRIMARY KEY NOT NULL) STRICT')
-                await db.execute('INSERT INTO synthetic_payment_scope VALUES (?)', (identity,))
-                if path == scope.rights_path and not web_accounts:
-                    # Only the authenticated account identity table needed by the RC1 ledger.
-                    await db.execute('CREATE TABLE accounts(id TEXT PRIMARY KEY NOT NULL)')
-                    for statement in RIGHTS_DDL.values():
-                        await db.execute(statement)
-                if witness is not None and path in scope.target_paths.values():
-                    audience = 'max' if path == scope.max_path else 'web'
-                    public = (witness.key_path, witness.key_pin) if split is None else (split.public_key, split.public_pin)
-                    await install_target_guard(db, identity, audience, *public)
-                    new_private_file(Path(str(path) + '.mandatory'))
-                await db.commit()
-        return scope
+    async def _verify_scope(self):
+        identity = await self.registry.identity()
+        if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
+            raise RegistryUnavailable('Invalid payment scope')
+        for path in self.database_paths:
+            if self.split is not None and path in self.target_paths.values():
+                self.split.verify_target('max' if path == self.max_path else 'web')
+            else:
+                verify_private_file(path)
+            async with aiosqlite.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+                marker = await _one(db, self.marker_query)
+                if self.witness is None and await target_guard(db) is not None:
+                    raise RegistryUnavailable('Mandatory scope requires its independent witness')
+            if not marker or marker[0] != identity:
+                raise RegistryUnavailable('Target database is outside the payment scope')
+        if self.witness is not None:
+            await self.registry.verify_targets(self.target_paths)
+        return identity
 
     @property
     def database_paths(self):
@@ -140,25 +96,6 @@ class SyntheticSettlement:
     @property
     def target_paths(self):
         return {'max': self.max_path, 'web': self.rights_path}
-
-    async def _verify_scope(self):
-        identity = await self.registry.identity()
-        if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
-            raise RegistryUnavailable('Invalid synthetic payment scope')
-        for path in self.database_paths:
-            if self.split is not None and path in self.target_paths.values():
-                self.split.verify_target('max' if path == self.max_path else 'web')
-            else:
-                verify_private_file(path)
-            async with aiosqlite.connect(path.as_uri() + '?mode=ro', uri=True) as db:
-                marker = await _one(db, 'SELECT identity FROM synthetic_payment_scope')
-                if self.witness is None and await target_guard(db) is not None:
-                    raise RegistryUnavailable('Mandatory scope requires its independent witness')
-            if not marker or marker[0] != identity:
-                raise RegistryUnavailable('Target database is outside the synthetic payment scope')
-        if self.witness is not None:
-            await self.registry.verify_targets(self.target_paths)
-        return identity
 
     async def hold_photo_recovery(self, payment_id, order_num, user_id=None, recovery_number=None):
         await self._verify_scope()
@@ -352,8 +289,8 @@ class SyntheticSettlement:
         async with aiosqlite.connect(self.rights_path.as_uri() + '?mode=ro', uri=True) as db:
             return await _one(db, """SELECT 1 FROM entitlement_events AS e
                 JOIN entitlement_grants AS g ON e.id=g.event_id
-                WHERE e.source='synthetic' AND e.external_id=? AND e.account_id=? AND g.package_ref=?""",
-                (_entitlement_event(reference), order.owner, order.order_num)) is not None
+                WHERE e.source=? AND e.external_id=? AND e.account_id=? AND g.package_ref=?""",
+                (self.grant_source, _entitlement_event(reference), order.owner, order.order_num)) is not None
 
     async def apply_max(self, order, native, reference, marker):
         receipt = reference.provider_payment_id
@@ -373,7 +310,7 @@ class SyntheticSettlement:
         intent = await self.web.store.issued_intent(order.order_num)
         if not intent or (intent.order, intent.binding) != (order, job['entitlement']):
             raise SettlementConflict('Web entitlement does not match the recorded attempt')
-        event, command = web_grant_event(order, intent, job, reference)
+        event, command = web_grant_event(order, intent, job, reference, source=self.grant_source)
         permit = None
         if self.witness is not None:
             permit = await self.registry.authorize_target(reference, 'web', 'entitlement', event.external_id,
@@ -385,9 +322,79 @@ class SyntheticSettlement:
             await self.ledger.grant(event, idempotency_key=command, payment_permit=permit)
 
 
-async def apply_native_payment(path, order, native, receipt, marker, permit, form_host):
+class SyntheticSettlement(ReceiptSettlement):
+    marker_query = 'SELECT identity FROM synthetic_payment_scope'
+
+    def __init__(self, directory: Path, secret: str, *, clock=time.time, web_links=True, witness=None, web_accounts=False, split=None):
+        self.root = directory.absolute()
+        self.form = ProdamusForm(MERCHANT, FORM_HOST, secret)
+        self.clock = clock
+        if witness is not None and type(witness) is not IndependentWitness:
+            raise ValueError('Explicit independent synthetic witness required')
+        self.witness = witness
+        self.max_path = self.root / 'max-synthetic.sqlite3'
+        if web_accounts and witness is None:
+            raise ValueError('Integrated Web requires its independent payment witness')
+        if split is not None and (witness is None or web_accounts):
+            raise ValueError('Split rehearsal needs its own witnessed MAX and Web targets')
+        self.split = split
+        self.web_accounts = web_accounts
+        self.rights_path = (self.root.parent / 'accounts.sqlite3' if web_accounts
+                            else self.root / 'web-rights-synthetic.sqlite3')
+        if split is not None:
+            self.max_path = split.max.database
+            self.rights_path = split.web.database
+        self.checkout_path = self.rights_path if web_accounts else self.root / 'web-orders-synthetic.sqlite3'
+        self.registry = (ReceiptRegistry(self.root, clock=clock) if witness is None
+                         else MandatoryRegistry(self.root, witness, clock=clock, checkout_path=self.checkout_path, split=split))
+        self.web = WebCheckoutService(
+            WebCheckoutStore(self.checkout_path), SyntheticPayform(), secret,
+            clock=clock, issue_enabled=web_links,
+        )
+        self.ledger = EntitlementService(self.rights_path, clock=lambda: int(self.clock()))
+        self.orders = SqliteOrderSource(self.max_path, self.web.store)
+        # Native evidence distinguishes a migrated historical success from an
+        # unfinished registry submission. Registry conflicts are resolved atomically in accept.
+        self.identifier = PaymentIdentifier(self.form, self.orders)
+
+    @classmethod
+    async def provision(cls, directory: Path, secret: str, *, clock=time.time, witness=None, web_accounts=False, web_links=True, split=None):
+        """One-time setup. Opening a scope and accepting webhooks never create it."""
+        scope = cls(directory, secret, clock=clock, witness=witness, web_accounts=web_accounts, web_links=web_links, split=split)
+        if web_accounts:
+            verify_private_file(scope.rights_path)
+            async with aiosqlite.connect(scope.rights_path.as_uri() + '?mode=ro', uri=True) as db:
+                if await _one(db, 'SELECT version FROM account_data_test_format') != ('account-data-test-v1',):
+                    raise RegistryUnavailable('Integrated accounts must be an isolated TEST snapshot')
+        scope.root.mkdir(mode=0o700, exist_ok=False)
+        identity = scope.registry.provision()
+        for path in scope.database_paths:
+            if not (web_accounts and path == scope.rights_path):
+                new_private_file(path)
+        await database.init_db(database_path=scope.max_path)
+        await scope.web.store.install()
+        for path in scope.database_paths:
+            async with aiosqlite.connect(path.as_uri() + '?mode=rw', uri=True) as db:
+                await db.execute('BEGIN IMMEDIATE')
+                await db.execute('CREATE TABLE synthetic_payment_scope(identity TEXT PRIMARY KEY NOT NULL) STRICT')
+                await db.execute('INSERT INTO synthetic_payment_scope VALUES (?)', (identity,))
+                if path == scope.rights_path and not web_accounts:
+                    # Only the authenticated account identity table needed by the RC1 ledger.
+                    await db.execute('CREATE TABLE accounts(id TEXT PRIMARY KEY NOT NULL)')
+                    for statement in RIGHTS_DDL.values():
+                        await db.execute(statement)
+                if witness is not None and path in scope.target_paths.values():
+                    audience = 'max' if path == scope.max_path else 'web'
+                    public = (witness.key_path, witness.key_pin) if split is None else (split.public_key, split.public_pin)
+                    await install_target_guard(db, identity, audience, *public)
+                    new_private_file(Path(str(path) + '.mandatory'))
+                await db.commit()
+        return scope
+
+
+async def apply_native_payment(path, order, native, receipt, marker, permit, form_host, *, live=False):
     async def verify(db, row):
-        actual = await _one(db, 'SELECT identity FROM synthetic_payment_scope')
+        actual = await _one(db, 'SELECT identity FROM live_payment_scope' if live else 'SELECT identity FROM synthetic_payment_scope')
         if not actual or actual[0] != marker:
             raise RegistryUnavailable('Wrong synthetic MAX database')
         latest = _legacy_identity(order.product, row)
@@ -426,16 +433,20 @@ def _entitlement_event(reference):
     return fingerprint(reference.provider, reference.merchant_id, reference.provider_payment_id)
 
 
-def web_grant_event(order, intent, job, reference):
+def web_grant_event(order, intent, job, reference, *, source='synthetic'):
     external_id = _entitlement_event(reference)
     if order.product == 'postcards':
         grant = GrantSpec('image_credit', intent.credits, intent.products, package_ref=order.order_num)
     elif order.product in ('musical_direct', 'musical_upsell') and (intent.credits, intent.products) == (1, (order.product,)):
         grant = GrantSpec('musical_order', 1, (order.product,), package_ref=order.order_num, order_ref=order.order_num)
+    elif order.product in SERVICE_RIGHTS and intent.products == (order.product,):
+        kind = SERVICE_RIGHTS[order.product]
+        order_ref = None if kind == 'animation' else order.order_num
+        grant = GrantSpec(kind, intent.credits, (order.product,), package_ref=order.order_num, order_ref=order_ref)
     else:
         raise PaymentAuthorizationError('Unknown Web settlement product')
     return VerifiedGrantEvent(
-        order.owner, 'synthetic', external_id, job['received_at'],
+        order.owner, source, external_id, job['received_at'],
         (grant,),
         (('policy_version', order.offer_version),),
     ), f'payment-core:{external_id}'

@@ -188,12 +188,15 @@ def signer_action(registry, private_key, merchant):
     return authorize
 
 
-def writer_action(profile, audience):
+def writer_action(profile, audience, *, live_hostname=None):
     from .settlement import apply_native_payment
     from payment_recovery import fulfill_authorized_recovery
     from web_payment_checkout import FORM_HOST
 
     path = profile.writer(audience).database
+    marker_query = ('SELECT identity FROM live_payment_scope' if live_hostname
+                    else 'SELECT identity FROM synthetic_payment_scope')
+    source = 'payment.prodamus' if live_hostname else 'synthetic'
 
     async def apply(data):
         profile.verify_target(audience)
@@ -202,7 +205,7 @@ def writer_action(profile, audience):
             raise PaymentAuthorizationError('Ed25519 permit required')
         async with aiosqlite.connect(path.as_uri() + '?mode=ro', uri=True) as db:
             guard = await target_guard(db)
-            scope = await one(db, 'SELECT identity FROM synthetic_payment_scope')
+            scope = await one(db, marker_query)
             if not scope or guard != (scope[0], audience, str(profile.public_key), profile.public_pin):
                 raise RegistryUnavailable('Incorrect writer scope')
             identity = scope[0]
@@ -218,7 +221,7 @@ def writer_action(profile, audience):
                     raise ValueError('Saved order differs from authorization')
         if audience == 'max' and data.get('type') == 'order':
             await apply_native_payment(path, native.identity, native.legacy_max, data['receipt'], identity,
-                                       permit, FORM_HOST)
+                                       permit, live_hostname or FORM_HOST, live=bool(live_hostname))
         elif audience == 'max' and data.get('type') == 'photo_recovery':
             if set(data) != {'type', 'owner', 'order_num', 'receipt', 'order_number', 'permit'}:
                 raise ValueError('Invalid manual recovery')
@@ -233,10 +236,10 @@ def writer_action(profile, audience):
             if set(data) != {'type', 'event', 'command', 'permit'}:
                 raise ValueError('Invalid Web grant')
             event = data['event']
-            if event['source'] != 'synthetic' or not event['grants'] or any(
+            if event['source'] != source or not event['grants'] or any(
                 grant['bucket'] != 'paid' for grant in event['grants']
             ):
-                raise PaymentAuthorizationError('Only guarded TEST grants are accepted')
+                raise PaymentAuthorizationError('Only grants from this payment authority are accepted')
             event['grants'] = tuple(GrantSpec(**{**grant, 'products': tuple(grant['products'])})
                                     for grant in event['grants'])
             event['metadata'] = tuple(tuple(item) for item in event['metadata'])

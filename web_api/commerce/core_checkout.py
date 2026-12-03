@@ -7,6 +7,7 @@ from weakref import WeakValueDictionary
 
 from accounts.storage import connect
 from entitlements.repository import one
+from payment_receipts.live import LiveSettlement
 from payment_receipts.settlement import SyntheticSettlement
 from web_payment_checkout import CheckoutConflict
 from web_api.security import APIError
@@ -14,12 +15,16 @@ from web_api.security import APIError
 
 class CoreCheckout:
     def __init__(self, scope, cabinet_path):
-        if (type(scope) is not SyntheticSettlement or not scope.web_accounts
+        if (type(scope) not in (SyntheticSettlement, LiveSettlement) or not scope.web_accounts
                 or scope.witness is None or cabinet_path != scope.rights_path):
-            raise ValueError('The cabinet requires a guarded Payment Core TEST scope')
+            raise ValueError('The cabinet requires a guarded Payment Core scope')
         self.scope = scope
         self.path = cabinet_path
         self._issue_locks = WeakValueDictionary()
+
+    @property
+    def synthetic(self):
+        return type(self.scope) is SyntheticSettlement
 
     async def create(self, owner, package, command, *, draft=None):
         await self.scope._verify_scope()
@@ -64,10 +69,14 @@ class CoreCheckout:
                 'reconciliation_required': 'reconciliation_required'}[state]
 
     def link_token(self, view):
+        if not self.synthetic:
+            return None
         intent = view.intent
         return digest(self.scope.form.secret.encode(), f'fixture-checkout:{intent.binding}'.encode(), 'sha256').hex()
 
     def fixture_notice(self, view, status='success'):
+        if not self.synthetic:
+            raise ValueError('Fixture notifications require the synthetic scope')
         order = view.intent.order
         rubles, kopecks = divmod(order.amount_kopecks, 100)
         amount = f'{rubles}.{kopecks:02d}'

@@ -221,6 +221,14 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
         app.state.commerce = commerce_backend
         app.include_router(commerce.router)
+        if commerce_backend.service_orders is not None:
+            from .routes import service_orders
+
+            app.include_router(service_orders.router)
+            if settings.admin_accounts:
+                from .routes import admin
+
+                app.include_router(admin.router)
         if settings.web_postcard_generation_enabled:
             app.include_router(commerce.generation)
     if editor_backend is not None:

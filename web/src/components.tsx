@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { products } from "./catalog.ts";
 import type { Product } from "./catalog.ts";
-import { categoryLabels, media, site, exampleFor } from "./config.ts";
+import { categoryLabels, media, site, exampleFor, imageExamplesNotice, videoExamplesNotice } from "./config.ts";
 import type { Category, MediaItem } from "./config.ts";
 import { responsiveMedia } from "./responsive-media.ts";
-import { trackEvent } from "./analytics.ts";
+import { botUrl, recordMaxClick, trackEvent } from "./analytics.ts";
+import { legalPages } from "./release.ts";
 
 export function Picture({
   src,
@@ -70,10 +71,12 @@ export function OrderAction({
   return (
     <a
       className={className}
-      href={site.maxUrl}
+      href={botUrl(product?.id)}
+      data-max={product?.id ?? ""}
       target="_blank"
       rel="noopener noreferrer"
-      onClick={() => trackEvent("max_redirect", { product: product?.id })}
+      onClick={event => recordMaxClick(event.currentTarget, product?.id)}
+      onAuxClick={event => { if (event.button === 1) recordMaxClick(event.currentTarget, product?.id); }}
     >
       {label ?? "Создать в MAX"}
     </a>
@@ -139,9 +142,7 @@ export function Footer() {
             <strong>Нейрофото.</strong>
           </a>
           <p>{site.slogan}</p>
-          <a href={site.maxUrl} target="_blank" rel="noopener noreferrer">
-            Открыть MAX-бота
-          </a>
+          <OrderAction label="Открыть MAX-бота" className="footer-contact" />
         </div>
         <div>
           <h2>Ваша история</h2>
@@ -170,21 +171,7 @@ export function Footer() {
       <div className="container footer-bottom">
         <span>{site.name}</span>
         <div>
-          {[
-            ["offer", "Публичная оферта"],
-            ["privacy", "Политика конфиденциальности"],
-            ["consent", "Согласие на обработку данных"],
-          ].map(([key, label]) =>
-            site.legal[key] ? (
-              <a key={key} href={site.legal[key]!}>
-                {label}
-              </a>
-            ) : (
-              <span key={key}>
-                {label} <small>— готовится</small>
-              </span>
-            ),
-          )}
+          {Object.entries(legalPages).map(([path, label]) => <a key={path} href={path}>{label}</a>)}
         </div>
       </div>
     </footer>
@@ -278,7 +265,7 @@ export function MediaPlayer({ item }: { item: MediaItem }) {
   </div>;
 }
 export function WorkCaption({ item }: { item: MediaItem }) {
-  return <>{item.title}</>;
+  return <>{item.title}{item.fictionalCharacters && " · ИИ"}</>;
 }
 export function Gallery({ compact = false, items = media, photoFilters = false, showCategories = true, layout = "" }: {
   compact?: boolean; items?: MediaItem[]; photoFilters?: boolean; showCategories?: boolean; layout?: string;
@@ -300,6 +287,8 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
     {photoFilters && <div className="gallery-filters" role="group" aria-label="Виды фотосессий">
       {groups.map(([key,label])=><button key={key} aria-pressed={group===key} className={group===key?"active":""} onClick={()=>{setGroup(key);rail.current?.scrollTo({left:0});}}>{label}</button>)}
     </div>}
+    {shown.some(item => item.kind === "image" && item.fictionalCharacters) &&
+      <p className="demo-notice">Изображения с отметкой «ИИ» — демонстрационные примеры. Персонажи вымышлены.</p>}
     <div ref={rail} className={"gallery-grid " + layout} aria-live="polite" tabIndex={layout.includes("photo-rail") ? 0 : undefined} aria-label={layout.includes("photo-rail") ? "Примеры фотосессий, прокручивайте горизонтально" : undefined}>
       {shown.length===0 && <p className="empty-gallery">Примеры этой категории готовятся.</p>}
       {shown.map(item=><figure key={item.id} className={"work-"+item.id}>
@@ -318,7 +307,9 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
     <dialog ref={dialog} className="lightbox" aria-labelledby="lightbox-title" onCancel={()=>{setChosen(null);trigger.current?.focus();}} onClick={e=>{if(e.target===e.currentTarget)close();}}>
       <button className="close-dialog" onClick={close} aria-label="Закрыть просмотр">×</button>
       {chosen && <div><h2 id="lightbox-title">{chosen.title}</h2><MediaPlayer key={chosen.id} item={chosen}/>
-        <p className="demo-notice">{chosen.presentation === "collage" ? "Персональная открытка — знакомое лицо и ваши тёплые слова." : chosen.presentation === "video-frame" ? "Посмотрите, как оживает семейный портрет." : "Реальный пример сервиса. Ваш подарок будет создан по вашим фото и словам."}</p></div>}
+        {chosen.fictionalCharacters && <p className="demo-notice">
+          {chosen.kind === "video" ? videoExamplesNotice : imageExamplesNotice + "."}
+        </p>}</div>}
     </dialog>
   </>;
 }

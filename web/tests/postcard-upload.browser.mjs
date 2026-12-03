@@ -7,13 +7,14 @@ const base = process.env.BOTMAX_TEST_ORIGIN ?? "http://127.0.0.1:4173";
 const root = "/api/v1/commerce/editor";
 const provider = process.env.WEB_POSTCARD_PROVIDER_TEST === "1";
 const paid = process.env.WEB_CORE_PAID_TEST === "1";
+const inline = process.env.WEB_CORE_INLINE_TEST === "1";
 const output = process.env.WEB_UPLOAD_SCREENSHOT_DIR ?? "test-results/upload";
 const images = ["postcard-tree.webp", "postcard-snow.webp"].map(name =>
   fileURLToPath(new URL("../../tests/fixtures/web-account-media/" + name, import.meta.url)));
 const wishes = "Пусть в новом году будет больше света!\nСчастливой зимы! <b>TEST</b>";
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH ?? "/usr/bin/chromium",
   headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
-const emails = [paid ? "new@example.test" : "empty@example.test", "guest@example.test", "studio@example.test"];
+const emails = [paid || inline ? "new@example.test" : "empty@example.test", "guest@example.test", "studio@example.test"];
 const external = [], invalid = [];
 
 const button = (page, name) => page.getByRole("button", { name, exact: true });
@@ -92,7 +93,7 @@ async function previewAccessibility(page, width) {
 
 try {
   await mkdir(output, { recursive: true });
-  for (const [i, width] of [1440, 768, 390].entries()) {
+  for (const [i, width] of (inline ? [1440] : [1440, 768, 390]).entries()) {
     const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 },
       reducedMotion: "reduce" });
     await context.route("**/*", route => {
@@ -106,13 +107,8 @@ try {
     await login(page, emails[i]);
     if (paid) await purchase(page, width);
     await button(page, "Создать открытку").click();
-    await page.getByRole("heading", { name: "Редактор новогодней открытки" }).waitFor();
+    await page.getByRole("heading", { name: "Новогодняя открытка" }).waitFor();
     let credit = (await (await page.request.get(base + root)).json()).available;
-    if (!credit) {
-      await button(page, "Запросить пробную TEST-генерацию").click();
-      await page.getByText("Доступные генерации:").getByText("1", { exact: true }).waitFor();
-      credit = 1;
-    }
     const themeChoice = provider ? "winter" : "lights";
     await page.getByLabel("Оформление").selectOption(themeChoice);
     await button(page, "Создать черновик").click();
@@ -165,11 +161,31 @@ try {
     if (width === 1440) await page.screenshot({ path: output + "/editor-desktop.png", fullPage: true });
     if (width === 390) await page.screenshot({ path: output + "/editor-mobile.png", fullPage: true });
 
-    await page.reload();
-    await button(page, "Создать открытку").click();
+    if (inline && i === 0) {
+      assert.equal(credit, 0);
+      await button(page, "Условия покупки пакета").click();
+      await button(page, "Принять условия покупки пакета").click();
+      const issued = page.waitForResponse(response => response.url().endsWith("/checkout")
+        && response.request().method() === "POST");
+      await button(page, "Оформить пакет").click();
+      const order = await (await issued).json();
+      assert.equal(order.package.amount_kopecks, 9900);
+      const target = new URL("/account", base);
+      target.searchParams.set("checkout", "web-" + order.id);
+      await page.goto(target.href);
+      await page.waitForFunction(expected => document.querySelector("textarea")?.value === expected, wishes);
+      assert.equal((await (await page.request.get(base + root)).json()).available, 0);
+      await button(page, "Подтвердить TEST-оплату").click();
+      await page.getByText("Оплата подтверждена. Фото и пожелание сохранены.").waitFor();
+      assert.equal(await page.getByLabel("Ваше пожелание").inputValue(), wishes);
+      credit = 1;
+    } else {
+      await page.reload();
+      await button(page, "Создать открытку").click();
+    }
     await page.waitForFunction(expected => document.querySelector("textarea")?.value === expected, wishes);
     const started = page.waitForResponse(response => response.url().endsWith("/start") && response.status() === 202);
-    await button(page, "Создать открытку TEST").click();
+    await button(page, credit ? "Подтвердить и создать открытку" : "Создать бесплатно").click();
     const queued = await (await started).json();
     await page.close();
 
@@ -178,7 +194,7 @@ try {
     await next.goto(base + "/account?test=postcard");
     await button(next, "Создать открытку").click();
     await next.getByText("Открытка готова", { exact: true }).waitFor();
-    await next.getByText("Доступные генерации:").getByText(String(credit - 1), { exact: true }).waitFor();
+    await next.getByText("Доступные генерации:").getByText(String(Math.max(credit - 1, 0)), { exact: true }).waitFor();
     await next.getByRole("link", { name: "Открыть «Мои работы»" }).click();
     const theme = themeChoice === "winter" ? "Морозное утро" : "Тепло зимних огней";
     await button(next, `Открыть работу «Новогодняя открытка · ${theme}»`).click();

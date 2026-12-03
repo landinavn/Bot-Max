@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from .upload_storage import read_checked, thread_call
 
 THEMES = {'winter': 'Морозное утро', 'lights': 'Тепло зимних огней'}
+VISION = {'travel': 'Путешествие', 'home': 'Дом', 'career': 'Карьера', 'custom': 'Своё желание'}
 PHOTOS = {'snow': ('Зимние горы', 'postcard-snow.webp'), 'paper': ('Ёлка в снегу', 'postcard-tree.webp')}
 WISHES = {'warm': 'Пусть новый год принесёт тепло и радость!', 'snow': 'Счастливого Нового года и чудесной зимы!'}
 PALETTES = {'winter': ('#172e3b', '#d0e5ea', '#95c6cf'), 'lights': ('#522c39', '#fff0cf', '#dfad72')}
@@ -30,15 +31,19 @@ class SyntheticRenderer:
     async def correct_editor(self, wish):
         return wish
 
+    async def generate_vision(self, category, asset, text):
+        async with self.cpu:
+            return await thread_call(self._draw_editor, 'lights', asset, text, label='КАРТА ЖЕЛАНИЙ')
+
     async def generate_editor(self, theme, asset, text):
         async with self.cpu:
             return await thread_call(self._draw_editor, theme, asset, text)
 
-    def _draw_editor(self, theme, asset, text):
+    def _draw_editor(self, theme, asset, text, *, label='С НОВЫМ ГОДОМ'):
         with read_checked(asset.path, asset.version) as source:
-            return self._draw(theme, source, text, editor=True)
+            return self._draw(theme, source, text, editor=True, label=label)
 
-    def _draw(self, theme, photo, text, *, editor=False):
+    def _draw(self, theme, photo, text, *, editor=False, label='С НОВЫМ ГОДОМ'):
         background, ink, accent = PALETTES[theme]
         card = Image.new('RGB', (720, 900), background)
         draw = ImageDraw.Draw(card)
@@ -48,7 +53,7 @@ class SyntheticRenderer:
             picture = ImageOps.fit(source.convert('RGB'), (580, 432), method=Image.Resampling.LANCZOS)
         card.paste(picture, (70, 141))
         draw.rectangle((69, 140, 650, 573), outline=accent, width=2)
-        draw.text((360, 92), 'С НОВЫМ ГОДОМ', fill=ink, anchor='mm',
+        draw.text((360, 92), label, fill=ink, anchor='mm',
                   font=ImageFont.truetype('DejaVuSans-Bold.ttf', 40))
         if editor:
             for size in range(29, 8, -1):

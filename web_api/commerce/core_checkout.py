@@ -21,14 +21,14 @@ class CoreCheckout:
         self.path = cabinet_path
         self._issue_locks = WeakValueDictionary()
 
-    async def create(self, owner, package, command):
+    async def create(self, owner, package, command, *, draft=None):
         await self.scope._verify_scope()
         try:
             # Same-process retries should see the completed attempt. The durable
             # checkout claim remains the authority across processes and crashes.
-            lock = self._issue_locks.setdefault((owner, command), Lock())
+            lock = self._issue_locks.setdefault((owner, draft or command), Lock())
             async with lock:
-                return await self.scope.web.create(owner, package=package, command=command)
+                return await self.scope.web.create(owner, package=package, command=command, draft=draft)
         except CheckoutConflict as error:
             code = 'idempotency_conflict' if self.scope.web.issue_enabled else 'web_sales_paused'
             raise APIError(409, code) from error
@@ -37,14 +37,22 @@ class CoreCheckout:
         async with connect(self.path, 3, readonly=True) as db:
             row = await one(db, '''SELECT o.order_num FROM web_payment_orders o
                 JOIN web_checkout_terms t USING(order_num)
-                WHERE o.owner=? ORDER BY t.deadline DESC, o.rowid DESC LIMIT 1''', (owner,))
+                WHERE o.owner=? AND o.product='postcards' ORDER BY t.deadline DESC, o.rowid DESC LIMIT 1''', (owner,))
         return await self.read(owner, row['order_num'][4:]) if row else None
 
-    async def read(self, owner, identifier):
+    async def read(self, owner, identifier, *, product=None):
         view = await self.scope.web.return_status(owner, 'web-' + str(identifier))
-        if view is None:
+        if view is None or (product is not None and view.intent.order.product != product):
             raise APIError(404, 'not_found')
         return view
+
+    async def image_draft(self, order):
+        if order.product != 'postcards':
+            return None
+        async with connect(self.path, 3, readonly=True) as db:
+            return await one(db, """SELECT d.id,d.product FROM web_checkout_drafts c
+                JOIN web_postcards d ON d.id=c.draft_id AND d.owner=c.owner
+                WHERE c.order_num=? AND c.owner=?""", (order.order_num, order.owner))
 
     async def display(self, view):
         await self.scope._verify_scope()

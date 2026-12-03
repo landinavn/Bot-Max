@@ -50,7 +50,10 @@ def validate_order(order):
 
 
 def image_balance(user):
-    return user['balance']+user['promo_image_balance'] if user else 0
+    if not user:
+        return 0
+    web = user['shared_web_image_balance'] if 'shared_web_image_balance' in user.keys() else 0
+    return user['balance'] + user['promo_image_balance'] + web
 
 
 async def init(db):

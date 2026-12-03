@@ -105,6 +105,11 @@ async def test_media_types_single_ranges_and_revoked_cookie(app):
             error(await anon.get(uri, headers={'Range': 'bytes=0-9'}), 401, 'unauthenticated')
             whole = await studio.get(uri)
             assert whole.status_code == 200 and whole.headers['content-type'] == mime
+            download = uri.removesuffix('content') + 'download'
+            error(await anon.get(download), 401, 'unauthenticated')
+            attachment = await studio.get(download)
+            assert attachment.status_code == 200 and attachment.content == whole.content
+            assert attachment.headers['content-disposition'].startswith('attachment;')
             assert whole.headers['cache-control'] == 'no-store'
             assert whole.headers['cross-origin-resource-policy'] == 'same-origin'
             part = await studio.get(uri, headers={'Range': 'bytes=0-9'})

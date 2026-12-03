@@ -428,8 +428,14 @@ def _entitlement_event(reference):
 
 def web_grant_event(order, intent, job, reference):
     external_id = _entitlement_event(reference)
+    if order.product == 'postcards':
+        grant = GrantSpec('image_credit', intent.credits, intent.products, package_ref=order.order_num)
+    elif order.product in ('musical_direct', 'musical_upsell') and (intent.credits, intent.products) == (1, (order.product,)):
+        grant = GrantSpec('musical_order', 1, (order.product,), package_ref=order.order_num, order_ref=order.order_num)
+    else:
+        raise PaymentAuthorizationError('Unknown Web settlement product')
     return VerifiedGrantEvent(
         order.owner, 'synthetic', external_id, job['received_at'],
-        (GrantSpec('image_credit', intent.credits, intent.products, package_ref=order.order_num),),
+        (grant,),
         (('policy_version', order.offer_version),),
     ), f'payment-core:{external_id}'

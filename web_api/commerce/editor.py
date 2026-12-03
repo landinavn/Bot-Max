@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from accounts.storage import connect
 from entitlements.repository import one, rows
+from media_lifecycle_runtime import fenced
 from privacy.dispatch import digest
 from privacy.errors import PrivacyAccessDenied
 from privacy.requirements import Stage
@@ -15,7 +16,7 @@ from web_api.account_data.media import SyntheticMedia
 from web_api.security import APIError
 
 from .postcards import MAX_DRAFTS
-from .render import THEMES
+from .render import THEMES, VISION
 from .store import index_order, owned
 from .upload_storage import IncomingImages, save_private, thread_call
 from private_media import MediaError
@@ -58,7 +59,7 @@ async def editor_row(db, owner, identifier):
 class Editor:
     def __init__(self, commerce, directory, *, private_media=None):
         self.store = commerce.store
-        self.finance = commerce.data.ledger
+        self.finance = commerce.finance
         self.postcards = commerce.postcards
         self.privacy = commerce.consent
         self.images = IncomingImages(directory / 'upload-quarantine', directory / 'upload-private',
@@ -83,20 +84,22 @@ class Editor:
         elif state == 'draft' and self.store.now() >= row['expires']:
             state = 'expired'
         return {
-            'id': row['id'], 'theme': row['theme'], 'expires_at': row['expires'], 'state': state,
+            'id': row['id'], 'theme': row['theme'], 'product': row['product'], 'expires_at': row['expires'], 'state': state,
             'slot': row['material_id'] if row['subject'] else None,
             'photo_ready': bool(row['photo_sha256']), 'wish_ready': bool(row['wish']),
             'locked': bool(job), 'work_id': row['work_id'] if row['state'] == 'ready' else None,
             'error': job['error'] if job else None,
         }
 
-    async def create(self, owner, command, theme):
-        if self.private_media is not None and theme != 'winter':
+    async def create(self, owner, command, theme, product='postcard'):
+        themes = VISION if product == 'vision_board' else (
+            {'winter': THEMES['winter']} if self.private_media else THEMES)
+        if theme not in themes:
             raise APIError(422, 'invalid_request')
         async with self.store.write() as db:
             prior = await one(db, 'SELECT * FROM web_postcards WHERE owner=? AND command=?', (owner, command))
             if prior:
-                if not prior['editor'] or prior['theme'] != theme:
+                if not prior['editor'] or prior['theme'] != theme or prior['product'] != product:
                     raise APIError(409, 'idempotency_conflict')
                 return prior
             count = await one(db, 'SELECT COUNT(*) AS count FROM web_postcards')
@@ -105,10 +108,11 @@ class Editor:
             identifier, material, work, asset = str(uuid4()), str(uuid4()), str(uuid4()), uuid4().hex
             now = self.store.now()
             await db.execute("""INSERT INTO web_postcards
-                (id,owner,command,theme,photo,wish,material_id,work_id,asset_id,created,state,editor,expires,private_provider)
-                VALUES (?,?,?,?,'','',?,?,?,?,'draft',1,?,?)""",
-                (identifier, owner, command, theme, material, work, asset, now, now + DRAFT_LIFETIME, int(self.private_media is not None)))
-            await index_order(db, owner, identifier, 'web_postcards', 'Новогодняя открытка · ' + THEMES[theme], now)
+                (id,owner,command,theme,photo,wish,material_id,work_id,asset_id,created,state,editor,expires,private_provider,product)
+                VALUES (?,?,?,?,'','',?,?,?,?,'draft',1,?,?,?)""",
+                (identifier, owner, command, theme, material, work, asset, now, now + DRAFT_LIFETIME, int(self.private_media is not None), product))
+            category, title = ('vision-board', 'Карта желаний') if product == 'vision_board' else ('postcards', 'Новогодняя открытка')
+            await index_order(db, owner, identifier, 'web_postcards', title + ' · ' + themes[theme], now, product=category)
             return await editor_row(db, owner, identifier)
 
     def active(self, row):
@@ -133,6 +137,7 @@ class Editor:
             raise APIError(409, 'draft_locked')
         return row
 
+    @fenced
     async def photo_scope(self, owner, identifier, expected_slot):
         def rotate():
             with self.store.write_in_privacy_executor() as db:
@@ -196,7 +201,7 @@ class Editor:
 
     def permission_snapshot(self, row):
         actor, scope = self.privacy.binding(row)
-        gate = self.privacy.gate
+        gate = self.privacy.gate_for(row)
         with gate.repository._transaction() as db:
             if not gate.allows_in_transaction(db, self.privacy.context(row, Stage.BEFORE_PAID_OPERATION)):
                 return None
@@ -210,6 +215,7 @@ class Editor:
             raise APIError(409, 'photo_permission_required')
         return requirements
 
+    @fenced
     async def upload(self, owner, identifier, slot, request, length, mime, recheck):
         async with connect(self.store.path, 3, readonly=True) as db:
             row = await self.editable(db, owner, identifier)
@@ -268,7 +274,7 @@ class Editor:
 
     def _save_source(self, asset, row, raw):
         if row['private_provider']:
-            return self.private_media.put(row['owner'], row['id'], asset['operation_id'], raw)
+            return self.private_media.put(row['owner'], row['id'], asset['operation_id'], raw, product=row['product'])
         return save_private(self.media, asset['asset_id'], row['owner'], row['id'],
                             asset['operation_id'], raw, self.store.now(), retry=True)
 
@@ -320,6 +326,7 @@ class Editor:
         await self.require(row)
         return row['wish']
 
+    @fenced
     async def cancel(self, owner, identifier):
         async with self.store.write() as db:
             row = await editor_row(db, owner, identifier)

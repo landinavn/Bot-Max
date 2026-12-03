@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from secrets import token_urlsafe
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import aiosqlite
@@ -55,6 +56,10 @@ async def init_db(*, database_path=None) -> None:
         await forbid_unbound_write(db)
         from postcard_recovery_db import SCHEMA as POSTCARD_RECOVERY_SCHEMA
         await db.execute(POSTCARD_RECOVERY_SCHEMA)
+        import shared_image_wallet
+
+        if shared_image_wallet.configured(database_path if database_path is not None else DATABASE_PATH):
+            await shared_image_wallet.install(db)
         await db.execute("""CREATE TABLE IF NOT EXISTS service_notice_recipients (
             notice_key TEXT NOT NULL,
             user_id INTEGER NOT NULL,
@@ -505,7 +510,19 @@ async def get_user(user_id: int) -> aiosqlite.Row | None:
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cursor:
-            return await cursor.fetchone()
+            row = await cursor.fetchone()
+        import shared_image_wallet as wallet
+
+        if row and wallet.configured(DATABASE_PATH):
+            from entitlements.repository import EntitlementRepository
+
+            owner = await wallet.account_for_max(db, user_id)
+            granted = await wallet.web_available(EntitlementRepository(DATABASE_PATH), db, owner, 'postcard')
+            buckets = await wallet.max_buckets(db, user_id)
+            # Keep restricted image capacity separate from MAX's ordinary credits.
+            return {**dict(row), 'balance': buckets['balance'],
+                    'promo_image_balance': buckets['promo_image_balance'], 'shared_web_image_balance': granted}
+        return row
 
 
 async def _reject_ded_payment(db,payment_id):
@@ -672,14 +689,38 @@ async def deduct_credit(
         return charged
 
 
-async def _deduct_credit(db, user_id, *, count_generation, generation_event, allow_promo_images):
-    if allow_promo_images:
+async def _deduct_credit(db, user_id, *, count_generation, generation_event, allow_promo_images, request_id=None):
+    import shared_image_wallet as wallet
+
+    shared = wallet.configured(DATABASE_PATH)
+    buckets = None
+    if shared:
+        from entitlements.repository import EntitlementRepository
+
+        db.row_factory = aiosqlite.Row
+        buckets = await wallet.max_buckets(db, user_id)
+        owner = await wallet.account_for_max(db, user_id)
+        repo = EntitlementRepository(DATABASE_PATH)
+        product = 'vision_board' if generation_event == 'gen_vision' else 'postcard'
+        web = await wallet.web_available(repo, db, owner, product) if allow_promo_images else 0
+        usable = buckets['balance'] + (buckets['promo_image_balance'] + web if allow_promo_images else 0)
+        if usable <= await wallet.legacy_open(db, user_id, exclude=request_id):
+            return False
+        if allow_promo_images and not (buckets['balance'] or buckets['promo_image_balance']):
+            if not await wallet.consume_web(repo, db, owner, product, 'max-image:' + (request_id or uuid4().hex)):
+                return False
+            if count_generation:
+                await increment_generations(user_id, connection=db, event_name=generation_event)
+            return True
+    if allow_promo_images and (not shared or buckets['promo_image_balance']):
         cursor=await db.execute('UPDATE users SET promo_image_balance=promo_image_balance-1 WHERE user_id=? AND promo_image_balance>0',(user_id,))
         if cursor.rowcount:
             await increment_counter('use_promo_image_credit',user_id=user_id,connection=db)
             if count_generation:
                 await increment_generations(user_id,connection=db,event_name=generation_event)
             return True
+    if shared and not buckets['balance']:
+        return False
     cursor = await db.execute(
         """UPDATE users SET balance = balance - 1,
            promo_expires_at = CASE WHEN ? AND free_trial_used = 1 AND total_generations = 0
@@ -711,6 +752,15 @@ async def grant_free_trial(user_id: int) -> bool:
     """
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        import shared_image_wallet as wallet
+
+        if wallet.configured(DATABASE_PATH):
+            from entitlements.repository import one
+
+            db.row_factory = aiosqlite.Row
+            owner = await wallet.account_for_max(db, user_id)
+            if owner and await one(db, 'SELECT 1 FROM web_trial_claims WHERE owner=?', (owner,)):
+                return False
         cursor = await db.execute(
             """UPDATE users SET balance = balance + 1, free_trial_used = 1
                WHERE user_id = ? AND free_trial_used = 0""",
@@ -2309,7 +2359,16 @@ async def reserve_postcard_credit(request_id, user_id, *, admin=False):
         if not row or row['status']!='draft':return False
         user=await (await db.execute('SELECT balance,promo_image_balance FROM users WHERE user_id=?',(user_id,))).fetchone()
         active=await (await db.execute("SELECT COUNT(*) FROM postcard_requests WHERE user_id=? AND status IN ('reserved','submitting','awaiting_credit')",(user_id,))).fetchone()
-        if not admin and (not user or user['balance']+user['promo_image_balance']<=active[0]):return False
+        import shared_image_wallet as wallet
+
+        if not admin and wallet.configured(DATABASE_PATH):
+            from entitlements.repository import EntitlementRepository
+
+            owner = await wallet.account_for_max(db, user_id)
+            web = await wallet.web_available(EntitlementRepository(DATABASE_PATH), db, owner, 'postcard')
+            if sum((await wallet.max_buckets(db, user_id)).values()) + web <= await wallet.legacy_open(db, user_id):
+                return False
+        elif not admin and (not user or user['balance']+user['promo_image_balance']<=active[0]):return False
         await db.execute("UPDATE postcard_requests SET status='reserved',credit_source=?,updated_at=CURRENT_TIMESTAMP WHERE request_id=?",('admin' if admin else None,request_id))
         await db.commit();return True
 
@@ -2330,7 +2389,7 @@ async def postcard_generated(request_id,user_id,url):
             await increment_generations(user_id,connection=db,event_name='gen_postcard_builder')
             charged=True
         else:
-            charged=await _deduct_credit(db,user_id,count_generation=True,generation_event='gen_postcard_builder',allow_promo_images=True)
+            charged=await _deduct_credit(db,user_id,count_generation=True,generation_event='gen_postcard_builder',allow_promo_images=True,request_id=request_id)
         await db.execute("UPDATE postcard_requests SET status=?,result_url=?,updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=?",('generated' if charged else 'awaiting_credit',url,request_id,user_id))
         await db.commit();return charged
 

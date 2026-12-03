@@ -10,7 +10,8 @@ from accounts.storage import connect, transaction
 from web_api.account_data.repository import SNAPSHOT_VERSION, one
 from web_api.security import APIError
 
-SCHEMA_VERSION = 'TEST-web-commerce-core-1'
+BASE_VERSION = 'TEST-web-commerce-core-1'
+SCHEMA_VERSION = 'TEST-web-commerce-core-2'
 EDITOR_VERSION = 'TEST-web-commerce-2'
 PREVIOUS_VERSION = 'TEST-web-commerce-1'
 SCHEMA = """
@@ -125,6 +126,10 @@ class Store:
             if marker == {'version': EDITOR_VERSION}:
                 for ddl in PROVIDER_SCHEMA:
                     await db.execute(ddl)
+                await db.execute('UPDATE web_commerce_format SET version=?', (BASE_VERSION,))
+                marker = {'version': BASE_VERSION}
+            if marker == {'version': BASE_VERSION}:
+                await db.execute("ALTER TABLE web_postcards ADD COLUMN product TEXT NOT NULL DEFAULT 'postcard' CHECK(product IN ('postcard','vision_board'))")
                 await db.execute('UPDATE web_commerce_format SET version=?', (SCHEMA_VERSION,))
             elif marker != {'version': SCHEMA_VERSION}:
                 raise ValueError('Unexpected TEST commerce schema.')
@@ -142,7 +147,7 @@ async def owned(db, table, owner, identifier):
     return row
 
 
-async def index_order(db, owner, identifier, source, title, created):
+async def index_order(db, owner, identifier, source, title, created, *, product='postcards'):
     await db.execute('''INSERT INTO account_data_orders
         (public_id,account_id,ordinal,source,source_ref,product,title,created_at)
-        VALUES (?,?,?,?,?,'postcards',?,?)''', (identifier, owner, created, source, identifier, title, timestamp(created)))
+        VALUES (?,?,?,?,?,?,?,?)''', (identifier, owner, created, source, identifier, product, title, timestamp(created)))

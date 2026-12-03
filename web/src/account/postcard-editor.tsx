@@ -49,9 +49,16 @@ const photoErrors: Record<string, string> = {
   invalid_wish: "Проверьте длину пожелания и уберите управляющие символы.",
 };
 
-type Draft = { id: string; theme: string; state: keyof typeof states; slot: string | null; expires_at: number;
+type Product = "postcard" | "vision_board";
+type Draft = { id: string; product: Product; theme: string; state: keyof typeof states; slot: string | null; expires_at: number;
   photo_ready: boolean; wish_ready: boolean; locked: boolean; work_id: string | null; error: string | null };
 type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number };
+type Offer = { code: string; credits: number; amount_kopecks: number };
+type Checkout = { id: string; state: string; package: Offer; payment_url: string | null; simulator: string | null };
+type Review = { draft: Draft; available: number; after_generation: number | null; trial_available: boolean;
+  sales_open: boolean; terms_accepted: boolean; offers: Offer[]; checkout: Checkout | null };
+const rubles = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
+
 type Confirmation = { permission: Permission; allowed: boolean; last_action: Action | null;
   document: DocumentDetail | null; withdrawal_document: DocumentDetail | null };
 
@@ -60,18 +67,33 @@ function message(error: unknown) {
     ? photoErrors[error.code] : errorMessage(error);
 }
 
-export function PostcardEditor({ api, navigate }: { api: AccountApi; navigate: Navigate }) {
+export function PostcardEditor({ api, navigate, initialDraft, initialProduct }: {
+  api: AccountApi; navigate: Navigate; initialDraft?: string; initialProduct?: Product;
+}) {
   const [data, setData] = useState<Options>();
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [product, setProduct] = useState<Product>(initialProduct ?? "postcard");
+  const requestedDraft = useRef(initialDraft);
   const [theme, setTheme] = useState("winter");
+  const title = product === "vision_board" ? "Карта желаний" : "Новогодняя открытка";
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const command = useRef(crypto.randomUUID());
   const load = useCallback(async (initial: boolean) => {
-    const current = await api.commerceGet<Options>(path);
+    const current = await api.commerceGet<Options>(path + "?product=" + product);
     setData(current);
-    if (initial) setDraft(current.latest);
-  }, [api]);
+    if (initial) {
+      const resume = requestedDraft.current;
+      if (resume) {
+        const original = await api.commerceGet<Draft>(path + "/" + resume);
+        setDraft(original);
+        requestedDraft.current = undefined;
+      } else {
+        setDraft(current.latest);
+      }
+      setTheme(Object.keys(current.themes)[0]);
+    }
+  }, [api, product]);
   useEffect(() => { void load(true).catch(error => setError(message(error))); }, [load]);
 
   const ownerPath = draft ? path + "/" + draft.id : "";
@@ -100,7 +122,19 @@ export function PostcardEditor({ api, navigate }: { api: AccountApi; navigate: N
   }
 
   return <section className="account-card account-stack">
-    <h2>Редактор новогодней открытки</h2>
+    <h2>{title}</h2>
+    <label className="account-field">Услуга
+      <select value={product} disabled={!!busy || !data} onChange={event => {
+        setData(undefined);
+        setDraft(null);
+        setError("");
+        command.current = crypto.randomUUID();
+        setProduct(event.target.value as Product);
+      }}>
+        <option value="postcard">Новогодняя открытка</option>
+        <option value="vision_board">Карта желаний</option>
+      </select>
+    </label>
     {data && <p>Доступные генерации: <strong>{data.available}</strong></p>}
     <Notice>TEST · Используйте синтетическое изображение и текст без личных данных.</Notice>
     {error && <p role="alert" className="account-error">{error}</p>}
@@ -110,31 +144,28 @@ export function PostcardEditor({ api, navigate }: { api: AccountApi; navigate: N
       : <p role="status">Загружаем редактор…</p>)}
     {data && <>
       <div className="account-actions">
-        <button className="button secondary" disabled={!!busy} onClick={() => run("Проверяем пробное право…", async () => {
-          await api.commercePost("/postcards/trial", {}); await load(false);
-        })}>Запросить пробную TEST-генерацию</button>
         {draft && draft.state !== "queued" && draft.state !== "running" &&
           <button className="text-link" disabled={!!busy} onClick={() => {
             setDraft(null); setError(""); command.current = crypto.randomUUID();
-          }}>Новая открытка</button>}
+          }}>Новый черновик</button>}
       </div>
       {!draft ? <form className="account-form" onSubmit={event => {
         event.preventDefault();
         if (!busy) void run("Создаём черновик…", async () => {
-          setDraft(await api.commercePost<Draft>(path, { theme, idempotency_key: command.current }));
+          setDraft(await api.commercePost<Draft>(path, { product, theme, idempotency_key: command.current }));
         });
       }}>
-        <label className="account-field">Оформление
+        <label className="account-field">{product === "vision_board" ? "Категория мечты" : "Оформление"}
           <select value={theme} disabled={!!busy} onChange={event => {
             setTheme(event.target.value); command.current = crypto.randomUUID();
           }}>{Object.entries(data.themes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select>
         </label>
         <button className="button" disabled={!!busy}>Создать черновик</button>
       </form> : <>
-        <div><Status>{states[draft.state]}</Status></div>
+        <div><Status>{draft.product === "vision_board" && draft.state === "ready" ? "Карта желаний готова" : states[draft.state]}</Status></div>
         <p>{data.themes[draft.theme]}</p>
         {draft.error && <p role="alert" className="account-error">{message(new ApiError(draft.error))}</p>}
-        {["queued", "running"].includes(draft.state) && <p>Можно закрыть страницу и позднее открыть открытку в кабинете.</p>}
+        {["queued", "running"].includes(draft.state) && <p>Можно закрыть страницу и позднее открыть заказ в кабинете.</p>}
         {draft.state === "unknown" && <button className="button secondary" disabled={!!busy}
           onClick={() => run("Проверяем сохранённый результат…", async () => {
             setDraft(await api.commercePost<Draft>(ownerPath + "/reconcile", {})); await load(false);
@@ -400,10 +431,107 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
             Array.from(wish).length > wishLimit}>Сохранить пожелание</button>
         </form>
       </>}
-      {(canEdit || draft.error === "insufficient_image_credits") && <button className="button" disabled={!!busy ||
-        !draft.wish_ready || !available || !saved || saved !== wish} onClick={() => run("Ставим в очередь…", async () => {
-        setDraft(await api.commercePost<Draft>(route + "/start", {})); await reloadRights();
-      })}>Создать открытку TEST</button>}
+      {(canEdit || draft.error === "insufficient_image_credits") && draft.wish_ready && saved && saved === wish &&
+        <CheckoutReview api={api} route={route} available={available} product={draft.product} setDraft={setDraft} reloadRights={reloadRights} />}
+
     </>}
   </div>;
+}
+
+function CheckoutReview({ api, route, setDraft, reloadRights, available, product }: {
+  api: AccountApi; route: string; setDraft: (draft: Draft) => void; reloadRights: () => Promise<void>; available: number; product: Product;
+}) {
+  const [review, setReview] = useState<Review>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [offer, setOffer] = useState("");
+  const [terms, setTerms] = useState<DocumentDetail>();
+  const command = useRef(crypto.randomUUID());
+  const request = useCallback(() => api.commerceGet<Review>(route + "/review"), [api, route]);
+  useEffect(() => {
+    let live = true;
+    function refresh() {
+      void request().then(value => { if (live) setReview(value); }, failure => { if (live) setError(message(failure)); });
+    }
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { live = false; window.removeEventListener("focus", refresh); };
+  }, [request, available]);
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true); setError("");
+    try { await action(); }
+    catch (failure) { setError(message(failure)); }
+    finally { setBusy(false); }
+  }
+  async function refresh() {
+    setReview(await request());
+    await reloadRights();
+  }
+  function start(free: boolean) {
+    return run(async () => {
+      if (free) await api.commercePost("/postcards/trial", {});
+      setDraft(await api.commercePost<Draft>(route + "/start", {}));
+      await reloadRights();
+    });
+  }
+  const checkout = review?.checkout;
+  const selectedOffer = offer || review?.offers[0]?.code;
+  return <section className="account-stack" aria-label="Подтверждение и оплата заказа">
+    <h3>Проверьте параметры перед запуском</h3>
+    {error && <p role="alert" className="account-error">{error}</p>}
+    {!review && !error && <p role="status">Проверяем доступные генерации…</p>}
+    {review && <>
+      {review.available > 0 && <>
+        <p>Стоимость — 1 генерация. После списания останется {review.after_generation}.</p>
+        <button className="button" disabled={busy} onClick={() => void start(false)}>{product === "vision_board" ? "Подтвердить и создать карту" : "Подтвердить и создать открытку"}</button>
+      </>}
+      {review.trial_available && !review.available && <button className="button" disabled={busy}
+        onClick={() => void start(true)}>Создать бесплатно</button>}
+      {!review.available && !checkout && <>
+        <label className="account-field">Пакет генераций
+          <select value={selectedOffer} disabled={busy || !review.sales_open || !review.terms_accepted} onChange={event => {
+            setOffer(event.target.value); command.current = crypto.randomUUID();
+          }}>{review.offers.map(item => <option key={item.code} value={item.code}>
+            {item.credits} ген. · {rubles.format(item.amount_kopecks / 100)}
+          </option>)}</select>
+        </label>
+        {review.sales_open && !review.terms_accepted && (!terms
+          ? <button className="button secondary" disabled={busy} onClick={() => void run(async () => {
+            const doc = (await api.documents()).documents.find(item => item.permission === "terms_acceptance");
+            if (!doc) throw new ApiError("document_changed");
+            setTerms(await api.document(doc.id));
+          })}>Условия покупки пакета</button>
+          : <div className="account-confirm account-stack">
+            <p>Версия {terms.version}</p>
+            <p>{terms.text}</p>
+            <button className="button secondary" disabled={busy} onClick={() => void run(async () => {
+              const challenge = await api.challenge("terms_acceptance", "accept", terms);
+              await api.decision(challenge.challenge, "accept");
+              await refresh();
+            })}>Принять условия покупки пакета</button>
+          </div>)}
+        {review.sales_open ? <button className="button secondary" disabled={busy || !selectedOffer || !review.terms_accepted} onClick={() => void run(async () => {
+          await api.commercePost<Checkout>(route + "/checkout", { package: selectedOffer, idempotency_key: command.current });
+          await refresh();
+        })}>Оформить пакет</button> : <p>Оформление пакетов сейчас недоступно.</p>}
+      </>}
+      {checkout && <div className="account-stack">
+        <p>Пакет на {checkout.package.credits} ген. · {rubles.format(checkout.package.amount_kopecks / 100)}</p>
+        <p role="status">{checkout.state === "paid" ? "Оплата подтверждена. Фото и пожелание сохранены."
+          : checkout.state === "link_unknown" ? "Ссылка на оплату проверяется."
+          : checkout.state === "expired" ? "Срок оформления счёта истёк."
+          : checkout.state === "reconciliation_required" ? "Платёж требует сверки."
+          : "Ожидаем подтверждение платежа."}</p>
+        {checkout.state === "pending" && checkout.simulator && <button className="button secondary" disabled={busy}
+          onClick={() => void run(async () => {
+            await api.fixturePayment(checkout.id, checkout.simulator!, "approve");
+            await refresh();
+          })}>Подтвердить TEST-оплату</button>}
+        {checkout.state !== "paid" && <button className="text-link" disabled={busy} onClick={() => void run(refresh)}>
+          Проверить оплату
+        </button>}
+      </div>}
+    </>}
+  </section>;
 }

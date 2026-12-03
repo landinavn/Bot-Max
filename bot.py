@@ -47,7 +47,6 @@ async def main() -> None:
     try:
         recovery.validate(config)
     except ValueError as error:
-        import os
         os.environ[recovery.SETTING] = ''
         logger.event('preflight_failed', level=logging.ERROR, product='max', error=error)
     emergency_hold = held()

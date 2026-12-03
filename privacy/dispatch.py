@@ -138,6 +138,18 @@ class DispatchJournal:
             _append(db, claim.operation, state, int(self._clock()), claim.token)
             return True
 
+    def record_rejection(self, claim: Claim, *, evidence: str) -> bool:
+        """Fence a provider command that returned an independently classified terminal rejection."""
+        if claim.operation.initial is not State.WAITING or not isinstance(evidence, str) or not evidence:
+            raise InvalidPrivacyInput('A verified provider rejection is required.')
+        with self._repository._transaction(write=True) as db:
+            row = _latest(db, claim.operation)
+            if not row or row[1] != claim.token or row[0] is not State.STARTED:
+                return False
+            _append(db, claim.operation, State.CANCELLED, int(self._clock()), claim.token,
+                    evidence=digest('verified-provider-rejection', evidence))
+            return True
+
     def reconcile(self, operation: Operation, *, verified_receipt: str, outcome: State) -> bool:
         """Record independent, authoritative success. Never dispatch from recovery."""
         expected = State.SENT if operation.initial is State.PENDING else State.COMPLETED

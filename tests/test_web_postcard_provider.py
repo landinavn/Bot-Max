@@ -124,9 +124,10 @@ async def test_provider_failures_never_retry_and_keep_reserve(tmp_path, case, ex
         owner, headers, draft = await enqueue(app, c)
         assert await app.state.postcard_worker.tick()
         result = await status(c, draft)
-        assert (result['state'],result['error']) == ('unknown',expected)
-        assert await rights(app, owner) == 0
-        assert (await action(c, headers, draft, 'reconcile')).json()['state'] == 'unknown'
+        state = 'blocked' if case == 'moderation' else 'unknown'
+        assert (result['state'],result['error']) == (state,expected)
+        assert await rights(app, owner) == (1 if state == 'blocked' else 0)
+        assert (await action(c, headers, draft, 'reconcile')).json()['state'] == state
         assert (await action(c, headers, draft)).status_code == 202
         assert not await app.state.postcard_worker.tick()
         assert len(calls) == 2

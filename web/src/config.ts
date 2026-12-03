@@ -1,3 +1,5 @@
+export const imageExamplesNotice = "Представленные изображения являются демонстрационными примерами, созданными с использованием искусственного интеллекта. Изображённые персонажи вымышлены";
+export const videoExamplesNotice = "В этом видеопримере показаны вымышленные персонажи, созданные с использованием искусственного интеллекта.";
 export const site = {
   name: "Открытки и Карта желаний | Нейрофото",
   slogan: "Ваши фотографии. Ваши мечты. Наше волшебство.",
@@ -46,6 +48,7 @@ export interface MediaItem {
   avif?: string;
   webp?: string;
   demo: boolean;
+  fictionalCharacters?: true;
   photoGroup?: "family" | "women" | "children" | "mother-daughter" | "couple";
   presentation?: "collage" | "result" | "video-frame";
 }
@@ -57,7 +60,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "presentation": "collage",
     "poster": "/media/works/postcard-birthday-friends-before-after.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "ny-card",
@@ -66,7 +70,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-family-before-after.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "mother-card",
@@ -75,7 +80,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-mother-before-after.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "ny-child",
@@ -84,7 +90,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-child-before-after.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "ny-couple",
@@ -93,7 +100,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "presentation": "collage",
     "poster": "/media/works/postcard-new-year-couple-before-after.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "granddaughter",
@@ -102,7 +110,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "presentation": "result",
     "poster": "/media/works/postcard-new-year-granddaughter.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "dream",
@@ -118,7 +127,8 @@ export const media: MediaItem[] = [
     "category": "vision-board",
     "kind": "image",
     "poster": "/media/works/vision-board-financial-dream.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "seaside-home",
@@ -126,7 +136,8 @@ export const media: MediaItem[] = [
     "category": "vision-board",
     "kind": "image",
     "poster": "/media/works/vision-board-seaside-home.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "family",
@@ -135,7 +146,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "photoGroup": "family",
     "poster": "/media/works/family-1.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "family-2",
@@ -144,7 +156,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "photoGroup": "family",
     "poster": "/media/works/photoshoot-family-light.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "family-3",
@@ -153,7 +166,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "photoGroup": "family",
     "poster": "/media/works/photoshoot-family-cozy.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "mother-daughter",
@@ -162,7 +176,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "photoGroup": "mother-daughter",
     "poster": "/media/works/photoshoot-mother-daughter-elegant.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "mother-daughter-red",
@@ -171,7 +186,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "photoGroup": "mother-daughter",
     "poster": "/media/works/photoshoot-mother-daughter-red.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "child-candy",
@@ -180,7 +196,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "photoGroup": "children",
     "poster": "/media/works/photoshoot-child-candy.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "woman-red",
@@ -189,7 +206,8 @@ export const media: MediaItem[] = [
     "kind": "image",
     "photoGroup": "women",
     "poster": "/media/works/photoshoot-woman-red.webp",
-    "demo": false
+    "demo": false,
+    "fictionalCharacters": true
   },
   {
     "id": "mom",
@@ -198,7 +216,8 @@ export const media: MediaItem[] = [
     "kind": "video",
     "poster": "/media/works/mother-cartoon.webp",
     "demo": false,
-    "src": "/media/works/mother-cartoon.mp4"
+    "src": "/media/works/mother-cartoon.mp4",
+    "fictionalCharacters": true
   },
   {
     "id": "birthday",
@@ -207,7 +226,8 @@ export const media: MediaItem[] = [
     "kind": "video",
     "poster": "/media/works/birthday-cartoon.webp",
     "demo": false,
-    "src": "/media/works/birthday-cartoon.mp4"
+    "src": "/media/works/birthday-cartoon.mp4",
+    "fictionalCharacters": true
   },
   {
     "id": "santa",
@@ -225,7 +245,8 @@ export const media: MediaItem[] = [
     "kind": "video",
     "poster": "/media/works/musical-card.webp",
     "demo": false,
-    "src": "/media/works/musical-card.mp4"
+    "src": "/media/works/musical-card.mp4",
+    "fictionalCharacters": true
   },
   {
     "id": "song",
@@ -244,7 +265,8 @@ export const media: MediaItem[] = [
     "presentation": "video-frame",
     "poster": "/media/works/animation-family-portrait-vertical.webp",
     "demo": false,
-    "src": "/media/works/animation-family-portrait-vertical.mp4"
+    "src": "/media/works/animation-family-portrait-vertical.mp4",
+    "fictionalCharacters": true
   },
   {
     "id": "animation-horizontal",
@@ -254,7 +276,8 @@ export const media: MediaItem[] = [
     "presentation": "video-frame",
     "poster": "/media/works/animation-family-portrait-horizontal.webp",
     "demo": false,
-    "src": "/media/works/animation-family-portrait-horizontal.mp4"
+    "src": "/media/works/animation-family-portrait-horizontal.mp4",
+    "fictionalCharacters": true
   }
 ];
 export const productMedia: Record<string, string> = {

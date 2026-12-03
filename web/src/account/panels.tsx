@@ -58,13 +58,18 @@ function WorkMedia({ work }: { work: Work }) {
     return <>
       <img src={source} alt={`Тестовая иллюстрация «${work.title}»`}
         referrerPolicy="no-referrer" onError={() => setFailed(true)} />
-      {work.type === "postcards" && <a className="text-link" href={source.replace(/\/content$/, "/download")}
-        download="postcard.webp">Скачать открытку</a>}
+      <a className="text-link" href={source.replace(/\/content$/, "/download")}
+        download>{work.type === "postcards" ? "Скачать открытку" : "Скачать изображение"}</a>
     </>;
   }
-  if (!play) return <button className="button secondary" onClick={() => setPlay(true)}>
-    {work.kind === "audio" ? "Открыть аудиоплеер" : "Открыть видеоплеер"}
-  </button>;
+  if (!play) return <div className="account-actions">
+    <button className="button secondary" onClick={() => setPlay(true)}>
+      {work.kind === "audio" ? "Открыть аудиоплеер" : "Открыть видеоплеер"}
+    </button>
+    <a className="text-link" href={source.replace(/\/content$/, "/download")} download>
+      {work.kind === "audio" ? "Скачать песню" : "Скачать видео"}
+    </a>
+  </div>;
   const properties = {
     ref: (node: HTMLMediaElement | null) => { if (node) player.current = node; },
     controls: true, preload: "none", src: source, onError: () => setFailed(true),

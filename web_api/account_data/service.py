@@ -51,7 +51,7 @@ class SyntheticAccountData:
             state, verified = await order_status(db, item, native)
         if strict and not verified:
             raise APIError(409, 'ownership_unverified')
-        return OrderView(id=UUID(item['public_id']), product=item['product'], title=item['title'],
+        return OrderView(id=UUID(item['public_id']), product=PRODUCTS.get(item['product'], item['product']), title=item['title'],
                          state=state, created_at=item['created_at'])
 
     async def works(self, owner, limit, cursor, product=None):
@@ -76,6 +76,13 @@ class SyntheticAccountData:
                     payment = await one(db, """SELECT state FROM entitlement_reservations
                         WHERE id=? AND account_id=? AND generation_ref=?""",
                         (binding['reservation_id'], owner, f"web-postcard:{order['public_id']}:generation"))
+                    if payment is None:
+                        from shared_image_wallet import configured
+
+                        if configured(self.snapshot.path):
+                            payment = await one(db, '''SELECT state FROM shared_max_image_reservations
+                                WHERE id=? AND owner=? AND generation_ref=?''',
+                                                (binding['reservation_id'], owner, f"web-postcard:{order['public_id']}:generation"))
                     owned = payment == {'state': 'committed'}
                 if owned:
                     item = {**item, 'operation_id': f"web-postcard:{order['public_id']}:image",

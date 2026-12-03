@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { routes } from "./src/site.ts";
+import { readReleaseConfig } from "./scripts/release-config.mjs";
 
 export default defineConfig(({ command, mode, isPreview }) => {
   const port = Number(process.env.BOTMAX_TEST_API_PORT ?? 4186);
@@ -36,7 +37,12 @@ export default defineConfig(({ command, mode, isPreview }) => {
       },
     }],
     build: { manifest: false, target: "es2022" },
-    define: { __ACCOUNT_PREVIEW__: JSON.stringify(accountTest) },
+    define: {
+      __ACCOUNT_PREVIEW__: JSON.stringify(accountTest),
+      __WISH_RELEASE__: JSON.stringify(readReleaseConfig(
+        process.env.WISH_RELEASE_CONFIG, "preview", !accountTest && process.env.WISH_ENABLE_ANALYTICS === "true",
+      )),
+    },
     server: {
       host: "127.0.0.1",
       port: 4173,

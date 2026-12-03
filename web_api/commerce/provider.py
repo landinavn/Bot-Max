@@ -13,6 +13,8 @@ from image_service import (
     add_text_to_image, image_edit_payload, postcard_correction_payload, postcard_prompt, validate_card_text,
 )
 from .upload_storage import NORMAL_LIMIT, read_checked, thread_call
+from .render import VISION
+from image_service import vision_board_prompt
 
 BASE_URL = 'https://api.openai.com/v1/'
 MODE = 'mode_ny'
@@ -28,11 +30,12 @@ STATUS_CODES = {400: 'provider_rejected', 401: 'provider_configuration', 403: 'p
 class EditorProvider(Protocol):
     async def correct_editor(self, text, *, operation, authorize): ...
     async def generate_editor(self, theme, photo, text, *, operation, authorize): ...
+    async def generate_vision(self, category, photo, text, *, operation, authorize): ...
 
 
 class ProviderFailure(RuntimeError):
-    def __init__(self, code):
-        self.code = code
+    def __init__(self, code, *, definitive=False):
+        self.code, self.definitive = code, definitive
         super().__init__(code)
 
 
@@ -74,9 +77,10 @@ class MockOpenAI:
                         detail = json.loads(body)['error']['code']
                     except (ValueError, KeyError, TypeError, RecursionError):
                         detail = None
+                    definitive = response.status_code in (400, 422) and detail in ('moderation_blocked', 'invalid_image', 'invalid_request_error')
                     if detail == 'moderation_blocked':
                         code = 'provider_moderation'
-                    raise ProviderFailure(code)
+                    raise ProviderFailure(code, definitive=definitive)
                 if response.headers.get('content-type', '').partition(';')[0].lower() != 'application/json':
                     raise ProviderFailure('provider_invalid_response')
                 return body
@@ -108,6 +112,16 @@ class MockOpenAI:
             return await thread_call(render_response, raw, text)
 
 
+    async def generate_vision(self, category, photo, text, *, operation, authorize):
+        async with self.cpu:
+            with read_checked(photo.path, photo.version) as file:
+                prompt = vision_board_prompt(VISION[category] + ': ' + text)
+                raw = await self._call('images/edits', operation, authorize, maximum=RESPONSE_LIMIT, seconds=300,
+                    data=image_edit_payload(self.model, self.quality, prompt, SIZE),
+                    files={'image': ('source.webp', file, 'image/webp')})
+            return await thread_call(render_response, raw, None)
+
+
 def render_response(raw, text):
     try:
         items = json.loads(raw)['data']
@@ -131,7 +145,7 @@ def render_response(raw, text):
             if source.size != (1024, 1536) or getattr(source, 'n_frames', 1) != 1:
                 raise ValueError
             source.verify()
-        overlay = add_text_to_image(png.getvalue(), text, mode=MODE)
+        overlay = add_text_to_image(png.getvalue(), text, mode=MODE) if text is not None else png.getvalue()
         output = BytesIO()
         with Image.open(BytesIO(overlay), formats=['PNG']) as image:
             image.save(output, format='WEBP', quality=88, method=4)

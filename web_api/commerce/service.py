@@ -20,7 +20,10 @@ class SyntheticCommerce:
         self.payment = CoreCheckout(payment_scope, data.snapshot.path)
         self.data.payment = self.payment
         self.data.snapshot.core_orders = True
-        self.postcards = Postcards(self.store, data.ledger, self.consent, data.media, renderer)
+        from shared_image_wallet import SharedImageWallet, configured
+
+        self.finance = SharedImageWallet(data.ledger) if configured(self.store.path) else data.ledger
+        self.postcards = Postcards(self.store, self.finance, self.consent, data.media, renderer)
 
     async def trial(self, owner):
-        await claim_trial(self.store, self.data.ledger, owner)
+        await claim_trial(self.store, self.data.ledger, owner, shared=self.finance is not self.data.ledger)

@@ -9,7 +9,7 @@ from auth.errors import InvalidSession
 from pydantic import Field
 
 from privacy.models import Action, DocumentRef, Permission
-from web_api.commerce.catalog import PACKAGES
+from web_payment_checkout import image_offers
 from web_api.commerce.render import PHOTOS, THEMES, WISHES
 from web_api.dependencies import current_account, mutation
 from web_api.routes.privacy import ChallengeRequest, Consume, DocumentDetail, UUIDText, _execute
@@ -54,6 +54,8 @@ class CheckoutView(StrictSchema):
     expires_at: int
     payment_flow: Literal['prodamus_mock'] = 'prodamus_mock'
     payment_url: str | None
+    draft_id: UUIDText | None
+    draft_product: Literal['postcard', 'vision_board'] | None
     simulator: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')] | None
 
 
@@ -114,7 +116,9 @@ async def checkout_view(view, payment):
     state = await payment.display(view)
     intent = view.intent
     order = intent.order
-    return {'id': order.order_num[4:], 'state': state, 'expires_at': intent.deadline,
+    draft = await payment.image_draft(order)
+    return {'id': order.order_num[4:], 'draft_id': draft['id'] if draft else None,
+            'draft_product': draft['product'] if draft else None, 'state': state, 'expires_at': intent.deadline,
             'package': {'code': order.sku.rsplit('-', 1)[-1], 'version': order.offer_version,
                         'credits': intent.credits, 'amount_kopecks': order.amount_kopecks, 'currency': order.currency},
             'payment_url': view.payment_link if state == 'pending' else None,
@@ -131,7 +135,7 @@ def draft_view(row):
 async def packages(request: Request):
     authenticated = await owner(request)
     backend = request.app.state.commerce
-    return {'items': [asdict(item) for item in PACKAGES.values()],
+    return {'items': [asdict(item) for item in image_offers(int(backend.payment.scope.web.clock())).values()],
             'terms_accepted': await backend.consent.terms(authenticated),
             'sales_open': backend.payment.scope.web.issue_enabled,
             'generation_enabled': request.app.state.settings.web_postcard_generation_enabled,
@@ -160,7 +164,7 @@ async def latest_checkout(request: Request):
 async def read_checkout(request: Request, identifier: UUIDText):
     authenticated = await owner(request)
     backend = request.app.state.commerce
-    row = await backend.payment.read(authenticated, identifier)
+    row = await backend.payment.read(authenticated, identifier, product='postcards')
     return await checkout_view(row, backend.payment)
 
 
@@ -168,7 +172,7 @@ async def read_checkout(request: Request, identifier: UUIDText):
 async def reconcile_payment(request: Request, identifier: UUIDText, body: EmptyRequest):
     authenticated = await owner(request, change=True)
     payment = request.app.state.commerce.payment
-    return await checkout_view(await payment.read(authenticated, identifier), payment)
+    return await checkout_view(await payment.read(authenticated, identifier, product='postcards'), payment)
 
 
 @generation.get('', response_model=PostcardOptions)
@@ -178,7 +182,7 @@ async def options(request: Request):
     row = await backend.postcards.latest(authenticated)
     return {'themes': THEMES, 'photos': {key: value[0] for key, value in PHOTOS.items()}, 'wishes': WISHES,
             'latest': draft_view(row) if row else None,
-            'available': await backend.data.ledger.get_available(authenticated, 'image_credit', 'postcard')}
+            'available': await backend.finance.get_available(authenticated, 'image_credit', 'postcard')}
 
 
 @generation.post('/trial', response_model=OKResponse)

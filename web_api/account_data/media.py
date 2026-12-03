@@ -9,6 +9,7 @@ import re
 import stat
 from types import SimpleNamespace
 
+from media_lifecycle_runtime import operation_fence
 from private_media import Access, MediaError, Owner, PREFIX, PrivateMedia, media_limit
 from privacy.errors import PrivacyAccessDenied
 from privacy.models import Actor
@@ -105,18 +106,19 @@ def bounds(size, headers):
 async def stream(asset, start, end, recheck, *, cleanup=None):
     # Cancellation, short read and revocation all leave a closed file.
     try:
-        fd = os.open(asset.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as handle:
-            if version(os.fstat(handle.fileno())) != asset.version:
-                return
-            handle.seek(start)
-            left = end - start + 1
-            while left and await recheck():
-                chunk = await asyncio.to_thread(handle.read, min(left, CHUNK))
-                if not chunk or version(os.fstat(handle.fileno())) != asset.version:
+        async with operation_fence():
+            fd = os.open(asset.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as handle:
+                if version(os.fstat(handle.fileno())) != asset.version:
                     return
-                yield chunk
-                left -= len(chunk)
+                handle.seek(start)
+                left = end - start + 1
+                while left and await recheck():
+                    chunk = await asyncio.to_thread(handle.read, min(left, CHUNK))
+                    if not chunk or version(os.fstat(handle.fileno())) != asset.version:
+                        return
+                    yield chunk
+                    left -= len(chunk)
     except OSError:
         return
     finally:

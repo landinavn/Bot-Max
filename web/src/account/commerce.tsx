@@ -10,7 +10,7 @@ import { PostcardEditor } from "./postcard-editor.tsx";
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
 type Catalogue = { items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean };
 type Checkout = { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null;
-  payment_url: string | null };
+  payment_url: string | null; draft_id: string | null; draft_product: "postcard" | "vision_board" | null };
 type Draft = {
   id: string; theme: string; photo: string; wish: string; state: keyof typeof draftStates;
   requires_new_draft: boolean; work_id: string | null;
@@ -72,7 +72,9 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       setCheckout(null);
       setStep("simulator");
       try {
-        setCheckout(await api.commerceGet<Checkout>("/checkout/" + encodeURIComponent(id.replace(/^web-/, ""))));
+        const current = await api.commerceGet<Checkout>("/checkout/" + encodeURIComponent(id.replace(/^web-/, "")));
+        setCheckout(current);
+        if (offers.editor_enabled && current.draft_id) setStep("studio");
         setReturned(true);
       } catch (failure) {
         setError(errorMessage(failure));
@@ -134,7 +136,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
           <strong>{price(offer.amount_kopecks)}</strong>
         </label>)}
       </div>
-      <p>Пакет начисляет общие права на изображения. Сейчас в Web доступно создание новогодней открытки.</p>
+      <p>Пакет начисляет общие права на изображения. В тестовом редакторе можно создать новогоднюю открытку или карту желаний.</p>
       {!catalogue.terms_accepted && <>
         {!terms ? <button className="button secondary" disabled={!!busy} onClick={() => run("Загружаем условия…", async () => {
           const doc = (await api.documents()).documents.find(item => item.permission === "terms_acceptance");
@@ -183,7 +185,9 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
           await refreshOptions(); setStep("studio");
         })}>Перейти к созданию</button>}
     </section>}
-    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate} />}
+    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate}
+      initialDraft={returned ? checkout?.draft_id ?? undefined : undefined}
+      initialProduct={returned ? checkout?.draft_product ?? undefined : undefined} />}
     {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}
       refreshOptions={refreshOptions} navigate={navigate} />}
   </div>;

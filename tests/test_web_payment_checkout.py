@@ -239,7 +239,8 @@ async def test_return_is_read_only_and_existing_webhook_handles_only_max(store, 
     async with aiosqlite.connect(store.path) as db:
         async with db.execute('SELECT name FROM sqlite_schema WHERE type="table" ORDER BY name') as cursor:
             assert await cursor.fetchall() == [
-                ('web_checkout_terms',), ('web_payment_link_attempts',), ('web_payment_orders',),
+                ('web_checkout_drafts',), ('web_checkout_terms',), ('web_payment_link_attempts',),
+                ('web_payment_music_drafts',), ('web_payment_orders',),
             ]
 
 

@@ -1,5 +1,6 @@
 """Bind exact consent documents and a scoped challenge to a verified TEST draft."""
 
+from dataclasses import replace
 from hashlib import sha256
 from uuid import UUID
 
@@ -28,18 +29,27 @@ class PostcardPrivacy:
         self.service = backend.service
         self.mapper = ScopeMapper(key)
         self.gate = ProductGate(self.service._repository, POLICY)
+        self.vision_gate = ProductGate(self.service._repository, replace(POLICY, product=Product.VISION_BOARD))
         self.journal = DispatchJournal(self.service._repository)
+
+    def product(self, row):
+        return Product.VISION_BOARD if row.get('product') == 'vision_board' else PRODUCT
+
+    def gate_for(self, row):
+        return self.vision_gate if self.product(row) is Product.VISION_BOARD else self.gate
 
     def binding(self, row):
         actor = Actor.from_web(row['owner'])
-        order = self.mapper.order(actor.subject, PRODUCT, OrderSource.WEB_POSTCARD, UUID(row['id']).hex)
+        product = self.product(row)
+        source = OrderSource.WEB_VISION_BOARD if product is Product.VISION_BOARD else OrderSource.WEB_POSTCARD
+        order = self.mapper.order(actor.subject, product, source, UUID(row['id']).hex)
         material = self.mapper.material(actor.subject, order, MaterialSource.PRIVATE_MEDIA,
                                         UUID(row['material_id']).hex)
         return actor, material
 
     def context(self, row, stage):
         actor, material = self.binding(row)
-        return ProductContext(actor, PRODUCT, material.order_id, material,
+        return ProductContext(actor, self.product(row), material.order_id, material,
                               TEXT_INPUTS if stage is Stage.BEFORE_TEXT_PROVIDER else IMAGE_INPUTS,
                               stage, True, True)
 

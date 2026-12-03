@@ -622,20 +622,8 @@ def _crop_newyear_card(data: bytes) -> bytes:
             return output.getvalue()
 
 
-async def _generate_image_bytes(
-    photo_url: str, sphere: str, config: Config, count: int = 1, *, prompt_override: str | None = None,
-    style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
-    image_size: str = '1024x1536', identity_reference_urls: tuple[str, ...] | None = None,
-    local_style_reference: bytes | None = None,
-) -> list[bytes]:
-    from private_media import generation_policy
-    generation_policy(config, photo_url, style_reference_url, *(style_reference_urls or ()),
-                      *(identity_reference_urls or ()))
-    if image_size not in ('1024x1536', '1536x1024'):
-        raise ValueError('Неподдерживаемый формат кадра.')
-    if not config.image_api_key or not config.image_model:
-        raise GenerationNotConfigured("Задайте IMAGE_API_KEY и IMAGE_MODEL.")
-    prompt = (
+def vision_board_prompt(sphere: str) -> str:
+    return (
         "Create a realistic photographic vision board collage showing the person "
         "from the reference photo living their described dream.\n\n"
 
@@ -689,6 +677,22 @@ async def _generate_image_bytes(
 
         f"User's dream description: {sphere.strip()}"
     )
+
+
+async def _generate_image_bytes(
+    photo_url: str, sphere: str, config: Config, count: int = 1, *, prompt_override: str | None = None,
+    style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
+    image_size: str = '1024x1536', identity_reference_urls: tuple[str, ...] | None = None,
+    local_style_reference: bytes | None = None,
+) -> list[bytes]:
+    from private_media import generation_policy
+    generation_policy(config, photo_url, style_reference_url, *(style_reference_urls or ()),
+                      *(identity_reference_urls or ()))
+    if image_size not in ('1024x1536', '1536x1024'):
+        raise ValueError('Неподдерживаемый формат кадра.')
+    if not config.image_api_key or not config.image_model:
+        raise GenerationNotConfigured("Задайте IMAGE_API_KEY и IMAGE_MODEL.")
+    prompt = vision_board_prompt(sphere)
     if prompt_override is not None:
         prompt = prompt_override
     references = _photosession_style_references(style_reference_url, style_reference_urls)

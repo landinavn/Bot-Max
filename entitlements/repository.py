@@ -183,33 +183,39 @@ class EntitlementRepository:
         payload = dict(kind=kind, product=product, quantity=quantity, order_ref=order_ref, generation_ref=generation_ref)
         async with connect(self.path, self.timeout) as db:
             async with transaction(db):
-                await self._owner(db, owner)
-                previous = await self._previous(db, idempotency_key, owner, 'reserve', payload)
-                if previous: return await self._reservation(db, owner, previous)
-                found = await one(db, 'SELECT * FROM entitlement_reservations WHERE account_id=? AND generation_ref=?',
-                                  (owner, generation_ref))
-                if found:
-                    if any(found[k] != v for k, v in payload.items()):
-                        raise Conflict('Задание уже связано с другим резервом.')
-                    await self._remember(db, idempotency_key, owner, 'reserve', payload, found['id'])
-                    return Reservation(**found)
-                now = self.now()
-                lots = [g for g in await self._lots(db, owner) if self._eligible(g, kind, product, order_ref, now)]
-                if sum(g['quantity']-g['reserved']-g['consumed'] for g in lots) < quantity:
-                    raise InsufficientRights('Недостаточно доступных прав.')
-                rid = str(uuid4())
-                await db.execute('INSERT INTO entitlement_reservations VALUES(?,?,?,?,?,?,?,?,?)',
-                                 (rid, owner, kind, product, quantity, order_ref, generation_ref, 'reserved', now))
-                remaining = quantity
-                for g in lots:
-                    take = min(remaining, g['quantity']-g['reserved']-g['consumed'])
-                    if take:
-                        await db.execute('INSERT INTO entitlement_allocations VALUES(?,?,?)', (rid, g['id'], take))
-                        await self._ledger(db, g, 'reserve', take, idempotency_key, reservation=rid)
-                        remaining -= take
-                    if not remaining: break
-                await self._remember(db, idempotency_key, owner, 'reserve', payload, rid)
-                return await self._reservation(db, owner, rid)
+                return await self._reserve_in(db, owner, payload, idempotency_key)
+
+    async def _reserve_in(self, db, owner, payload, idempotency_key, *, lots=None):
+        kind, product, quantity, order_ref, generation_ref = (
+            payload[key] for key in ('kind', 'product', 'quantity', 'order_ref', 'generation_ref'))
+        await self._owner(db, owner)
+        previous = await self._previous(db, idempotency_key, owner, 'reserve', payload)
+        if previous: return await self._reservation(db, owner, previous)
+        found = await one(db, 'SELECT * FROM entitlement_reservations WHERE account_id=? AND generation_ref=?',
+                          (owner, generation_ref))
+        if found:
+            if any(found[k] != v for k, v in payload.items()):
+                raise Conflict('Задание уже связано с другим резервом.')
+            await self._remember(db, idempotency_key, owner, 'reserve', payload, found['id'])
+            return Reservation(**found)
+        now = self.now()
+        source = await self._lots(db, owner) if lots is None else lots
+        lots = [g for g in source if self._eligible(g, kind, product, order_ref, now)]
+        if sum(g['quantity']-g['reserved']-g['consumed'] for g in lots) < quantity:
+            raise InsufficientRights('Недостаточно доступных прав.')
+        rid = str(uuid4())
+        await db.execute('INSERT INTO entitlement_reservations VALUES(?,?,?,?,?,?,?,?,?)',
+                         (rid, owner, kind, product, quantity, order_ref, generation_ref, 'reserved', now))
+        remaining = quantity
+        for g in lots:
+            take = min(remaining, g['quantity']-g['reserved']-g['consumed'])
+            if take:
+                await db.execute('INSERT INTO entitlement_allocations VALUES(?,?,?)', (rid, g['id'], take))
+                await self._ledger(db, g, 'reserve', take, idempotency_key, reservation=rid)
+                remaining -= take
+            if not remaining: break
+        await self._remember(db, idempotency_key, owner, 'reserve', payload, rid)
+        return await self._reservation(db, owner, rid)
 
     async def _reservation(self, db, owner, rid):
         found = await one(db, 'SELECT * FROM entitlement_reservations WHERE id=? AND account_id=?', (rid, owner))
@@ -231,26 +237,29 @@ class EntitlementRepository:
                 raise InvalidOperation('Нужно подтверждение результата.')
             token(verification.evidence_ref)
         elif verification is not None: raise InvalidOperation('Недопустимое подтверждение.')
-        action = {'committed': 'commit', 'released': 'release'}.get(target, target)
-        payload = dict(reservation_id=rid, target=target, evidence=asdict(verification) if verification else None)
         async with connect(self.path, self.timeout) as db:
             async with transaction(db):
-                previous = await self._previous(db, key, owner, action, payload)
-                if previous: return await self._reservation(db, owner, previous)
-                current = await self._reservation(db, owner, rid)
-                if current.state != target:
-                    if (current.state in ('committed', 'released') or
-                        (target == 'submitting' and current.state != 'reserved') or
-                        (verification and verification.outcome == 'not_submitted' and current.state != 'reserved')):
-                        raise InvalidTransition('Результат не допускает эту операцию; резерв сохранён.')
-                    await db.execute('UPDATE entitlement_reservations SET state=? WHERE id=?', (target, rid))
-                    for a in await rows(db, 'SELECT * FROM entitlement_allocations WHERE reservation_id=?', (rid,)):
-                        g = await one(db, 'SELECT * FROM entitlement_grants WHERE id=?', (a['grant_id'],))
-                        parent = await one(db, "SELECT operation_id FROM entitlement_ledger WHERE reservation_id=? AND grant_id=? AND operation='reserve'", (rid, g['id']))
-                        await self._ledger(db, g, action, a['quantity'], key, reservation=rid,
-                                           parent=parent['operation_id'], metadata=payload['evidence'])
-                await self._remember(db, key, owner, action, payload, rid)
-                return await self._reservation(db, owner, rid)
+                return await self._transition_in(db, owner, rid, target, key, verification)
+
+    async def _transition_in(self, db, owner, rid, target, key, verification=None):
+        action = {'committed': 'commit', 'released': 'release'}.get(target, target)
+        payload = dict(reservation_id=rid, target=target, evidence=asdict(verification) if verification else None)
+        previous = await self._previous(db, key, owner, action, payload)
+        if previous: return await self._reservation(db, owner, previous)
+        current = await self._reservation(db, owner, rid)
+        if current.state != target:
+            if (current.state in ('committed', 'released') or
+                (target == 'submitting' and current.state != 'reserved') or
+                (verification and verification.outcome == 'not_submitted' and current.state != 'reserved')):
+                raise InvalidTransition('Результат не допускает эту операцию; резерв сохранён.')
+            await db.execute('UPDATE entitlement_reservations SET state=? WHERE id=?', (target, rid))
+            for a in await rows(db, 'SELECT * FROM entitlement_allocations WHERE reservation_id=?', (rid,)):
+                g = await one(db, 'SELECT * FROM entitlement_grants WHERE id=?', (a['grant_id'],))
+                parent = await one(db, "SELECT operation_id FROM entitlement_ledger WHERE reservation_id=? AND grant_id=? AND operation='reserve'", (rid, g['id']))
+                await self._ledger(db, g, action, a['quantity'], key, reservation=rid,
+                                   parent=parent['operation_id'], metadata=payload['evidence'])
+        await self._remember(db, key, owner, action, payload, rid)
+        return await self._reservation(db, owner, rid)
 
     async def commit(self, owner, reservation_id, *, verification, idempotency_key):
         return await self._transition(owner, reservation_id, 'committed', idempotency_key, verification)

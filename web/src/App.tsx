@@ -15,6 +15,8 @@ import {
   SectionHeading,
 } from "./components.tsx";
 import { trackEvent } from "./analytics.ts";
+import { AnalyticsControls, LegalPage } from "./Legal.tsx";
+import { legalPages } from "./release.ts";
 import { PrivateEntry } from "./account/entry.tsx";
 
 function ProductPage({ route }: { route: Route }) {
@@ -254,7 +256,9 @@ export function App({ route }: { route: Route }) {
               Найти свою идею
             </a>
           </section>
-        ) : (route.kind === "private" || route.kind === "legal") ? (
+        ) : route.kind === "legal" ? (
+          <LegalPage path={route.path as keyof typeof legalPages} />
+        ) : route.kind === "private" ? (
           <PrivateEntry route={route} />
         ) : (
           <section className="section container private-page">
@@ -267,6 +271,7 @@ export function App({ route }: { route: Route }) {
         )}
       </main>
       <Footer />
+      {route.kind !== "private" && route.kind !== "notfound" && <AnalyticsControls settings={route.path === "/legal/cookies"} />}
       <MobileNav />
     </>
   );

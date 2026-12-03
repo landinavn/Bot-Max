@@ -96,8 +96,6 @@ async def deliver(request, ref, *, attachment=False):
     stack = AsyncExitStack()
     try:
         asset, identity = await stack.enter_async_context(backend.open_content(owner, ref))
-        if attachment and asset.kind != 'image':
-            raise APIError(404, 'not_found')
         selected = bounds(asset.size, request.headers)
         if selected is None:
             await stack.aclose()
@@ -121,7 +119,8 @@ async def deliver(request, ref, *, attachment=False):
         if status == 206:
             headers['Content-Range'] = f'bytes {start}-{end}/{asset.size}'
         if attachment:
-            headers['Content-Disposition'] = 'attachment; filename="postcard.webp"'
+            filename = {'image': 'postcard.webp', 'audio': 'song.mp3', 'video': 'video.mp4'}[asset.kind]
+            headers['Content-Disposition'] = f'attachment; filename="{filename}"'
         return StreamingResponse(stream(asset, start, end, recheck, cleanup=stack.aclose), status_code=status,
                                  background=BackgroundTask(stack.aclose), headers=headers, media_type=MIME[asset.kind])
     except BaseException:

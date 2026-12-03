@@ -25,12 +25,8 @@ from config import Config
 from database import AUDIO_TARIFFS, valid_audio_tariff, photo_tariff_value, repeat_order_value, validate_repeat_invoice, get_photo_order, set_photo_payment_link, PHOTO_TARIFFS, get_cartoon_order, update_cartoon_order, CARTOON_TARIFFS, cartoon_tariff_value, get_musical_order, update_musical_order, MUSICAL_TARIFFS, create_payment_order, get_payment_order, create_audio_order, get_audio_order, update_audio_order, SONG_PROMO_PRODUCT
 from database import get_animation_order, update_animation_order, ANIMATION_TARIFFS
 
-PACKAGES = {
-    1: (9900, "1 генерация (Открытка)"),
-    3: (19900, "3 генерации"),
-    5: (29900, "5 генераций"),
-    15: (79900, "15 генераций"),
-}
+from generation_packages import PACKAGES
+
 logger = get_logger(__name__)
 
 SIGN_FIELDS = {"signature", "sign", "_payform_sign"}

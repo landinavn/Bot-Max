@@ -118,11 +118,11 @@ class Snapshot:
 async def order_status(db, entry, native_owner):
     table = entry['source']
     if table == 'web_postcards':
-        if entry['product'] != 'postcards' or entry['source_ref'] != entry['public_id']:
+        if entry['source_ref'] != entry['public_id']:
             return 'needs_review', False
         record = await one(db, 'SELECT * FROM web_postcards WHERE owner=? AND id=?',
                            (entry['account_id'], entry['source_ref']))
-        if record is None:
+        if record is None or entry['product'] != ('vision-board' if record.get('product') == 'vision_board' else 'postcards'):
             return 'needs_review', False
         state = record['state']
         if record.get('editor'):

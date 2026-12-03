@@ -96,7 +96,7 @@ try{
  await page.goto(base+'/ded-moroz#family');await page.waitForFunction(()=>document.querySelector('.family-options button:nth-child(2)').getAttribute('aria-pressed')==='true');
  await page.evaluate(()=>{window.events=[];window.addEventListener('wish:analytics',e=>window.events.push(e.detail));document.addEventListener('click',e=>{if(e.target.closest('a[target="_blank"]'))e.preventDefault();});});
  await page.locator('main a[target="_blank"]').first().click();assert.ok(await page.evaluate(()=>window.events.some(e=>e.name==='max_redirect')));
- assert.ok(!(await page.locator('main a[target="_blank"]').first().getAttribute('href')).includes('?'));
+ assert.equal(new URL(await page.locator('main a[target="_blank"]').first().getAttribute('href')).searchParams.get("start"), "ded_moroz");
  const touch=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,isMobile:true});const tp=await touch.newPage();await tp.goto(base);const tr=tp.getByRole('slider');await tr.scrollIntoViewIfNeeded();const tb=await tr.boundingBox();await tp.touchscreen.tap(tb.x+tb.width*.8,tb.y+tb.height/2);assert.ok(Number(await tr.inputValue())>65);await touch.close();
  const nojs=await browser.newContext({javaScriptEnabled:false});const np=await nojs.newPage();await np.goto(base+'/songs');assert.equal(await np.locator('h1').textContent(),'Ваша история. Свой припев.');assert.equal(await np.locator('.product-grid article').count(),3);await nojs.close();
  for(const [width,height] of [[1440,900],[393,852]]){

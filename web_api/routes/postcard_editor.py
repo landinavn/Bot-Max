@@ -13,20 +13,30 @@ from auth.errors import InvalidSession
 from privacy.errors import PrivacyError
 from privacy.models import Action, DocumentRef, Permission
 from web_api.account_data.media import stream
-from web_api.commerce.render import THEMES
+from web_api.commerce.render import THEMES, VISION
+from web_payment_checkout import image_offers
+from web_api.commerce.trial import eligible_for_trial
+from dataclasses import asdict
+from entitlements.repository import one
+from accounts.storage import connect
 from web_api.commerce.upload_storage import MIMES, RAW_LIMIT
 from web_api.dependencies import current_account
 from web_api.schemas import EmptyRequest, ErrorResponse, StrictSchema
 from web_api.security import APIError
 
-from .commerce import Permissions, ScopedChallenge, Theme, owner
+from .commerce import CheckoutRequest, CheckoutView, Package, Permissions, ScopedChallenge, Theme, checkout_view, owner
 from .privacy import ChallengeRequest, Consume, UUIDText, _execute
 
 router = APIRouter(prefix='/api/v1/commerce/editor', tags=['TEST postcard editor'])
 
 
+ImageProduct = Literal['postcard','vision_board']
+EditorTheme = Literal['winter','lights','travel','home','career','custom']
+
+
 class Create(StrictSchema):
-    theme: Theme
+    theme: EditorTheme
+    product: ImageProduct = 'postcard'
     idempotency_key: UUIDText
 
 
@@ -41,7 +51,8 @@ class Wish(StrictSchema):
 
 class Draft(StrictSchema):
     id: UUIDText
-    theme: Theme
+    theme: EditorTheme
+    product: ImageProduct
     expires_at: int
     state: Literal['draft', 'queued', 'running', 'blocked', 'unknown', 'ready', 'expired', 'cancelled']
     slot: UUIDText | None
@@ -54,12 +65,24 @@ class Draft(StrictSchema):
                    'provider_timeout', 'provider_unknown', 'provider_invalid_response', 'provider_moderation'] | None
 
 
+class Review(StrictSchema):
+    draft: Draft
+    available: int
+    after_generation: int | None
+    cost: Literal[1] = 1
+    trial_available: bool
+    sales_open: bool
+    terms_accepted: bool
+    offers: list[Package]
+    checkout: CheckoutView | None
+
+
 class WithdrawalSlots(StrictSchema):
     slots: list[UUIDText]
 
 
 class Options(StrictSchema):
-    themes: dict[Theme, str]
+    themes: dict[EditorTheme, str]
     available: int
     latest: Draft | None
     wish_limit: Literal[200, 300]
@@ -79,20 +102,20 @@ def session_check(request, account):
 
 
 @router.get('', response_model=Options)
-async def options(request: Request):
-    authenticated = await owner(request)
+async def options(request: Request, product: ImageProduct = 'postcard'):
+    authenticated = (await current_account(request, query_keys={'product'})).id
     editor = worker(request).editor
-    row = await editor.postcards.latest(authenticated, editor=True)
-    themes = {'winter': THEMES['winter']} if editor.private_media else THEMES
+    row = await editor.postcards.latest(authenticated, editor=True, product=product)
+    themes = VISION if product == 'vision_board' else ({'winter': THEMES['winter']} if editor.private_media else THEMES)
     return {'themes': themes, 'latest': await editor.status(row) if row else None, 'wish_limit': 200 if editor.private_media else 300,
-            'available': await editor.finance.get_available(authenticated, 'image_credit', 'postcard')}
+            'available': await editor.finance.get_available(authenticated, 'image_credit', product)}
 
 
 @router.post('', response_model=Draft)
 async def create(request: Request, body: Create):
     authenticated = await owner(request, change=True)
     editor = worker(request).editor
-    return await editor.status(await editor.create(authenticated, body.idempotency_key, body.theme))
+    return await editor.status(await editor.create(authenticated, body.idempotency_key, body.theme, body.product))
 
 
 @router.get('/{identifier}', response_model=Draft)
@@ -231,6 +254,40 @@ async def save_wish(request: Request, identifier: UUIDText, slot: UUIDText, body
     authenticated = await owner(request, change=True)
     editor = worker(request).editor
     return await editor.status(await editor.wish(authenticated, identifier, slot, body.wish))
+
+
+@router.get('/{identifier}/review', response_model=Review)
+async def review(request: Request, identifier: UUIDText):
+    authenticated = await owner(request)
+    editor = worker(request).editor
+    row = await editor.read(authenticated, identifier)
+    backend = request.app.state.commerce
+    available = await editor.finance.get_available(authenticated, 'image_credit', row['product'])
+    async with connect(editor.store.path, 3, readonly=True) as db:
+        linked = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?',
+                           (authenticated, identifier))
+    payment = backend.payment
+    checkout = await checkout_view(await payment.read(authenticated, linked['order_num'][4:]), payment) if linked else None
+    accepted = await backend.consent.terms(authenticated)
+    return {'draft': await editor.status(row), 'available': available, 'after_generation': available-1 if available else None,
+            'trial_available': not available and await eligible_for_trial(editor.store, authenticated, shared=editor.finance is not backend.data.ledger),
+            'sales_open': payment.scope.web.issue_enabled, 'terms_accepted': accepted, 'offers': [asdict(item) for item in image_offers(int(payment.scope.web.clock())).values()], 'checkout': checkout}
+
+
+@router.post('/{identifier}/checkout', response_model=CheckoutView)
+async def draft_checkout(request: Request, identifier: UUIDText, body: CheckoutRequest):
+    authenticated = await owner(request, change=True)
+    editor = worker(request).editor
+    row = await editor.read(authenticated, identifier)
+    editor.active(row)
+    if not row['wish'] or not row['photo_sha256']:
+        raise APIError(409, 'draft_incomplete')
+    await editor.require(row)
+    backend = request.app.state.commerce
+    if not await backend.consent.terms(authenticated):
+        raise APIError(409, 'terms_required')
+    current = await backend.payment.create(authenticated, body.package, body.idempotency_key, draft=identifier)
+    return await checkout_view(current, backend.payment)
 
 
 @router.post('/{identifier}/start', response_model=Draft, status_code=202)

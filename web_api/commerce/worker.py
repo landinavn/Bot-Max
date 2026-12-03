@@ -7,6 +7,7 @@ import os
 
 from accounts.storage import connect
 from entitlements.repository import one
+from media_lifecycle_runtime import fenced
 from privacy.errors import PrivacyError
 from safe_logging import get_logger
 from web_api.security import APIError
@@ -87,6 +88,7 @@ class PostcardWorker:
             except TimeoutError:
                 pass
 
+    @fenced
     async def tick(self):
         editor = self.editor
         now = editor.store.now()
@@ -163,6 +165,7 @@ class PostcardWorker:
                                  (error, identifier))
         return result or row
 
+    @fenced
     async def reconcile(self, owner, identifier):
         row = await self.editor.read(owner, identifier)
         async with connect(self.editor.store.path, 3, readonly=True) as db:

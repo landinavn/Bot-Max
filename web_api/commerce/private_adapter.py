@@ -153,10 +153,11 @@ class PrivatePostcardMedia:
         return Access(Owner('account', owner), role=role, order_id=order,
                       entitlements=frozenset({order}), private_required=True)
 
-    def put(self, owner, order, operation, data):
+    def put(self, owner, order, operation, data, *, product="postcard"):
         access = self.access(owner, order, 'service')
         config = self.storage.config
-        policy = PolicyStore(config).bind(select_policy(config, access.owner, 'postcards', operation, private_required=True))
+        policy_product = {'postcard': 'postcards', 'vision_board': 'vision_board'}[product]
+        policy = PolicyStore(config).bind(select_policy(config, access.owner, policy_product, operation, private_required=True))
         with policy_scope(policy):
             self.storage.put(data, 'image/webp', access, operation_id=operation, owner_access='order')
         return hashlib.sha256(data).hexdigest(), len(data)

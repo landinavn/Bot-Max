@@ -1,6 +1,6 @@
 """Synthetic Web checkout on the Payment Core order model. No settlement or live Web transport."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from hmac import compare_digest, digest
@@ -15,6 +15,9 @@ from zoneinfo import ZoneInfo
 from aiohttp import ClientError
 import aiosqlite
 
+import black_friday as friday
+from database import MUSICAL_TARIFFS
+from generation_packages import PACKAGES as STANDARD_PACKAGES
 from payment_identity import OrderIdentity
 from payment_identity_store import WEB_SCHEMA, WebOrderStore
 from prodamus import checked_payform_link, request_payform_link, signed_link_fields
@@ -47,6 +50,25 @@ CREATE TABLE IF NOT EXISTS web_payment_link_attempts (
     CHECK((state = 'link_ready') = (link IS NOT NULL))
 ) STRICT
 """
+MUSIC_DRAFT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS web_payment_music_drafts (
+    draft_id TEXT PRIMARY KEY NOT NULL,
+    owner TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('direct','upsell')),
+    source_work TEXT,
+    lyrics_approved_at INTEGER,
+    CHECK((mode='upsell')=(source_work IS NOT NULL)),
+    UNIQUE(owner, source_work)
+) STRICT
+"""
+DRAFT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS web_checkout_drafts (
+    order_num TEXT PRIMARY KEY NOT NULL REFERENCES web_checkout_terms(order_num),
+    owner TEXT NOT NULL,
+    draft_id TEXT NOT NULL,
+    UNIQUE(owner, draft_id)
+) STRICT
+"""
 CHECKOUT_QUERY = """
 SELECT o.*, t.credits, t.products, t.deadline, a.binding, a.state, a.link, a.started_at
 FROM web_payment_orders AS o
@@ -63,6 +85,9 @@ class Offer:
     version: str = 'TEST-postcards-1'
     currency: str = 'RUB'
 
+    product = 'postcards'
+    products = PRODUCTS
+
     @property
     def sku(self):
         return f'{self.version}-{self.code}'
@@ -73,9 +98,50 @@ class Offer:
 
 
 OFFERS = MappingProxyType({offer.code: offer for offer in (
-    Offer('one', 1, 9900), Offer('three', 3, 19900),
-    Offer('five', 5, 29900), Offer('fifteen', 15, 79900),
+    Offer(code, credits, STANDARD_PACKAGES[credits][0])
+    for code, credits in (('one', 1), ('three', 3), ('five', 5), ('fifteen', 15))
 )})
+
+
+@dataclass(frozen=True)
+class MusicOffer:
+    code: Literal['direct', 'upsell']
+    seasonal: bool = False
+
+    version = 'TEST-musical-1'
+    currency = 'RUB'
+    credits = 1
+
+    @property
+    def product(self):
+        return f'musical_{self.code}'
+
+    @property
+    def products(self):
+        return (self.product,)
+
+    @property
+    def sku(self):
+        return f'{self.version}-{self.code}'
+
+    @property
+    def amount_kopecks(self):
+        base = MUSICAL_TARIFFS[self.code][0]
+        return friday.discount(base) if self.seasonal else base
+
+    @property
+    def name(self):
+        return MUSICAL_TARIFFS[self.code][1]
+
+
+MUSIC_OFFERS = MappingProxyType({code: MusicOffer(code) for code in ('direct', 'upsell')})
+
+
+def image_offers(now):
+    if not friday.active(now):
+        return OFFERS
+    return {code: replace(offer, amount_kopecks=friday.discount(offer.amount_kopecks))
+            for code, offer in OFFERS.items()}
 
 
 class CheckoutConflict(ValueError):
@@ -115,15 +181,54 @@ class WebCheckoutStore(WebOrderStore):
             legacy = await _one(db, "SELECT 1 FROM sqlite_schema WHERE name='web_checkouts'")
             if legacy is not None:
                 raise CheckoutConflict('Reconcile the RC1 checkout tables before using this store')
-            for statement in (WEB_SCHEMA, CHECKOUT_SCHEMA, ATTEMPT_SCHEMA):
+            for statement in (WEB_SCHEMA, CHECKOUT_SCHEMA, ATTEMPT_SCHEMA, DRAFT_SCHEMA, MUSIC_DRAFT_SCHEMA):
                 await db.execute(statement)
             await db.commit()
 
-    async def create_checkout(self, owner, command, offer, now) -> str:
+    async def save_music_draft(self, owner, draft, mode, *, source_work=None):
+        """Persist a trusted workflow's draft. Approval is recorded independently."""
+        if (not _canonical_uuid(owner) or not _canonical_uuid(draft) or mode not in MUSIC_OFFERS
+                or (source_work is not None and not _canonical_uuid(source_work))
+                or (mode == 'upsell') != (source_work is not None)):
+            raise ValueError('Invalid music draft')
+        async with aiosqlite.connect(self.path.as_uri() + '?mode=rw', uri=True) as db:
+            await db.execute('BEGIN IMMEDIATE')
+            if not await _one(db, 'SELECT 1 FROM accounts WHERE id=?', (owner,)):
+                raise CheckoutConflict('Unknown owner')
+            if source_work is not None:
+                ready = await _one(db, """SELECT 1 FROM web_postcards
+                    WHERE work_id=? AND owner=? AND product='postcard' AND state='ready'""", (source_work, owner))
+                if not ready:
+                    raise CheckoutConflict('A completed owned postcard is required')
+                existing = await _one(db, 'SELECT draft_id FROM web_payment_music_drafts WHERE owner=? AND source_work=?',
+                                      (owner, source_work))
+                if existing:
+                    return existing[0]
+            previous = await _one(db, 'SELECT owner,mode,source_work FROM web_payment_music_drafts WHERE draft_id=?', (draft,))
+            if previous is not None and previous != (owner, mode, source_work):
+                raise CheckoutConflict('Draft already assigned')
+            if previous is None:
+                await db.execute("""INSERT INTO web_payment_music_drafts(draft_id,owner,mode,source_work)
+                                    VALUES (?,?,?,?)""", (draft, owner, mode, source_work))
+                await db.commit()
+            return draft
+
+    async def accept_music_review(self, owner, draft, now):
+        """Called only after the Web workflow records the reviewed song content."""
+        async with aiosqlite.connect(self.path.as_uri() + '?mode=rw', uri=True) as db:
+            await db.execute('BEGIN IMMEDIATE')
+            result = await db.execute("""UPDATE web_payment_music_drafts
+                SET lyrics_approved_at=COALESCE(lyrics_approved_at,?) WHERE draft_id=? AND owner=?""",
+                                      (int(now), draft, owner))
+            if result.rowcount != 1:
+                raise CheckoutConflict('Unknown music draft')
+            await db.commit()
+
+    async def create_checkout(self, owner, command, offer, now, *, draft=None) -> str:
         if not _canonical_uuid(owner):
             raise ValueError('Canonical Web account ID required')
-        if not _canonical_uuid(command):
-            raise ValueError('Canonical checkout command ID required')
+        if not _canonical_uuid(command) or (draft is not None and not _canonical_uuid(draft)):
+            raise ValueError('Canonical checkout command and draft IDs required')
         command_key = sha256(f'{owner}:{command}'.encode()).hexdigest()
         async with aiosqlite.connect(self.path.as_uri() + '?mode=rw', uri=True) as db:
             await db.execute('PRAGMA foreign_keys=ON')
@@ -131,11 +236,33 @@ class WebCheckoutStore(WebOrderStore):
             db.row_factory = aiosqlite.Row
             previous = await _one(db, CHECKOUT_QUERY + ' WHERE o.owner=? AND t.command_key=?', (owner, command_key))
             if previous is not None:
-                if previous['sku'] != offer.sku:
-                    raise CheckoutConflict('Checkout command already bound to a different offer')
+                saved = await _one(db, 'SELECT draft_id FROM web_checkout_drafts WHERE order_num=?', (previous['order_num'],))
+                if previous['sku'] != offer.sku or (saved['draft_id'] if saved else None) != draft:
+                    raise CheckoutConflict('Checkout command already bound to a different purchase')
                 return previous['order_num']
+            if draft is not None:
+                existing = await _one(db, CHECKOUT_QUERY + """
+                    WHERE o.order_num=(SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?)
+                """, (owner, draft))
+                if existing:
+                    if existing['product'] != offer.product:
+                        raise CheckoutConflict('Draft already linked to a different product')
+                    return existing['order_num']
+                if offer.product == 'postcards':
+                    valid = await _one(db, """SELECT 1 FROM web_postcards WHERE id=? AND owner=? AND editor=1
+                        AND state='draft' AND cancelled=0 AND expires>? AND photo_sha256 IS NOT NULL AND wish!=''""",
+                                       (draft, owner, now))
+                else:
+                    valid = await _one(db, """SELECT 1 FROM web_payment_music_drafts
+                        WHERE draft_id=? AND owner=? AND mode=?
+                        AND (mode='direct' OR (source_work IS NOT NULL AND lyrics_approved_at<=?))""",
+                                       (draft, owner, offer.code, now))
+                if not valid:
+                    raise CheckoutConflict('The draft is no longer available for checkout')
+            elif offer.product != 'postcards':
+                raise CheckoutConflict('Music must belong to a saved draft')
             order = self._new_order(
-                owner, product='postcards', sku=offer.sku, offer_version=offer.version,
+                owner, product=offer.product, sku=offer.sku, offer_version=offer.version,
                 amount_kopecks=offer.amount_kopecks, currency=offer.currency, product_name=offer.name,
             )
             await self._insert_order(db, order)
@@ -143,8 +270,10 @@ class WebCheckoutStore(WebOrderStore):
             deadline = (now + CHECKOUT_TTL) // 60 * 60
             await db.execute(
                 'INSERT INTO web_checkout_terms (order_num,command_key,credits,products,deadline) VALUES (?,?,?,?,?)',
-                (order.order_num, command_key, offer.credits, json.dumps(PRODUCTS), deadline),
+                (order.order_num, command_key, offer.credits, json.dumps(offer.products), deadline),
             )
+            if draft is not None:
+                await db.execute('INSERT INTO web_checkout_drafts VALUES (?,?,?)', (order.order_num, owner, draft))
             await db.commit()
             return order.order_num
 
@@ -263,12 +392,21 @@ class WebCheckoutService:
         self.clock = clock
         self.issue_enabled = issue_enabled
 
-    async def create(self, owner: str, *, package: str, command: str) -> CheckoutView:
+    async def create(self, owner: str, *, package: str, command: str, draft=None) -> CheckoutView:
         if not self.issue_enabled:
             raise CheckoutConflict('New Web links are paused')
         if not isinstance(package, str) or package not in OFFERS:
             raise ValueError('Unknown Web package')
-        order_num = await self.store.create_checkout(owner, command, OFFERS[package], int(self.clock()))
+        now = int(self.clock())
+        order_num = await self.store.create_checkout(owner, command, image_offers(now)[package], now, draft=draft)
+        return await self.issue_link(owner, order_num)
+
+    async def create_music(self, owner: str, *, mode: str, command: str, draft: str) -> CheckoutView:
+        if not self.issue_enabled:
+            raise CheckoutConflict('New Web links are paused')
+        now = int(self.clock())
+        offer = replace(MUSIC_OFFERS[mode], seasonal=friday.active(now))
+        order_num = await self.store.create_checkout(owner, command, offer, now, draft=draft)
         return await self.issue_link(owner, order_num)
 
     async def issue_link(self, owner: str, order_num: str) -> CheckoutView | None:

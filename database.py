@@ -953,38 +953,6 @@ async def get_stats_by_source(source_name: str, admin_id: int | None = None) -> 
     }
 
 
-async def register_shared_image(image_url: str) -> str:
-    """Сохранить короткую ссылку на уже созданное изображение, независимо от FSM."""
-    from private_media import is_private, is_signed_url, MediaAccessDenied
-    if is_private(image_url) or is_signed_url(image_url):
-        raise MediaAccessDenied('Private media requires explicit recipient permission')
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
-        await db.execute(
-            "INSERT INTO shared_images (token, image_url) VALUES (?, ?) ON CONFLICT(image_url) DO NOTHING",
-            (token_urlsafe(16), image_url),
-        )
-        async with db.execute("SELECT token FROM shared_images WHERE image_url = ?", (image_url,)) as cursor:
-            row = await cursor.fetchone()
-        await db.commit()
-        return row[0]
-
-
-async def get_shared_image(key: str) -> str | None:
-    # Принимаются только зарегистрированные результаты. Внешний URL из payload
-    # не скачивается произвольно; поддержан и старый формат share_<image_url>.
-    if not isinstance(key, str) or not 1 <= len(key) <= 2048:
-        return None
-    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
-        async with db.execute(
-            "SELECT image_url FROM shared_images WHERE token = ? OR image_url = ?", (key, key)
-        ) as cursor:
-            row = await cursor.fetchone()
-            if row:
-                from private_media import is_private
-                return None if is_private(row[0]) else row[0]
-            return None
-
-
 SONG_PROMO_PRODUCT = 'Песня в подарок (Скидка 20%)'
 AUDIO_TARIFFS = {'fun': (15900, 'Песня по фану'), 'gift': (29000, 'Песня в подарок')}
 

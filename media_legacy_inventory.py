@@ -68,7 +68,7 @@ def _matchers(config):
     return [replace(config, storage_public_base_url=base) for base in bases]
 
 
-def database_references(path, config):
+def database_references(path, config, *, strict=False):
     references = defaultdict(set)
     matchers = _matchers(config)
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
@@ -95,6 +95,8 @@ def database_references(path, config):
                         try:
                             value = json.loads(text)
                         except (ValueError, RecursionError):
+                            if strict:
+                                raise ValueError("A stored dependency could not be decoded") from None
                             continue
                     for _, leaf in _walk(value):
                         try:

@@ -66,6 +66,7 @@ async def main() -> None:
             use_create_task=True,
             event_isolation=SimpleEventIsolation(),
         )
+        from media_dependency_inventory import install_fsm_snapshot, stop_fsm_snapshot
         from private_media import MediaScopeMiddleware
         dispatcher.register_outer_middleware(EmergencyHoldMiddleware(config))
         dispatcher.register_outer_middleware(ServiceRecoveryMiddleware(config))
@@ -90,6 +91,7 @@ async def main() -> None:
         dm_task = None
         musical_worker = PaidMusicalWorker(bot, bot_link=config.bot_link,admin_user_id=config.admin_user_id)
         audio_worker = PaidAudioWorker(bot, payments=payments, admin_user_id=config.admin_user_id)
+        fsm_inventory = await install_fsm_snapshot(dispatcher)
         try:
             if not pause_workers and recovery.allowed('ded_moroz') and config.admin_user_id is not None:
                 from ded_moroz import Worker as DedMorozWorker
@@ -178,7 +180,10 @@ async def main() -> None:
                 if webhook_runner is not None:
                     await webhook_runner.cleanup()
             finally:
-                await dispatcher.shutdown()
+                try:
+                    await stop_fsm_snapshot(fsm_inventory)
+                finally:
+                    await dispatcher.shutdown()
 
 
 if __name__ == "__main__":

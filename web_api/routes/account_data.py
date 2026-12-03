@@ -84,8 +84,10 @@ async def content(request: Request, ref: UUID):
 
 
 @router.get('/works/{ref}/download', response_class=StreamingResponse, responses={
-    200: {'description': 'Authorized postcard download', 'content': {
-        'image/webp': {'schema': {'type': 'string', 'format': 'binary'}}}},
+    200: {'description': 'Authorized media download', 'content': MEDIA_TYPES},
+    206: {'description': 'Authorized single byte range', 'content': MEDIA_TYPES},
+    409: {'model': ErrorResponse, 'description': 'Media no longer available or ownership unverified'},
+    416: {'model': ErrorResponse, 'description': 'Invalid or unsatisfiable range'},
 })
 async def download(request: Request, ref: UUID):
     return await deliver(request, str(ref), attachment=True)

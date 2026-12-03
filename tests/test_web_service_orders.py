@@ -71,6 +71,13 @@ async def test_song_purchase_review_worker_and_private_download(tmp_path, produc
         assert reply.status_code == 200 and reply.headers['content-type'] == 'audio/mpeg'
         assert reply.content == (await c.get(file_path)).content
         error(await other.get(file_path), 404, 'not_found')
+        app.state.account_data.media_clock = lambda: result['available_until']
+        error(await c.get(file_path), 409, 'material_unavailable')
+        work = await c.get(file_path.removesuffix('/download'))
+        assert work.status_code == 200 and work.json()['state'] == 'unavailable'
+        assert work.json()['content_available'] is False
+        expired = (await c.get(path)).json()
+        assert expired['checkout']['id'] == checkout['id'] and expired['checkout']['state'] == 'paid'
         assert not await jobs.tick()
 
 

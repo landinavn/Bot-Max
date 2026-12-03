@@ -1225,7 +1225,7 @@ async def create_prepaid_musical_order(order_id: str, user_id: int, mode: str):
 
 
 @checkout_policy('musical_card', getter='get_musical_order')
-async def create_prepaid_musical_upsell(order_id: str, user_id: int, image_url: str, draft: dict):
+async def create_prepaid_musical_upsell(order_id: str, user_id: int, image_url: str, draft: dict, *, source_postcard_id=None):
     """Freeze the existing card and reviewed song before requesting payment."""
     from audio_service import validate_song_arguments
     parsed = urlsplit(image_url)
@@ -1238,12 +1238,60 @@ async def create_prepaid_musical_upsell(order_id: str, user_id: int, image_url: 
     await check_for_user(image_url,user_id,kind='image')
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE')
+        if source_postcard_id is not None:
+            async with db.execute("SELECT result_url FROM postcard_requests WHERE request_id=? AND user_id=? "
+                                  "AND status IN ('generated','delivered')", (source_postcard_id, user_id)) as cursor:
+                card = await cursor.fetchone()
+            if not card:
+                raise ValueError('Открытка недоступна.')
+            prior = await _open_upsell_for_postcard(db, source_postcard_id, user_id, card[0])
+            if prior:
+                return prior[0]
         result = await _create_repeat_order(db, 'musical_orders', order_id,
             {'user_id': user_id, 'image_url': image_url, 'audio_url': '', 'tariff': 'upsell',
              'prepaid': 1, 'input_ready': 0, 'draft': json.dumps(saved, ensure_ascii=False),
-             'input_stage': 'phrase'}, *MUSICAL_TARIFFS['upsell'], category=None)
+             'input_stage': 'phrase', 'source_postcard_id': source_postcard_id},
+            *MUSICAL_TARIFFS['upsell'], category=None)
         await db.commit()
         return result
+
+
+async def _open_upsell_for_postcard(db, request_id, user_id, original):
+    async with db.execute("""
+        SELECT order_id FROM musical_orders
+        WHERE user_id=? AND tariff='upsell' AND delivered=0
+          AND (source_postcard_id=? OR (source_postcard_id IS NULL AND image_url=?))
+        ORDER BY status='paid' DESC, created_at, order_id LIMIT 1
+    """, (user_id, request_id, original)) as cursor:
+        return await cursor.fetchone()
+
+
+async def get_open_upsell_for_postcard(request_id, user_id, original):
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        row = await _open_upsell_for_postcard(db, request_id, user_id, original)
+    return await get_musical_order(row[0]) if row else None
+
+
+def can_replace_paid_upsell_image(order, user_id):
+    return bool(order and order["user_id"] == user_id and order["status"] == "paid"
+                and order["tariff"] == "upsell" and order["prepaid"] and order["input_ready"]
+                and order["audio_url"] and order["failed"] and not order["delivered"]
+                and not order["result_url"] and order["error"] == "render_or_delivery_failed")
+
+
+async def replace_paid_upsell_image(order_id, user_id, old_image, new_image):
+    """Retry rendering the same paid order with its existing audio, never resubmit a song."""
+    await check_for_user(new_image, user_id, kind="image")
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        cursor = await db.execute("""
+            UPDATE musical_orders SET image_url=?,failed=0,attempts=0,next_attempt_at=0,error=NULL
+            WHERE order_id=? AND user_id=? AND image_url=? AND status='paid'
+              AND tariff='upsell' AND prepaid=1 AND input_ready=1 AND length(audio_url)>0
+              AND running=0 AND delivered=0 AND failed=1 AND COALESCE(result_url, '')=''
+              AND error='render_or_delivery_failed'
+        """, (new_image, order_id, user_id, old_image))
+        await db.commit()
+        return cursor.rowcount == 1
 
 
 async def save_musical_draft(order_id: str, user_id: int, data: dict, stage: str):
@@ -1662,7 +1710,8 @@ async def _init_repeat_promos(db):
         if table=='musical_orders':
             fields.update(prepaid='INTEGER NOT NULL DEFAULT 0',input_ready='INTEGER NOT NULL DEFAULT 1',
                           user_notified='INTEGER NOT NULL DEFAULT 0',mode="TEXT NOT NULL DEFAULT ''",
-                          draft="TEXT NOT NULL DEFAULT '{}'",input_stage="TEXT NOT NULL DEFAULT 'photo'")
+                          draft="TEXT NOT NULL DEFAULT '{}'",input_stage="TEXT NOT NULL DEFAULT 'photo'",
+                          source_postcard_id='TEXT')
         for column,definition in fields.items():
             if column not in columns:
                 await db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')

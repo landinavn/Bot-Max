@@ -239,3 +239,34 @@ async def test_legacy_pending_invoice_is_reused_only_for_the_same_song(credit_db
     else:
         assert key == 'music_legacy'
     handlers.generate_song.assert_not_awaited()
+
+
+async def test_reload_recovers_paid_card_using_existing_audio_without_payment_or_provider_post(credit_db):
+    await database.create_postcard_request('paid-card', 456, {'event': 'mother', 'text': ''})
+    assert await database.reserve_postcard_credit('paid-card', 456, admin=True)
+    assert await database.postcard_submission('paid-card', 456)
+    assert await database.postcard_generated('paid-card', 456, IMAGE)
+    calls = await asyncio.gather(*[
+        database.create_prepaid_musical_upsell(f'music_reupload_{index}', 456, IMAGE, DRAFT,
+                                               source_postcard_id='paid-card')
+        for index in range(2)
+    ])
+    key = calls[0]
+    assert calls == [key, key]
+    assert await database.mark_musical_paid(key, 'paid-reupload')
+    await database.set_musical_inputs(key, 456, IMAGE, AUDIO)
+    await database.update_musical_order(key, failed=1, attempts=3, error='render_or_delivery_failed')
+    initial = await database.get_musical_order(key)
+    assert not database.can_replace_paid_upsell_image(initial, 457)
+    assert database.can_replace_paid_upsell_image(initial, 456)
+    replacement = 'https://cdn.example/reuploaded.png'
+    assert not await database.replace_paid_upsell_image(key, 457, IMAGE, replacement)
+    assert await database.replace_paid_upsell_image(key, 456, IMAGE, replacement)
+    assert not await database.replace_paid_upsell_image(key, 456, IMAGE, replacement)
+    resumed = worker()
+    await resumed.process(key)
+    resumed.song_generator.assert_not_awaited()
+    resumed.song_waiter.assert_not_awaited()
+    resumed.renderer.assert_awaited_once_with(replacement, AUDIO)
+    final = await database.get_musical_order(key)
+    assert final['delivered'] and final['provider_payment_id'] == initial['provider_payment_id'] and final['amount_kopecks'] == 14900

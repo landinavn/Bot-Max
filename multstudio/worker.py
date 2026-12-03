@@ -307,7 +307,11 @@ class Worker:
             text='🎉 Мультфильм собран! Скачайте или отправьте в соцсети.'
             keyboard.row(download_button(text='📥 Скачать MP4',url=public_url))
         attachments.append(result_keyboard(keyboard))
-        return await self.bot.send_message(user_id=self.admin_id,text=text,attachments=attachments)
+        sent = await self.bot.send_message(user_id=self.admin_id, text=text, attachments=attachments)
+        from media_retention import observe_delivery
+
+        await observe_delivery("multstudio", job_id, self.admin_id, sent, media)
+        return sent
 
     async def lane(self):
         while True:

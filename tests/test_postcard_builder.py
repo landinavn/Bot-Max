@@ -295,7 +295,8 @@ async def test_delivery_error_reuses_saved_image_and_single_charge(flow):
 
 def test_result_button_requests_delivery_not_a_second_generation():
     labels=[button.text for row in builder.result_keyboard('synthetic-request').payload.buttons for button in row]
-    assert labels==['🎵 Наложить песню на открытку — 149 ₽','📥 Получить открытку ещё раз','✨ Создать новую открытку','🏠 Главное меню']
+    assert labels == ['🎵 Наложить песню на открытку — 149 ₽', '📷 Загрузить готовую открытку для песни',
+                      '📥 Получить открытку ещё раз', '✨ Создать новую открытку', '✨ Оживить фото', '🏠 Главное меню']
 
 
 @pytest.mark.parametrize('event,template,photo',[
@@ -322,3 +323,22 @@ async def test_music_upsell_cannot_be_started_before_card_is_ready(flow):
     await tap(flow,'action','music',token=key)
     assert not (await flow[1].get_data()).get('video_flow')
     flow[2].assert_not_awaited()
+
+
+async def test_existing_card_reupload_does_not_consume_a_card_credit_or_generate(flow):
+    router, context, generator = flow
+    await database.grant_free_trial(456)
+    key = await begin(flow)
+    await tap(flow, 'action', 'confirm')
+    balance = (await database.get_user(456))['balance']
+    await context.clear()
+    await tap(flow, 'action', 'music_reload', token=key, user=999)
+    assert await context.get_state() != builder.PostcardBuilderStates.music_photo
+    await tap(flow, 'action', 'music_reload', token=key)
+    assert await context.get_state() == builder.PostcardBuilderStates.music_photo
+    url = 'https://photo.example/reuploaded.png'
+    await function(router, 'postcard_music_photo')(make_event(photos=(url,)), context)
+    assert (await context.get_data())['video_source_image'] == url
+    assert (await context.get_data())['music_builder_request'] == key
+    assert (await database.get_user(456))['balance'] == balance
+    generator.assert_awaited_once()

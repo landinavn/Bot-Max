@@ -15,6 +15,7 @@ from media_legacy_inventory import _review, database_references
 SOURCES = frozenset({"fsm", "provider_jobs", "studio_projects", "manual_orders", "redelivery", "incident"})
 SHARE = ("active", "shared_image")
 MAX_AGE = 86400
+FSM_MAX_AGE = 300
 MAX_FILE = 4 * 1024 * 1024
 
 
@@ -67,7 +68,8 @@ def _dependencies(snapshot, now):
                 or not all(isinstance(key, str) and key for key in keys)):
             raise ValueError("Invalid dependency inventory")
         active.update(keys)
-        if inventory.get("complete") is True and 0 <= now - timestamp < MAX_AGE:
+        max_age = FSM_MAX_AGE if name == "fsm" else MAX_AGE
+        if inventory.get("complete") is True and 0 <= now - timestamp < max_age:
             incomplete.discard(name)
     return active, sorted(incomplete)
 
@@ -158,7 +160,7 @@ def main():
         if args.review:
             _protected(args.review)
         review = _review(args.review)
-        refs = database_references(args.db, config)
+        refs = database_references(args.db, config, strict=True)
         with closing(signed_legacy_sdk(config)) as sdk:
             plan = build_plan(sdk, refs, review, snapshot, observed)
         if prior is not None:

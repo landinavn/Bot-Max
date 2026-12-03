@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import shutil
-import tempfile
+from media_scratch import temporary_media
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -111,7 +111,7 @@ async def merge_video_and_audio(video_url: str, audio_url: str) -> str:
     settings = Config.from_env()
     client = await asyncio.to_thread(_storage_client, settings)
     try:
-        with tempfile.TemporaryDirectory(prefix='video-merge-') as directory:
+        with temporary_media(prefix='video-merge-') as directory:
             source_video, source_audio, target = (Path(directory)/name for name in ('video.mp4', 'audio.mp3', 'output.mp4'))
             logger.info('Скачиваю видео и песню для склейки.')
             async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
@@ -144,7 +144,7 @@ async def create_musical_video(image_url: str, audio_url: str, *, animated_video
     settings = Config.from_env()
     client = await asyncio.to_thread(_storage_client, settings)
     try:
-        with tempfile.TemporaryDirectory(prefix='musical-card-') as directory:
+        with temporary_media(prefix='musical-card-') as directory:
             image, audio, target = (Path(directory)/name for name in ('image.jpg', 'audio.mp3', 'output.mp4'))
             logger.info('Скачиваю картинку и полную песню для музыкальной открытки.')
             async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
@@ -177,7 +177,7 @@ async def archive_video(video_url):
     if is_private(video_url):
         return video_url
     settings = Config.from_env()
-    with tempfile.TemporaryDirectory(prefix='legacy-video-archive-') as directory:
+    with temporary_media(prefix='legacy-video-archive-') as directory:
         path = Path(directory) / 'result.mp4'
         async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
             await _download(http, video_url, path, 128 * 1024 * 1024)
@@ -201,7 +201,7 @@ async def upload_video_for_max(bot, video_url: str):
     """Загрузить MP4 в MAX, чтобы отправить сам видеофайл вместе со ссылкой."""
     from maxapi.types import InputMedia
     from maxapi.enums.upload_type import UploadType
-    with tempfile.TemporaryDirectory(prefix='max-musical-video-') as directory:
+    with temporary_media(prefix='max-musical-video-') as directory:
         path = Path(directory)/'musical-card.mp4'
         async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
             await _download(http, video_url, path, 128 * 1024 * 1024)
@@ -221,7 +221,7 @@ async def upload_audio_for_max(bot, audio_url: str):
     """Отправить короткое превью аудиовложением, без полного трека или картинки."""
     from maxapi.types import InputMedia
     from maxapi.enums.upload_type import UploadType
-    with tempfile.TemporaryDirectory(prefix='max-cartoon-preview-') as directory:
+    with temporary_media(prefix='max-cartoon-preview-') as directory:
         path = Path(directory)/'preview.mp3'
         async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
             await _download(http, audio_url, path, 32 * 1024 * 1024)

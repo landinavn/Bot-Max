@@ -4,7 +4,7 @@ import shutil
 import os
 import time
 from uuid import uuid4
-import tempfile
+from media_scratch import temporary_media
 from pathlib import Path
 
 import httpx
@@ -144,7 +144,7 @@ async def generate(data, reference_url, audio_url, *, checkpoint, progress):
     animation=HeyGenAdapter(key)
     client=await asyncio.to_thread(_storage_client,settings)
     try:
-        with tempfile.TemporaryDirectory(prefix='mother-story-') as directory:
+        with temporary_media(prefix='mother-story-') as directory:
             root=Path(directory);audio=root/'song.mp3'
             async with httpx.AsyncClient(timeout=120,trust_env=False,follow_redirects=False) as http:
                 await _download(http,audio_url,audio,32*1024*1024)

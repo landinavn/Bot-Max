@@ -33,12 +33,15 @@ def create_max_bot(token):
 TYPES = {"image": "fixture.png", "audio": "fixture.mp3", "video": "fixture.mp4"}
 MAX_BYTES = 16 * 1024 * 1024
 RESPONSE_BYTES = 128 * 1024
+ERROR_BYTES = 4096
 MAX_ORIGIN = "https://platform-api2.max.ru"
 BOT_USERNAME = "se14596751_1_bot"
 HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,249}[a-z0-9])?\.[a-z]{2,24}")
 POSITIVE_ID = re.compile(r"[1-9][0-9]{0,18}")
 SERVICE_SETTINGS = {"MAX_BOT_TOKEN", "ADMIN_USER_ID", "MAX_API_CA_FILE"}
 MIME_TYPES = {"image": "image/png", "audio": "audio/mpeg", "video": "video/mp4"}
+PUBLIC_MAX_CODES = {"access.denied", "attachment.not.ready", "chat.denied", "chat.not.found",
+                    "message.not.found", "not.found", "proto.payload", "rate.limit"}
 
 
 def _protected(path):
@@ -171,13 +174,15 @@ async def _attachment_url(bot, attachment):
     return url
 
 
-async def _fetch_attachment(bot, http, attachment, hosts, *, url=None, synthetic=False):
+async def _fetch_attachment(bot, http, attachment, hosts, *, url=None, synthetic=False, stage=None):
     kind = _type(attachment)
     url = url or await _attachment_url(bot, attachment)
     if not url:
         return False
     async with http.stream("GET", _confined_url(url, hosts)) as response:
         if response.status_code != 200:
+            if stage is not None:
+                raise HTTPFailure(stage, "GET", response.status_code, "cdn_http_error")
             return False
         content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
         if not (content_type.startswith(kind + "/") or content_type == "application/octet-stream"):
@@ -303,6 +308,18 @@ class ProbeError(ValueError):
     """Fixed labels only. Never include a response, URL, token or identifier."""
 
 
+class HTTPFailure(ProbeError):
+    def __init__(self, stage, method, status, code):
+        super().__init__(f"max_http_{status}" if status != 200 else "max_api_rejected")
+        self.details = {"stage": stage, "method": method, "http_status": status, "api_code": code}
+        self.status = status
+
+
+def _api_code(data):
+    code = data.get("code") if isinstance(data, dict) else None
+    return code if isinstance(code, str) and code in PUBLIC_MAX_CODES else "unclassified_max_error"
+
+
 def _pid():
     output = subprocess.run(
         ["/usr/bin/systemctl", "show", "botmax.service", "--property=MainPID", "--value"],
@@ -372,12 +389,20 @@ def _cdn(url):
     return host
 
 
-def _approve_hosts(urls, prompt):
+def _approve_hosts(urls, prompt, path, session):
     hosts = {_cdn(url) for url in urls}
-    print(json.dumps({prompt: sorted(hosts)}), flush=True)
+    approved = set(session.get("approved_hosts", ()))
+    new = hosts - approved
+    if not new:
+        return hosts
+    if len(approved | hosts) > 30:
+        raise ProbeError("too_many_attachment_hosts")
+    print(json.dumps({prompt: sorted(new)}), flush=True)
     answer = set(input("Сверьте хосты MAX и введите их через пробел: ").strip().lower().split())
-    if not hosts or hosts != answer:
+    if new != answer:
         raise ProbeError("max_media_hosts_not_confirmed")
+    session["approved_hosts"] = sorted(approved | hosts)
+    _save(path, session)
     return hosts
 
 
@@ -391,49 +416,63 @@ class CommercialClient:
     def __init__(self, http, token, admin):
         self.http, self.token, self.admin = http, token, admin
 
-    async def _reply(self, method, url, *, signed=False, **kwargs):
+    async def _reply(self, method, url, *, stage, signed=False, **kwargs):
         headers = {"Authorization": self.token} if signed else {}
         async with self.http.stream(method, url, headers=headers, **kwargs) as reply:
-            if not 200 <= reply.status_code < 300:
-                raise ProbeError("max_http_" + str(reply.status_code))
+            ok = 200 <= reply.status_code < 300
             body = bytearray()
             async for chunk in reply.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > RESPONSE_BYTES:
+                limit = RESPONSE_BYTES if ok else ERROR_BYTES
+                if len(body) + len(chunk) > limit:
+                    if not ok:
+                        body.clear()
+                        break
                     raise ProbeError("max_response_oversized")
+                body.extend(chunk)
+            if not ok:
+                code = "upload_http_error"
+                if signed:
+                    try:
+                        code = _api_code(json.loads(body))
+                    except (ValueError, RecursionError):
+                        code = "unclassified_max_error"
+                raise HTTPFailure(stage, method, reply.status_code, code)
         return body
 
-    async def api(self, method, path, **kwargs):
-        return _object(await self._reply(method, MAX_ORIGIN + path, signed=True, **kwargs))
+    async def api(self, method, path, *, stage, **kwargs):
+        result = _object(await self._reply(method, MAX_ORIGIN + path, stage=stage, signed=True, **kwargs))
+        if getattr(result, "success", None) is False:
+            raise HTTPFailure(stage, method, 200, _api_code(vars(result)))
+        return result
 
     async def get_me(self):
-        return await self.api("GET", "/me")
+        return await self.api("GET", "/me", stage="identify_bot")
 
-    async def get_message(self, mid):
-        return await self.api("GET", "/messages/" + quote(mid, safe=""))
+    async def get_message(self, mid, *, stage="read_message"):
+        return await self.api("GET", "/messages/" + quote(mid, safe=""), stage=stage)
 
     async def get_video(self, token):
-        return await self.api("GET", "/videos/" + quote(token, safe=""))
+        return await self.api("GET", "/videos/" + quote(token, safe=""), stage="resolve_video")
 
     async def get_chat(self, chat):
-        return await self.api("GET", "/chats/" + str(chat))
+        return await self.api("GET", "/chats/" + str(chat), stage="identify_admin_dialog")
 
     async def dialog_messages(self, chat):
         # Never request updates or list the bot's chats.
-        data = await self.api("GET", "/messages", params={"chat_id": chat, "count": 50})
+        data = await self.api("GET", "/messages", stage="read_admin_dialog", params={"chat_id": chat, "count": 50})
         if not isinstance(getattr(data, "messages", None), list) or len(data.messages) > 50:
             raise ProbeError("unexpected_dialog_history")
         return data.messages
 
     async def prepare(self, kind):
-        return await self.api("POST", "/uploads", params={"type": kind})
+        return await self.api("POST", "/uploads", stage="prepare_" + kind, params={"type": kind})
 
     async def upload(self, kind, path, target, hosts):
         data = path.read_bytes()
         if not 16 < len(data) <= MAX_BYTES:
             raise ProbeError("synthetic_fixture_bad_size")
         raw = await self._reply("POST", _confined_url(target.url, hosts),
-                                files={"data": (TYPES[kind], data, MIME_TYPES[kind])})
+                                stage="upload_" + kind, files={"data": (TYPES[kind], data, MIME_TYPES[kind])})
         if kind == "image":
             photos = json.loads(raw)["photos"]
             if not isinstance(photos, dict) or len(photos) != 1:
@@ -445,17 +484,22 @@ class CommercialClient:
             raise ProbeError("missing_attachment_token")
         return {"type": kind, "payload": {"token": token}}
 
-    async def send_private(self, text, *, attachment=None, source=None):
+    async def send_private(self, text, *, attachment=None, stage="locate_admin_dialog"):
         data = {"text": text, "notify": False}
         if attachment is not None:
             data["attachments"] = [attachment]
-        if source is not None:
-            data["link"] = {"type": "forward", "mid": source}
-        return _message(await self.api("POST", "/messages", params={"user_id": self.admin,
+        return _message(await self.api("POST", "/messages", stage=stage, params={"user_id": self.admin,
                                                                   "disable_link_preview": "true"}, json=data))
 
+    async def forward(self, chat, source, kind):
+        # A forward is addressed to the already verified dialog, with the original MID in the link.
+        data = {"link": {"type": "forward", "mid": source}, "notify": False}
+        return _message(await self.api("POST", "/messages", stage="forward_" + kind,
+                                       params={"chat_id": chat}, json=data))
 
-def _verified_message(msg, *, admin, bot_id, text, mid=None, chat=None, source=None):
+
+def _verified_message(msg, *, admin, bot_id, text, mid=None, chat=None, source=None,
+                      bodyless=False):
     recipient, body = getattr(msg, "recipient", None), getattr(msg, "body", None)
     if (getattr(recipient, "user_id", None) != admin or getattr(recipient, "chat_type", None) != "dialog"
             or type(getattr(recipient, "chat_id", None)) is not int
@@ -463,8 +507,8 @@ def _verified_message(msg, *, admin, bot_id, text, mid=None, chat=None, source=N
             or getattr(getattr(msg, "sender", None), "user_id", None) != bot_id):
         raise ProbeError("wrong_message_dialog")
     actual_mid = getattr(body, "mid", None)
-    if (not isinstance(actual_mid, str) or not actual_mid or len(actual_mid) > 250 or
-            (mid is not None and mid != actual_mid) or getattr(body, "text", None) != text):
+    if ((mid is not None and mid != actual_mid) or getattr(body, "text", None) != text
+            or (not (bodyless and body is None) and not _valid_mid(actual_mid))):
         raise ProbeError("unexpected_message")
     link = getattr(msg, "link", None)
     if source is None and link is not None:
@@ -483,12 +527,41 @@ def _synthetic_text(run, kind, *, forward=False):
 
 
 def _media(message, kind, *, forwarded=False):
-    attachments = getattr(message.body, "attachments", None) or []
+    attachments = getattr(getattr(message, "body", None), "attachments", None) or []
     if not attachments and forwarded:
         attachments = getattr(message.link.message, "attachments", None) or []
     if len(attachments) != 1 or _type(attachments[0]) != kind:
         raise ProbeError("unexpected_message_attachment")
     return attachments[0]
+
+
+def _valid_mid(mid):
+    return isinstance(mid, str) and 0 < len(mid) <= 250
+
+
+def _history_ref(ref):
+    return (isinstance(ref, dict) and set(ref) == {"timestamp"}
+            and type(ref["timestamp"]) is int and ref["timestamp"] > 0)
+
+
+def _forward_proof(message, session, kind, *, expected=None):
+    source = session["original"][kind]
+    text = getattr(getattr(message, "body", None), "text", None)
+    if text not in (None, "", _synthetic_text(session["run"], kind, forward=True)):
+        raise ProbeError("unverified_forward")
+    mid, _ = _verified_message(message, admin=session["admin"], bot_id=session["bot_id"], text=text,
+                               chat=session["chat"], source=source, bodyless=True)
+    origin = message.link.message
+    if getattr(origin, "text", None) != _synthetic_text(session["run"], kind):
+        raise ProbeError("unverified_forward_source")
+    ref = mid
+    if mid is None:
+        ref = {"timestamp": getattr(message, "timestamp", None)}
+        if not _history_ref(ref):
+            raise ProbeError("unverified_forward_timestamp")
+    if expected is not None and ref != expected:
+        raise ProbeError("unexpected_forward_identity")
+    return ref, _media(message, kind, forwarded=True)
 
 
 @contextmanager
@@ -581,9 +654,10 @@ def _validate_session(session, admin, bot_id):
     for field in ("original", "forwarded"):
         values = session.get(field)
         if (not isinstance(values, dict) or set(values) - TYPES.keys()
-                or any(not isinstance(mid, str) or not mid or len(mid) > 250 for mid in values.values())):
+                or any(not (_valid_mid(ref) or field == "forwarded" and _history_ref(ref))
+                       for ref in values.values())):
             raise ProbeError("invalid_session_messages")
-        mids.extend(values.values())
+        mids.extend(ref for ref in values.values() if _valid_mid(ref))
     if len(set(mids)) != len(mids) or set(session["forwarded"]) - session["original"].keys():
         raise ProbeError("invalid_session_messages")
     pending = session.get("pending")
@@ -591,6 +665,14 @@ def _validate_session(session, admin, bot_id):
         "original", "forwarded"
     ) or pending[1] not in TYPES or pending[1] in session[pending[0]]):
         raise ProbeError("invalid_pending_write")
+    hosts = session.get("approved_hosts", [])
+    if not isinstance(hosts, list) or len(hosts) > 30 or any(not isinstance(host, str) or not HOST.fullmatch(host)
+                                                            for host in hosts):
+        raise ProbeError("invalid_approved_hosts")
+    manual = session.get("admin_verified_forwards", [])
+    if (not isinstance(manual, list) or len(manual) > len(TYPES) or any(kind not in TYPES for kind in manual)
+            or manual and session.get("manual_forward_required") is not True):
+        raise ProbeError("invalid_manual_forward_state")
     return session
 
 
@@ -630,19 +712,29 @@ async def _recover_chat(bot, session, path, pid):
     _save(path, session)
 
 
-def _message_attachment(message, session, kind, *, forwarded=False, mid=None):
-    if forwarded and kind not in session["original"]:
-        raise ProbeError("forward_without_original")
-    source = session["original"].get(kind) if forwarded else None
-    text = _synthetic_text(session["run"], kind, forward=forwarded)
+def _message_attachment(message, session, kind, *, mid=None):
+    text = _synthetic_text(session["run"], kind)
     confirmed, chat = _verified_message(message, admin=session["admin"], bot_id=session["bot_id"],
-                                        chat=session.get("chat"), text=text, mid=mid, source=source)
-    if forwarded and getattr(message.link.message, "text", None) != _synthetic_text(session["run"], kind):
-        raise ProbeError("unverified_forward_source")
-    return confirmed, chat, _media(message, kind, forwarded=forwarded)
+                                        chat=session.get("chat"), text=text, mid=mid)
+    return confirmed, chat, _media(message, kind)
 
 
-async def _recover_pending(bot, session, path, pid):
+def _forward_in_history(messages, session, kind, *, expected=None):
+    candidate = None
+    source = session["original"][kind]
+    mark = _synthetic_text(session["run"], kind, forward=True)
+    for msg in messages:
+        link = getattr(msg, "link", None)
+        if (getattr(getattr(link, "message", None), "mid", None) != source
+                and getattr(getattr(msg, "body", None), "text", None) != mark):
+            continue
+        if candidate is not None:
+            raise ProbeError("duplicate_forward_messages")
+        candidate = _forward_proof(msg, session, kind, expected=expected)
+    return candidate
+
+
+async def _recover_pending(bot, session, path, pid, *, finish=False):
     # The old script issued sequential sends and stopped before the next kind
     # whenever an acknowledgement check failed.
     if "pending" not in session and session["phase"] in ("sending", "forwarding"):
@@ -655,8 +747,21 @@ async def _recover_pending(bot, session, path, pid):
     await _recover_chat(bot, session, path, pid)
     candidates = await bot.dialog_messages(session["chat"])
     field, pending = session["pending"]
-    marks = {_synthetic_text(session["run"], kind, forward=section == "forwarded"): (section, kind)
-             for section in ("original", "forwarded") for kind in TYPES}
+    if field == "forwarded":
+        matched = _forward_in_history(candidates, session, pending)
+        if matched:
+            _save_forward(path, session, pending, matched[0])
+        elif (finish and pending == "audio" and session["phase"] == "forwarding"
+              and session.get("skip_image_forward") is True and not session["forwarded"]
+              and not session.get("forward_format") and set(session["original"]) == TYPES.keys()):
+            # The operator reported HTTP 400 for the first legacy forward, and read-back found no write.
+            session["pending"] = None
+            session["forward_format"] = "chat_link"
+            _save(path, session)
+        else:
+            raise ProbeError("previous_write_uncertain_no_message_found")
+        return
+    marks = {_synthetic_text(session["run"], kind): kind for kind in TYPES}
     found = {}
     for message in candidates:
         body = getattr(message, "body", None)
@@ -665,50 +770,66 @@ async def _recover_pending(bot, session, path, pid):
             continue
         if mark in found:
             raise ProbeError("duplicate_session_messages")
-        section, kind = mark
-        expected = session[section].get(kind)
-        if expected is None and mark != (field, pending):
+        expected = session[field].get(mark)
+        if expected is None and mark != pending:
             raise ProbeError("unexpected_session_message")
-        mid, _, _ = _message_attachment(message, session, kind, forwarded=section == "forwarded", mid=expected)
+        mid, _, _ = _message_attachment(message, session, mark, mid=expected)
         found[mark] = mid
-    mid = found.get((field, pending))
-    known = {*session["original"].values(), *session["forwarded"].values()}
+    mid = found.get(pending)
     if not mid:
         raise ProbeError("previous_write_uncertain_no_message_found")
-    if mid in known:
+    if mid in session["original"].values() or mid in session["forwarded"].values():
         raise ProbeError("duplicate_message_id")
     session[field][pending] = mid
     session["pending"] = None
     _save(path, session)
 
 
-async def _checked_downloads(bot, http, session, field, kinds, label):
+async def _checked_downloads(bot, http, path, session, field, kinds, label):
     if not kinds:
         return {}
     media, urls = {}, {}
+    history = None
     for kind in kinds:
-        mid = session[field][kind]
-        saved = await bot.get_message(mid)
-        _, _, media[kind] = _message_attachment(saved, session, kind, forwarded=field == "forwarded", mid=mid)
+        ref = session[field][kind]
+        if _history_ref(ref):
+            if history is None:
+                history = await bot.dialog_messages(session["chat"])
+            match = _forward_in_history(history, session, kind, expected=ref)
+            if match is None:
+                raise ProbeError("forward_missing_from_admin_dialog")
+            _, media[kind] = match
+        else:
+            saved = _message(await bot.get_message(ref, stage=f"read_{field}_{kind}"))
+            if field == "forwarded":
+                _, media[kind] = _forward_proof(saved, session, kind, expected=ref)
+            else:
+                _, _, media[kind] = _message_attachment(saved, session, kind, mid=ref)
         urls[kind] = await _attachment_url(bot, media[kind])
         if not urls[kind]:
             raise ProbeError("attachment_preparing_retry_read")
-    hosts = _approve_hosts(list(urls.values()), label)
-    return {kind: await _fetch_attachment(bot, http, media[kind], hosts, url=urls[kind], synthetic=True)
+    hosts = _approve_hosts(list(urls.values()), label, path, session)
+    return {kind: await _fetch_attachment(bot, http, media[kind], hosts, url=urls[kind], synthetic=True,
+                                         stage=f"download_{field}_{kind}")
             for kind in kinds}
 
 
 async def _record_send(path, session, pid, bot, kind, *, attachment=None, source=None):
     field = "forwarded" if source is not None else "original"
-    known = {*session["original"].values(), *session["forwarded"].values()}
     if session.get("pending") or kind in session[field] or _pid() != pid:
         raise ProbeError("unsafe_session_write")
     session["pending"] = [field, kind]
+    if source is not None:
+        session["forward_format"] = "chat_link"
     _save(path, session)
-    text = _synthetic_text(session["run"], kind, forward=source is not None)
-    result = await bot.send_private(text, attachment=attachment, source=source)
-    mid, chat, _ = _message_attachment(result, session, kind, forwarded=source is not None)
-    if mid in known:
+    if source is not None:
+        result = await bot.forward(session["chat"], source, kind)
+        ref, _ = _forward_proof(result, session, kind)
+        _save_forward(path, session, kind, ref)
+        return
+    result = await bot.send_private(_synthetic_text(session["run"], kind), attachment=attachment, stage="send_" + kind)
+    mid, chat, _ = _message_attachment(result, session, kind)
+    if mid in session["original"].values() or mid in session["forwarded"].values():
         raise ProbeError("duplicate_message_id")
     session["chat"] = chat
     session[field][kind] = mid
@@ -716,7 +837,44 @@ async def _record_send(path, session, pid, bot, kind, *, attachment=None, source
     _save(path, session)
 
 
-async def _commercial_run(path, pid, admin, bot, http, *, resume=False):
+def _save_forward(path, session, kind, ref):
+    if ref in session["original"].values() or _valid_mid(ref) and ref in session["forwarded"].values():
+        raise ProbeError("duplicate_message_id")
+    session["forwarded"][kind] = ref
+    session["pending"] = None
+    _save(path, session)
+
+
+async def _recover_forwards(bot, path, session):
+    missing = [kind for kind in TYPES if kind not in session["forwarded"]]
+    if not missing:
+        return []
+    messages = await bot.dialog_messages(session["chat"])
+    for kind in missing:
+        found = _forward_in_history(messages, session, kind)
+        if found is not None:
+            _save_forward(path, session, kind, found[0])
+    return [kind for kind in missing if kind not in session["forwarded"]]
+
+
+def _finish_manual_forwards(path, session):
+    confirmed = set(session.get("admin_verified_forwards", ()))
+    missing = [kind for kind in TYPES if kind not in session["forwarded"] and kind not in confirmed]
+    if not missing:
+        return
+    formats = {TYPES[kind].removeprefix("fixture.").upper(): kind for kind in missing}
+    print(f"Перешлите исходные тестовые сообщения ({', '.join(formats)}) в своё «Избранное» в MAX. "
+          "Откройте каждое вложение из пересланного сообщения и проверьте, что оно доступно.", flush=True)
+    checked = set(input("Введите через пробел форматы, которые открылись в «Избранном»: ").strip().upper().split())
+    if checked - formats.keys():
+        raise ProbeError("invalid_manual_forward_confirmation")
+    session["admin_verified_forwards"] = sorted(confirmed | {formats[name] for name in checked})
+    _save(path, session)
+    if checked != formats.keys():
+        raise ProbeError("manual_forward_incomplete")
+
+
+async def _commercial_run(path, pid, admin, bot, http, *, resume=False, finish=False):
     account = await bot.get_me()
     bot_id = getattr(account, "user_id", None)
     if (getattr(account, "username", None) != BOT_USERNAME or getattr(account, "is_bot", None) is not True
@@ -725,11 +883,13 @@ async def _commercial_run(path, pid, admin, bot, http, *, resume=False):
     existing = os.path.lexists(path)
     if existing:
         session = _validate_session(_read(path), admin, bot_id)
-        if resume and input("Введите RESUME для продолжения сохранённой проверки: ").strip() != "RESUME":
+        if (resume or finish) and input("Введите RESUME для продолжения сохранённой проверки: ").strip() != "RESUME":
             raise ProbeError("cancelled")
-        await _recover_pending(bot, session, path, pid)
+        if finish and set(session["original"]) != TYPES.keys():
+            raise ProbeError("all_originals_required_no_media_resend")
+        await _recover_pending(bot, session, path, pid, finish=finish)
     else:
-        if resume:
+        if resume or finish:
             raise ProbeError("no_saved_session")
         if input("Введите SEND для проверки трёх вложений в личном чате администратора: ").strip() != "SEND":
             raise ProbeError("cancelled")
@@ -740,9 +900,12 @@ async def _commercial_run(path, pid, admin, bot, http, *, resume=False):
         if "image" not in session["original"]:
             raise ProbeError("original_image_not_recovered")
         _save(path, session)
+    if finish:
+        await _recover_chat(bot, session, path, pid)
+        session.pop("skip_image_forward", None)
     recovered = {}
     if existing:
-        recovered = await _checked_downloads(bot, http, session, "original", tuple(session["original"]),
+        recovered = await _checked_downloads(bot, http, path, session, "original", tuple(session["original"]),
                                               "max_recovered_cdn_hosts")
         if not all(recovered.values()):
             raise ProbeError("recovered_attachment_not_verified")
@@ -754,7 +917,7 @@ async def _commercial_run(path, pid, admin, bot, http, *, resume=False):
         with TemporaryDirectory(prefix="botmax-attachment-probe-") as work:
             sources = fixtures(Path(work))
             uploads = {kind: await bot.prepare(kind) for kind in missing}
-            hosts = _approve_hosts([upload.url for upload in uploads.values()], "max_upload_hosts")
+            hosts = _approve_hosts([upload.url for upload in uploads.values()], "max_upload_hosts", path, session)
             for kind in missing:
                 attachment = await bot.upload(kind, sources[kind], uploads[kind], hosts)
                 await asyncio.sleep(2)
@@ -763,25 +926,46 @@ async def _commercial_run(path, pid, admin, bot, http, *, resume=False):
     session["phase"] = "sent"
     _save(path, session)
     if missing:
-        recovered.update(await _checked_downloads(bot, http, session, "original", missing, "max_original_cdn_hosts"))
+        recovered.update(await _checked_downloads(bot, http, path, session, "original", missing, "max_original_cdn_hosts"))
     forward_kinds = tuple(kind for kind in TYPES if kind != "image" or not session.get("skip_image_forward")
                           or "image" in session["forwarded"])
-    if all(recovered.values()):
-        session["phase"] = "forwarding"
-        _save(path, session)
+    if not all(recovered.values()):
+        raise ProbeError("original_attachment_not_verified")
+    session["phase"] = "forwarding"
+    _save(path, session)
+    if finish:
+        await _recover_forwards(bot, path, session)
+    if not session.get("manual_forward_required"):
         for kind in forward_kinds:
-            if kind not in session["forwarded"]:
+            if kind in session["forwarded"]:
+                continue
+            await asyncio.sleep(.6)
+            try:
                 await _record_send(path, session, pid, bot, kind, source=session["original"][kind])
-        session["phase"] = "forwarded"
-        _save(path, session)
-    forwarded = await _checked_downloads(bot, http, session, "forwarded", tuple(session["forwarded"]),
+            except HTTPFailure as error:
+                if not finish or error.status != 400:
+                    raise
+                print(json.dumps({"status": "forward_rejected", **error.details}), flush=True)
+                session["pending"] = None
+                session["manual_forward_required"] = True
+                _save(path, session)
+                break
+    forwarded = await _checked_downloads(bot, http, path, session, "forwarded", tuple(session["forwarded"]),
                                         "max_forwarded_cdn_hosts")
+    if finish and session.get("manual_forward_required"):
+        _finish_manual_forwards(path, session)
+    session["phase"] = "forwarded"
+    _save(path, session)
+    confirmed = set(session.get("admin_verified_forwards", ()))
+    if any(value is False for value in forwarded.values()):
+        raise ProbeError("forwarded_attachment_not_verified")
     return {kind: {"after_source_removal": recovered[kind],
-                   "after_forward": forwarded.get(kind, False) if kind in forward_kinds else "skipped"}
+                   "after_forward": forwarded.get(kind, "verified_in_max_app_by_admin" if kind in confirmed else False)
+                   if kind in forward_kinds else "skipped"}
             for kind in TYPES}
 
 
-async def commercial(path, *, resume=False):
+async def commercial(path, *, resume=False, finish=False):
     pid, admin, token, context = _service_settings()
     answer = input("Введите подтверждённый числовой ID администратора MAX: ").strip()
     if not POSITIVE_ID.fullmatch(answer) or int(answer) != admin:
@@ -789,14 +973,18 @@ async def commercial(path, *, resume=False):
     with _exclusive_session(path):
         options = dict(timeout=20, verify=context, follow_redirects=False, trust_env=False)
         async with httpx.AsyncClient(**options) as api, httpx.AsyncClient(**options) as media:
-            return await _commercial_run(path, pid, admin, CommercialClient(api, token, admin), media, resume=resume)
+            return await _commercial_run(path, pid, admin, CommercialClient(api, token, admin), media,
+                                         resume=resume, finish=finish)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("fixtures", "send", "verify", "commercial"))
     parser.add_argument("--session", type=Path)
-    parser.add_argument("--resume", action="store_true", help="Recover the existing commercial session without forwarding its image")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--resume", action="store_true", help="Recover the existing commercial session without forwarding its image")
+    recovery.add_argument("--finish-forwarding", action="store_true",
+                          help="Finish a commercial session after the reported legacy HTTP 400, without uploading originals")
     parser.add_argument("--bot-id", type=int)
     parser.add_argument("--user-id", type=int)
     parser.add_argument("--forward", action="append", default=[])
@@ -808,11 +996,12 @@ def main():
             if args.bot_id is not None or args.user_id is not None or args.forward or args.cdn_host or args.discover_hosts:
                 raise ProbeError("test_mode_arguments_not_allowed")
             path = args.session or Path("/var/tmp") / f"botmax-attachment-probe-{os.getuid()}" / "session.json"
-            report = asyncio.run(commercial(path, resume=args.resume))
+            report = asyncio.run(commercial(path, resume=args.resume, finish=args.finish_forwarding))
             print(json.dumps(report, sort_keys=True))
-            return 0 if all(row["after_source_removal"] is True and row["after_forward"] in (True, "skipped")
+            return 0 if all(row["after_source_removal"] is True and row["after_forward"] in (
+                True, "skipped", "verified_in_max_app_by_admin")
                             for row in report.values()) else 2
-        if args.resume:
+        if args.resume or args.finish_forwarding:
             raise ProbeError("resume_requires_commercial_mode")
         if args.action == "fixtures":
             with TemporaryDirectory() as work:
@@ -826,6 +1015,9 @@ def main():
         if args.action == "verify" and not args.discover_hosts:
             return 0 if all(all(row.values()) for row in report.values()) else 2
         return 0
+    except HTTPFailure as error:
+        print(json.dumps({"status": "incomplete", "reason": str(error), **error.details}))
+        return 2
     except ProbeError as error:
         print(json.dumps({"status": "incomplete", "reason": str(error)}))
         return 2

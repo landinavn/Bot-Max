@@ -23,9 +23,11 @@ async def test_commercial_probe_uses_admin_only_and_never_resends(tmp_path, monk
         return sources
 
     monkeypatch.setattr(probe, 'fixtures', synthetic)
+    monkeypatch.setattr(probe, '_synthetic_content', lambda kind, data: data.startswith(prefix[kind]))
     monkeypatch.setattr(probe, '_pid', lambda: 5)
     answers = iter(['SEND', 'upload.fixture.ru', 'cdn.fixture.ru', 'cdn.fixture.ru',
-                    'cdn.fixture.ru', 'cdn.fixture.ru'])
+                    'cdn.fixture.ru', 'cdn.fixture.ru'] if fault not in ('wrong_dialog', 'unknown_send')
+                   else ['SEND', 'upload.fixture.ru', '7'])
     monkeypatch.setattr('builtins.input', lambda _: next(answers))
 
     async def no_wait(_):
@@ -52,6 +54,10 @@ async def test_commercial_probe_uses_admin_only_and_never_resends(tmp_path, monk
         if url.path == '/me':
             return httpx.Response(200, json={'user_id': 11, 'is_bot': True,
                                            'username': 'another_bot' if fault == 'wrong_bot' else probe.BOT_USERNAME})
+        if url.path == '/chats/7':
+            return httpx.Response(200, json={'type':'dialog','chat_id':7,'dialog_with_user':{'user_id':33}})
+        if url.path == '/messages' and method == 'GET':
+            return httpx.Response(200, json={'messages':list(attachments.values())})
         if url.path == '/uploads':
             kind = url.params['type']
             assert method == 'POST' and url.params.keys() == {'type'}
@@ -100,7 +106,7 @@ async def test_commercial_probe_uses_admin_only_and_never_resends(tmp_path, monk
                 with pytest.raises(probe.ProbeError):
                     await probe._commercial_run(path, 5, 33, bot, http)
                 assert len(sent) == 1 and source_files_removed()
-                with pytest.raises(probe.ProbeError, match='previous_write_uncertain'):
+                with pytest.raises(probe.ProbeError, match='previous_write_uncertain|wrong_message_dialog'):
                     await probe._commercial_run(path, 5, 33, bot, http)
                 assert len(sent) == 1
             else:
@@ -122,3 +128,116 @@ async def test_wrong_administrator_stops_before_contacting_max(tmp_path, monkeyp
     monkeypatch.setattr(probe.httpx, 'AsyncClient', blocked)
     with pytest.raises(probe.ProbeError, match='administrator_id_mismatch'):
         await probe.commercial(tmp_path / 'session.json')
+
+
+@pytest.fixture
+def synthetic_media(tmp_path):
+    directory = tmp_path / 'expected'
+    directory.mkdir()
+    return {kind: file.read_bytes() for kind, file in probe.fixtures(directory).items()}
+
+
+def test_fixture_content_checks_tolerate_max_image_encoding_and_reject_other_media(synthetic_media, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+
+    jpeg = BytesIO()
+    with Image.open(BytesIO(synthetic_media['image'])) as photo:
+        photo.resize((288,192)).save(jpeg, format='JPEG', quality=70)
+    assert probe._synthetic_content('image', jpeg.getvalue())
+    wrong = BytesIO()
+    Image.new('RGB', (192,128), '#293859').save(wrong, format='PNG')
+    assert not probe._synthetic_content('image', wrong.getvalue())
+    assert probe._synthetic_content('audio', synthetic_media['audio'])
+    assert probe._synthetic_content('video', synthetic_media['video'])
+    assert not probe._synthetic_content('audio', synthetic_media['video'])
+
+
+@pytest.mark.parametrize('fault', [None, 'duplicate', 'missing', 'wrong_dialog', 'wrong_attachment'])
+async def test_resume_legacy_photo_sends_only_audio_video_and_their_forwards(tmp_path, monkeypatch, synthetic_media, fault):
+    path = tmp_path / 'session.json'
+    run = 'a01b02c03d04'
+    # This is the on-disk state left when the old script aborted before saving the photo message ID.
+    probe._write(path, {'phase':'sending','admin':33,'bot_id':11,'run':run,'original':{},'forwarded':{}})
+    recipient = {'chat_type':'dialog','chat_id':7,'user_id':33}
+    sender = {'user_id':11}
+    acknowledged_photo = {'sender':sender, 'recipient':recipient,
+        'body':{'mid':'photo-from-first-run','text':probe._synthetic_text(run, 'image'),
+                'attachments':[{'type':'audio' if fault == 'wrong_attachment' else 'image',
+                                'payload':{'photo_id':91,'token':'different-message-token',
+                                           'url':'https://cdn.fixture.ru/image'}}]}}
+    if fault == 'wrong_dialog':
+        acknowledged_photo['recipient'] = {**recipient, 'user_id': 44}
+    history = {} if fault == 'missing' else {'photo-from-first-run':acknowledged_photo}
+    if fault == 'duplicate':
+        history['second-image'] = {**acknowledged_photo, 'body':{**acknowledged_photo['body'],'mid':'second-image'}}
+    media_writes, forward_writes = [], []
+    prompts = iter(['RESUME','', 'cdn.fixture.ru', 'upload.fixture.ru', 'cdn.fixture.ru', 'cdn.fixture.ru',
+                    'RESUME','cdn.fixture.ru','cdn.fixture.ru'])
+    monkeypatch.setattr('builtins.input', lambda _: next(prompts))
+    monkeypatch.setattr(probe, '_pid', lambda: 5)
+
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(probe.asyncio, 'sleep', no_wait)
+
+    def serve(request):
+        url = request.url
+        if url.host != 'platform-api2.max.ru':
+            assert 'authorization' not in request.headers
+            kind = url.path.removeprefix('/')
+            if request.method == 'POST':
+                assert kind != 'image'
+                return httpx.Response(200, json={})
+            return httpx.Response(200, content=synthetic_media[kind], headers={'content-type':probe.MIME_TYPES[kind]})
+        assert request.headers['authorization'] == 'synthetic-only-token'
+        if url.path == '/me':
+            return httpx.Response(200, json={'user_id':11,'is_bot':True,'username':probe.BOT_USERNAME})
+        if url.path == '/uploads':
+            kind = url.params['type']
+            assert kind != 'image'
+            return httpx.Response(200, json={'url':'https://upload.fixture.ru/' + kind,'token':'upload-token-'+kind})
+        if url.path.startswith('/videos/'):
+            assert url.path.endswith('message-token-video')
+            return httpx.Response(200, json={'urls':{'mp4_360':'https://cdn.fixture.ru/video'}})
+        if request.method == 'GET':
+            if url.path == '/messages':
+                assert url.params == httpx.QueryParams({'chat_id':7,'count':50})
+                return httpx.Response(200, json={'messages':list(history.values())})
+            return httpx.Response(200, json=history[url.path.rsplit('/',1)[1]])
+        assert url.path == '/messages' and url.params['user_id'] == '33'
+        data = json.loads(request.read())
+        message = {'sender':sender,'recipient':recipient,
+                   'body':{'text':data['text'],'mid':str(len(history)+1),'attachments':[]}}
+        if 'link' in data:
+            source = data['link']['mid']
+            assert source != 'photo-from-first-run'
+            forward_writes.append(source)
+            message['link'] = {'type':'forward','chat_id':7,'sender':sender,'message':history[source]['body']}
+        elif 'attachments' in data:
+            kind = data['attachments'][0]['type']
+            assert kind != 'image'
+            media_writes.append(kind)
+            message['body']['attachments'] = [
+                {'type':kind,'payload':{'token':'message-token-'+kind,'url':'https://cdn.fixture.ru/'+kind}},
+            ]
+        else:
+            assert data['text'].endswith('восстановление проверки')
+        history[message['body']['mid']] = message
+        return httpx.Response(200, json={'message':message})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve), follow_redirects=False) as http:
+        bot = probe.CommercialClient(http, 'synthetic-only-token', 33)
+        if fault is not None:
+            with pytest.raises(probe.ProbeError):
+                await probe._commercial_run(path, 5, 33, bot, http, resume=True)
+            assert not media_writes and not forward_writes
+            return
+        report = await probe._commercial_run(path, 5, 33, bot, http, resume=True)
+        assert report['image'] == {'after_source_removal':True,'after_forward':'skipped'}
+        assert report['audio'] == report['video'] == {'after_source_removal':True,'after_forward':True}
+        assert media_writes == ['audio','video'] and len(forward_writes) == 2
+        before = len(history)
+        assert await probe._commercial_run(path, 5, 33, bot, http, resume=True) == report
+        assert len(history) == before

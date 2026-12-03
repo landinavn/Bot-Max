@@ -232,8 +232,17 @@ class ServiceOrders:
             checkout = {'id': order[4:], 'state': state, 'amount_kopecks': view.intent.order.amount_kopecks,
                         'payment_url': view.payment_link if state == 'pending' else None,
                         'simulator': pay.link_token(view) if state in ('pending', 'paid') and view.state == 'link_ready' else None}
+        source_ready = bool(row['source_draft'] or row['source_work'])
+        if source_ready and row['product'] in MUSICAL and row['stage'] in ('review', 'checkout'):
+            try:
+                async with self._image_asset(row):
+                    pass
+            except APIError as error:
+                if error.code not in ('not_found', 'material_unavailable'):
+                    raise
+                source_ready = False
         return {'id': row['id'], 'product': row['product'], 'stage': row['stage'], 'lyrics': row['lyrics'],
-                'checkout': checkout, 'source_ready': bool(row['source_draft'] or row['source_work']),
+                'checkout': checkout, 'source_ready': source_ready,
                 'source_work': row['source_work'],
                 'audio_reused': bool(row['audio_work']), 'work_id': row['work'] if row['stage'] == 'ready' else None,
                 'available_until': row['ready_at'] + self.audio_window if row['ready_at'] is not None else None}

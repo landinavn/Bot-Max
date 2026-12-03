@@ -1,24 +1,93 @@
-"""Rehearse MAX attachment access using generated fixtures and a dedicated test bot."""
+"""Probe MAX attachments using generated PNG, MP3 and MP4 fixtures."""
 import argparse
 import asyncio
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import ssl
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+import time
+from types import SimpleNamespace
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import httpx
 from PIL import Image, ImageDraw
 
-from media_legacy_plan import _protected, _read, _write
-from max_client import create_max_bot
+
+def create_max_bot(token):
+    from max_client import create_max_bot as factory
+
+    return factory(token)
 
 TYPES = {"image": "fixture.png", "audio": "fixture.mp3", "video": "fixture.mp4"}
 MAX_BYTES = 16 * 1024 * 1024
+RESPONSE_BYTES = 128 * 1024
+MAX_ORIGIN = "https://platform-api2.max.ru"
+BOT_USERNAME = "se14596751_1_bot"
+HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,249}[a-z0-9])?\.[a-z]{2,24}")
+POSITIVE_ID = re.compile(r"[1-9][0-9]{0,18}")
+SERVICE_SETTINGS = {"MAX_BOT_TOKEN", "ADMIN_USER_ID", "MAX_API_CA_FILE"}
+MIME_TYPES = {"image": "image/png", "audio": "audio/mpeg", "video": "video/mp4"}
+
+
+def _protected(path):
+    parent = path.parent
+    info = parent.lstat()
+    if (not path.is_absolute() or parent.resolve() != parent or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError("Expected protected local directory")
+
+
+def _secure_read(path, *, owners, limit, permitted=0o600):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in owners or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & ~permitted):
+            raise ValueError("Expected protected local file")
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Local input exceeds limit")
+        return data, info
+
+
+def _read(path):
+    _protected(path)
+    data, _ = _secure_read(path, owners={os.getuid()}, limit=RESPONSE_BYTES)
+    return json.loads(data)
+
+
+def _write(path, value):
+    _protected(path)
+    encoded = json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode()
+    if len(encoded) > RESPONSE_BYTES:
+        raise ValueError("Session exceeds limit")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(encoded + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _save(path, value):
+    temp = path.with_name("." + uuid4().hex)
+    try:
+        _write(temp, value)
+        os.replace(temp, path)
+        fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def fixtures(directory):
@@ -39,6 +108,12 @@ def fixtures(directory):
         subprocess.run([ffmpeg, "-nostdin", "-v", "error", *command], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
     return {kind: directory / name for kind, name in TYPES.items()}
+
+
+def create_max_bot(token):
+    from max_client import create_max_bot as factory
+
+    return factory(token)
 
 
 def _token():
@@ -66,6 +141,8 @@ def _message(response):
 def _confined_url(url, hosts):
     if not isinstance(url, str):
         raise ValueError("MAX did not return a download URL")
+    if re.search(r"[\x00-\x20\x7f\\]", url):
+        raise ValueError("Malformed MAX attachment URL")
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or parsed.hostname not in hosts or parsed.username or parsed.password
             or parsed.port is not None or parsed.fragment):
@@ -90,9 +167,9 @@ async def _attachment_url(bot, attachment):
     return url
 
 
-async def _fetch_attachment(bot, http, attachment, hosts):
+async def _fetch_attachment(bot, http, attachment, hosts, *, url=None):
     kind = _type(attachment)
-    url = await _attachment_url(bot, attachment)
+    url = url or await _attachment_url(bot, attachment)
     if not url:
         return False
     async with http.stream("GET", _confined_url(url, hosts)) as response:
@@ -215,9 +292,305 @@ async def verify(args):
     return {"reported_hosts": sorted(detected_hosts)} if args.discover_hosts else results
 
 
+class ProbeError(ValueError):
+    """Fixed labels only. Never include a response, URL, token or identifier."""
+
+
+def _pid():
+    output = subprocess.run(
+        ["/usr/bin/systemctl", "show", "botmax.service", "--property=MainPID", "--value"],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+    ).stdout.strip()
+    if not POSITIVE_ID.fullmatch(output):
+        raise ProbeError("botmax_inactive")
+    return int(output)
+
+
+def _service_settings():
+    from dotenv import dotenv_values
+    from io import StringIO
+
+    pid = _pid()
+    proc = Path("/proc") / str(pid)
+    work = (proc / "cwd").resolve(strict=True)
+    if work != Path("/root/Bot-Max"):
+        raise ProbeError("unexpected_service_directory")
+    names = {name.encode() for name in SERVICE_SETTINGS}
+    effective = {}
+    for entry in (proc / "environ").read_bytes().split(b"\0"):
+        key, separator, value = entry.partition(b"=")
+        if separator and key in names:
+            effective[key.decode()] = value.decode()
+    dotenv = work / ".env"
+    if not {"MAX_BOT_TOKEN", "ADMIN_USER_ID"} <= effective.keys() or (
+        "MAX_API_CA_FILE" not in effective and os.path.lexists(dotenv)
+    ):
+        data, info = _secure_read(dotenv, owners={0, proc.stat().st_uid}, limit=128 * 1024, permitted=0o644)
+        # EnvironmentFile values in /proc win, just as in Config.from_env.
+        # Only trust .env fallbacks if they predate this running process.
+        fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        process_age = time.clock_gettime(time.CLOCK_BOOTTIME) - int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        if max(info.st_mtime, info.st_ctime) > time.time() - process_age:
+            raise ProbeError("dotenv_changed_after_service_start")
+        values = dotenv_values(stream=StringIO(data.decode()), interpolate=False)
+        for name in SERVICE_SETTINGS - effective.keys():
+            value = values.get(name)
+            if value is not None:
+                if "${" in value:
+                    raise ProbeError("unverified_dotenv_interpolation")
+                effective[name] = value
+    if _pid() != pid:
+        raise ProbeError("service_process_changed")
+    admin = effective.get("ADMIN_USER_ID", "").strip()
+    token = effective.get("MAX_BOT_TOKEN", "").strip()
+    if not POSITIVE_ID.fullmatch(admin) or not token or re.search(r"[\x00-\x20\x7f]", token):
+        raise ProbeError("service_credentials_unavailable")
+    ca = effective.get("MAX_API_CA_FILE", "").strip()
+    if ca:
+        path = Path(ca)
+        if not path.is_absolute():
+            path = work / path
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=path)
+    else:
+        context = ssl.create_default_context()
+    return pid, int(admin), token, context
+
+
+def _cdn(url):
+    host = urlsplit(url).hostname
+    if not host or not HOST.fullmatch(host) or ".." in host:
+        raise ProbeError("invalid_max_media_host")
+    _confined_url(url, {host})
+    return host
+
+
+def _approve_hosts(urls, prompt):
+    hosts = {_cdn(url) for url in urls}
+    print(json.dumps({prompt: sorted(hosts)}), flush=True)
+    answer = set(input("Сверьте хосты MAX и введите их через пробел: ").strip().lower().split())
+    if not hosts or hosts != answer:
+        raise ProbeError("max_media_hosts_not_confirmed")
+    return hosts
+
+
+def _object(data):
+    return json.loads(data, object_hook=lambda obj: SimpleNamespace(**obj))
+
+
+class CommercialClient:
+    """No client retries, authenticated redirects, proxy settings or polling."""
+
+    def __init__(self, http, token, admin):
+        self.http, self.token, self.admin = http, token, admin
+
+    async def _reply(self, method, url, *, signed=False, **kwargs):
+        headers = {"Authorization": self.token} if signed else {}
+        async with self.http.stream(method, url, headers=headers, **kwargs) as reply:
+            if not 200 <= reply.status_code < 300:
+                raise ProbeError("max_http_" + str(reply.status_code))
+            body = bytearray()
+            async for chunk in reply.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > RESPONSE_BYTES:
+                    raise ProbeError("max_response_oversized")
+        return body
+
+    async def api(self, method, path, **kwargs):
+        return _object(await self._reply(method, MAX_ORIGIN + path, signed=True, **kwargs))
+
+    async def get_me(self):
+        return await self.api("GET", "/me")
+
+    async def get_message(self, mid):
+        return await self.api("GET", "/messages/" + quote(mid, safe=""))
+
+    async def get_video(self, token):
+        return await self.api("GET", "/videos/" + quote(token, safe=""))
+
+    async def prepare(self, kind):
+        return await self.api("POST", "/uploads", params={"type": kind})
+
+    async def upload(self, kind, path, target, hosts):
+        data = path.read_bytes()
+        if not 16 < len(data) <= MAX_BYTES:
+            raise ProbeError("synthetic_fixture_bad_size")
+        raw = await self._reply("POST", _confined_url(target.url, hosts),
+                                files={"data": (TYPES[kind], data, MIME_TYPES[kind])})
+        if kind == "image":
+            photos = json.loads(raw)["photos"]
+            if not isinstance(photos, dict) or len(photos) != 1:
+                raise ProbeError("unexpected_image_upload_response")
+            token = next(iter(photos.values())).get("token")
+        else:
+            token = getattr(target, "token", None)
+        if not isinstance(token, str) or not token or len(token) > 4096:
+            raise ProbeError("missing_attachment_token")
+        return {"type": kind, "payload": {"token": token}}
+
+    async def send_private(self, text, *, attachment=None, source=None):
+        data = {"text": text, "notify": False}
+        if attachment is not None:
+            data["attachments"] = [attachment]
+        if source is not None:
+            data["link"] = {"type": "forward", "mid": source}
+        return _message(await self.api("POST", "/messages", params={"user_id": self.admin,
+                                                                  "disable_link_preview": "true"}, json=data))
+
+
+def _verified_message(msg, *, admin, bot_id, text, mid=None, chat=None, source=None):
+    recipient, body = getattr(msg, "recipient", None), getattr(msg, "body", None)
+    if (getattr(recipient, "user_id", None) != admin or getattr(recipient, "chat_type", None) != "dialog"
+            or type(getattr(recipient, "chat_id", None)) is not int
+            or (chat is not None and recipient.chat_id != chat)
+            or getattr(getattr(msg, "sender", None), "user_id", None) != bot_id):
+        raise ProbeError("wrong_message_dialog")
+    actual_mid = getattr(body, "mid", None)
+    if (not isinstance(actual_mid, str) or not actual_mid or len(actual_mid) > 250 or
+            (mid is not None and mid != actual_mid) or getattr(body, "text", None) != text):
+        raise ProbeError("unexpected_message")
+    if source is not None:
+        link = getattr(msg, "link", None)
+        sender = getattr(getattr(link, "sender", None), "user_id", None)
+        origin_chat = getattr(link, "chat_id", None)
+        if (_type(link) != "forward" or getattr(getattr(link, "message", None), "mid", None) != source
+                or actual_mid == source or sender not in (None, bot_id) or origin_chat not in (None, recipient.chat_id)):
+            raise ProbeError("unverified_forward")
+    return actual_mid, recipient.chat_id
+
+
+def _synthetic_text(run, kind, *, forward=False):
+    return f"Синтетический тест MAX {run} {kind}" + (" — пересылка" if forward else "")
+
+
+def _media(message, kind, *, forwarded=False):
+    attachments = getattr(message.body, "attachments", None) or []
+    if not attachments and forwarded:
+        attachments = getattr(message.link.message, "attachments", None) or []
+    if len(attachments) != 1 or _type(attachments[0]) != kind:
+        raise ProbeError("unexpected_message_attachment")
+    return attachments[0]
+
+
+@contextmanager
+def _exclusive_session(path):
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    _protected(path)
+    fd = os.open(path.parent / "probe.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise ProbeError("unsafe_probe_lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+async def _commercial_run(path, pid, admin, bot, http):
+    account = await bot.get_me()
+    bot_id = getattr(account, "user_id", None)
+    if (getattr(account, "username", None) != BOT_USERNAME or getattr(account, "is_bot", None) is not True
+            or type(bot_id) is not int or bot_id <= 0 or bot_id == admin):
+        raise ProbeError("commercial_bot_identity_mismatch")
+    if os.path.lexists(path):
+        session = _read(path)
+        if (session.get("admin") != admin or session.get("bot_id") != bot_id
+                or session.get("phase") not in {"sent", "forwarded"}
+                or not re.fullmatch(r"[a-f0-9]{12}", session.get("run", ""))):
+            raise ProbeError("previous_write_uncertain_or_identity_changed")
+    else:
+        if input("Введите SEND для проверки трёх вложений в личном чате администратора: ").strip() != "SEND":
+            raise ProbeError("cancelled")
+        if _pid() != pid:
+            raise ProbeError("service_process_changed")
+        run = uuid4().hex[:12]
+        session = {"phase": "sending", "admin": admin, "bot_id": bot_id, "run": run, "original": {}, "forwarded": {}}
+        with TemporaryDirectory(prefix="botmax-attachment-probe-") as work:
+            sources = fixtures(Path(work))
+            uploads = {kind: await bot.prepare(kind) for kind in TYPES}
+            hosts = _approve_hosts([upload.url for upload in uploads.values()], "max_upload_hosts")
+            _write(path, session)
+            for kind, file in sources.items():
+                attachment = await bot.upload(kind, file, uploads[kind], hosts)
+                await asyncio.sleep(2)
+                if _pid() != pid:
+                    raise ProbeError("service_process_changed")
+                text = _synthetic_text(run, kind)
+                result = await bot.send_private(text, attachment=attachment)
+                mid, chat = _verified_message(result, admin=admin, bot_id=bot_id, text=text, chat=session.get("chat"))
+                received = _media(result, kind)
+                token = getattr(getattr(received, "payload", None), "token", None)
+                if token is not None and token != attachment["payload"]["token"]:
+                    raise ProbeError("wrong_attachment_token")
+                if mid in session["original"].values():
+                    raise ProbeError("duplicate_message_id")
+                session["chat"] = chat
+                session["original"][kind] = mid
+                file.unlink()
+                if file.exists():
+                    raise ProbeError("synthetic_source_still_present")
+                _save(path, session)
+        session["phase"] = "sent"
+        _save(path, session)
+
+    async def messages(field, *, forwarded=False):
+        items = session[field]
+        if set(items) != set(TYPES) or len(set(items.values())) != len(TYPES):
+            raise ProbeError("incomplete_message_ids")
+        media = {}
+        for kind, mid in items.items():
+            message = await bot.get_message(mid)
+            _verified_message(message, admin=admin, bot_id=bot_id, mid=mid, chat=session["chat"],
+                              text=_synthetic_text(session["run"], kind, forward=forwarded),
+                              source=session["original"][kind] if forwarded else None)
+            media[kind] = _media(message, kind, forwarded=forwarded)
+        return media
+
+    async def check_downloads(attachments, phase):
+        urls = {kind: await _attachment_url(bot, item) for kind, item in attachments.items()}
+        if not all(urls.values()):
+            raise ProbeError("attachment_preparing_retry_read")
+        hosts = _approve_hosts(list(urls.values()), phase)
+        return {kind: await _fetch_attachment(bot, http, item, hosts, url=urls[kind])
+                for kind, item in attachments.items()}
+
+    originals = await check_downloads(await messages("original"), "max_original_cdn_hosts")
+    if all(originals.values()) and session["phase"] == "sent":
+        session["phase"] = "forwarding"
+        _save(path, session)
+        for kind, source in session["original"].items():
+            if _pid() != pid:
+                raise ProbeError("service_process_changed")
+            text = _synthetic_text(session["run"], kind, forward=True)
+            result = await bot.send_private(text, source=source)
+            mid, _ = _verified_message(result, admin=admin, bot_id=bot_id, text=text, chat=session["chat"], source=source)
+            if mid in (*session["original"].values(), *session["forwarded"].values()):
+                raise ProbeError("duplicate_message_id")
+            session["forwarded"][kind] = mid
+            _save(path, session)
+        session["phase"] = "forwarded"
+        _save(path, session)
+    forwarded = (await check_downloads(await messages("forwarded", forwarded=True), "max_forwarded_cdn_hosts")
+                 if session["phase"] == "forwarded" else {})
+    return {kind: {"after_source_removal": originals[kind], "after_forward": forwarded.get(kind, False)}
+            for kind in TYPES}
+
+
+async def commercial(path):
+    pid, admin, token, context = _service_settings()
+    answer = input("Введите подтверждённый числовой ID администратора MAX: ").strip()
+    if not POSITIVE_ID.fullmatch(answer) or int(answer) != admin:
+        raise ProbeError("administrator_id_mismatch")
+    with _exclusive_session(path):
+        options = dict(timeout=20, verify=context, follow_redirects=False, trust_env=False)
+        async with httpx.AsyncClient(**options) as api, httpx.AsyncClient(**options) as media:
+            return await _commercial_run(path, pid, admin, CommercialClient(api, token, admin), media)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("fixtures", "send", "verify"))
+    parser.add_argument("action", choices=("fixtures", "send", "verify", "commercial"))
     parser.add_argument("--session", type=Path)
     parser.add_argument("--bot-id", type=int)
     parser.add_argument("--user-id", type=int)
@@ -226,6 +599,13 @@ def main():
     parser.add_argument("--discover-hosts", action="store_true", help="Print only hostnames, without downloading media")
     args = parser.parse_args()
     try:
+        if args.action == "commercial":
+            if args.bot_id is not None or args.user_id is not None or args.forward or args.cdn_host or args.discover_hosts:
+                raise ProbeError("test_mode_arguments_not_allowed")
+            path = args.session or Path("/var/tmp") / f"botmax-attachment-probe-{os.getuid()}" / "session.json"
+            report = asyncio.run(commercial(path))
+            print(json.dumps(report, sort_keys=True))
+            return 0 if all(all(row.values()) for row in report.values()) else 2
         if args.action == "fixtures":
             with TemporaryDirectory() as work:
                 files = fixtures(Path(work))
@@ -238,6 +618,9 @@ def main():
         if args.action == "verify" and not args.discover_hosts:
             return 0 if all(all(row.values()) for row in report.values()) else 2
         return 0
+    except ProbeError as error:
+        print(json.dumps({"status": "incomplete", "reason": str(error)}))
+        return 2
     except Exception as error:
         print(json.dumps({"status": "incomplete", "type": type(error).__name__}))
         return 2

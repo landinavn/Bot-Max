@@ -95,8 +95,9 @@ async def test_unknown_provider_submission_is_not_replayed(tmp_path):
         assert calls == 1
 
 
-@pytest.mark.parametrize('mode,amount', [('direct', 29900), ('upsell', 14900)])
-async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount):
+@pytest.mark.parametrize('mode,amount,replace_image', [('direct', 29900, False), ('upsell', 14900, False),
+                                                      ('upsell', 14900, True)])
+async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount, replace_image):
     from test_web_postcard_upload import action, prepared, status, trial, rights
 
     app = await make_preview(tmp_path, upload_enabled=True, provider_mock=True)
@@ -127,6 +128,7 @@ async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount):
             assert (await simulate(c, headers, order)).json()['state'] == 'paid'
             returned = await c.get(ROOT + '/checkout/' + order['id'])
             assert returned.json()['id'] == response.json()['id']
+            return order['id']
 
         if mode == 'direct':
             error(await c.post(path + '/media', headers=headers, json={'source_draft':photo['id']}),
@@ -139,11 +141,28 @@ async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount):
         approved = await c.post(path + '/approve', headers=headers, json={'lyrics':lyric.json()['lyrics']})
         assert approved.status_code == 200, approved.text
         if mode == 'upsell':
-            await checkout()
+            checkout_id = await checkout()
         queued = await c.post(path + '/start', headers=headers, json={})
         assert queued.status_code == 202, queued.text
         jobs = app.state.commerce.service_orders
-        assert await jobs.tick() and await jobs.tick()
+        assert await jobs.tick()
+        if replace_image:
+            async def no_second_song(*args):
+                pytest.fail('A replacement photo must not submit another song job')
+
+            jobs.provider.submit = no_second_song
+            async with jobs.store.write() as db:
+                await db.execute('UPDATE web_postcards SET ready_at=? WHERE id=? AND owner=?',
+                                 (jobs.store.now() - 86401, photo['id'], owner))
+            assert await jobs.tick()
+            resumed = (await c.get(path)).json()
+            assert resumed['stage'] == 'checkout' and not resumed['source_ready']
+            assert resumed['checkout']['id'] == checkout_id and resumed['checkout']['state'] == 'paid'
+            replacement = await prepared(c, headers)
+            attach = await c.post(path + '/media', headers=headers, json={'source_draft':replacement['id']})
+            assert attach.status_code == 200 and attach.json()['source_ready'], attach.text
+            assert (await c.post(path + '/start', headers=headers, json={})).status_code == 202
+        assert await jobs.tick()
         result = (await c.get(path)).json()
         assert result['stage'] == 'ready', result
         file = await c.get('/api/v1/account/works/' + result['work_id'] + '/download')

@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import shutil
-import tempfile
+from media_scratch import temporary_media
 from pathlib import Path
 from uuid import uuid4
 from urllib.parse import urlsplit, quote
@@ -275,7 +275,7 @@ async def _create_audio_preview(audio_url: str, clip_duration: int, *, protected
     from image_service import _storage_client
     client = await asyncio.to_thread(_storage_client, settings)
     try:
-        with tempfile.TemporaryDirectory(prefix='song-preview-') as directory:
+        with temporary_media(prefix='song-preview-') as directory:
             source, target = Path(directory)/'source.mp3', Path(directory)/'preview.mp3'
             if is_private(audio_url):
                 from private_media import read_bytes
@@ -409,7 +409,7 @@ async def _retain_private_tracks(result, job_id):
     musics = content if isinstance(content, list) else content.get('musics', [])
     service = PrivateMedia(config)
     try:
-        with tempfile.TemporaryDirectory(prefix='private-song-') as directory:
+        with temporary_media(prefix='private-song-') as directory:
             async with httpx.AsyncClient(timeout=90, trust_env=False, follow_redirects=False) as http:
                 for index, track in enumerate(musics):
                     url = track.get('audioUrl') or track.get('audio_url')

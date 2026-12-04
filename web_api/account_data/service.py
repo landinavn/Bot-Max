@@ -183,10 +183,12 @@ class SyntheticAccountData:
         return await self.media_metadata(owner, item)
 
     @asynccontextmanager
-    async def open_content(self, owner, ref):
+    async def open_content(self, owner, ref, *, retained_dependency=False):
         item, proof = await self._owned_work(owner, ref)
         if not proof[1]:
             raise APIError(409, 'material_unavailable')
+        if retained_dependency:
+            item.pop('download_deadline', None)
         identity = await self.media_metadata(owner, item)
         if item.get('private_provider'):
             async with self.private_postcards.open_asset(owner, item) as (asset, stored):

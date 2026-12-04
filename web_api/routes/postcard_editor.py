@@ -276,6 +276,13 @@ async def review(request: Request, identifier: UUIDText):
 
 @router.post('/{identifier}/checkout', response_model=CheckoutView)
 async def draft_checkout(request: Request, identifier: UUIDText, body: CheckoutRequest):
+    from media_lifecycle_runtime import operation_fence
+
+    async with operation_fence():
+        return await _draft_checkout(request, identifier, body)
+
+
+async def _draft_checkout(request, identifier, body):
     authenticated = await owner(request, change=True)
     editor = worker(request).editor
     row = await editor.read(authenticated, identifier)

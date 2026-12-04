@@ -9,7 +9,7 @@ import re
 import stat
 from types import SimpleNamespace
 
-from media_lifecycle_runtime import operation_fence
+from media_lifecycle_runtime import operation_fence, require_readable
 from private_media import Access, MediaError, Owner, PREFIX, PrivateMedia, media_limit
 from privacy.errors import PrivacyAccessDenied
 from privacy.models import Actor
@@ -59,6 +59,7 @@ class SyntheticMedia:
 
     def _asset(self, owner, order, work):
         access = Access(Owner('account', owner), order_id=order, entitlements=frozenset({order}))
+        require_readable(PREFIX + work['asset_id'])
         with self.registry._db() as db:
             row = self.registry._row(db, PREFIX + work['asset_id'], access, owner_only=True)
             if (('operation_id' in work and row['operation_id'] != work['operation_id']) or

@@ -64,6 +64,9 @@ class ServiceOrders:
             for field in ('source_work', 'source_draft', 'audio_work'):
                 if field not in columns:
                     await db.execute(f'ALTER TABLE web_service_drafts ADD COLUMN {field} TEXT')
+            for field in ('source_bound_at', 'audio_bound_at'):
+                if field not in columns:
+                    await db.execute(f'ALTER TABLE web_service_drafts ADD COLUMN {field} INTEGER')
             await db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS web_service_one_upsell ON web_service_drafts(owner,source_work)
                               WHERE product='musical_upsell'""")
 
@@ -99,6 +102,7 @@ class ServiceOrders:
             prices.append(dict(product=offer.product, code=mode, amount_kopecks=amount, name=offer.name))
         return prices
 
+    @fenced
     async def create(self, owner, command, product, offer, details, occasion, style, voice, lyrics=None,
                      *, source_work=None):
         await self._require(owner)
@@ -106,10 +110,12 @@ class ServiceOrders:
         valid_offer = mode == offer if mode else product in SONGS and (product, offer) in self.offers()
         if not valid_offer or voice not in VOICES or (source_work is not None) != (mode == 'upsell'):
             raise APIError(422, 'invalid_service_offer')
+        source_available = False
         if source_work is not None:
             owned = await self.commerce.data.work(owner, source_work)
             if owned.type != 'postcards' or owned.kind != 'image':
                 raise APIError(422, 'invalid_service_source')
+            source_available = owned.content_available
         try:
             _, tags, title = build_request(details, occasion, SONGS.get(product, 'gift'), style or None)
             tags += ', ' + VOICES[voice][1]
@@ -137,7 +143,8 @@ class ServiceOrders:
                               lyrics, tags, title, work, asset, now, now))
             await self.store.admit_media_retention(db, identifier, owner, now, 'musical_card' if mode else 'song')
             if source_work is not None:
-                await db.execute('UPDATE web_service_drafts SET source_work=? WHERE id=?', (source_work, identifier))
+                await db.execute('UPDATE web_service_drafts SET source_work=?,source_bound_at=? WHERE id=?',
+                                 (source_work, now if source_available else None, identifier))
             name = MUSIC_OFFERS[mode].name if mode else self.offers()[(product, offer)].name
             await index_order(db, owner, identifier, 'web_service_drafts', name, now,
                               product='musical-postcards' if mode else 'songs')
@@ -178,6 +185,7 @@ class ServiceOrders:
             await db.execute("""UPDATE web_service_drafts SET lyrics=?,stage='checkout',updated=?
                                 WHERE id=? AND owner=?""", (lyrics, self.store.now(), identifier, owner))
 
+    @fenced
     async def attach(self, owner, identifier, source, audio):
         async with self.store.write() as db:
             row = await self._read(db, owner, identifier)
@@ -200,9 +208,10 @@ class ServiceOrders:
                 raise APIError(409, 'material_unavailable')
         async with self.store.write() as db:
             result = await db.execute("""UPDATE web_service_drafts
-                SET source_draft=COALESCE(?,source_draft),audio_work=COALESCE(?,audio_work)
+                SET source_draft=COALESCE(?,source_draft),audio_work=COALESCE(?,audio_work),
+                    audio_bound_at=COALESCE(?,audio_bound_at),updated=?
                 WHERE id=? AND owner=? AND stage IN ('review','checkout')""",
-                                      (source, audio, identifier, owner))
+                                      (source, audio, self.store.now() if audio else None, self.store.now(), identifier, owner))
             if result.rowcount != 1:
                 raise APIError(409, 'draft_locked')
 
@@ -268,6 +277,7 @@ class ServiceOrders:
             raise APIError(404, 'not_found')
         return await self.status(owner, row['id'])
 
+    @fenced
     async def start(self, owner, identifier):
         async with self.store.write() as db:
             row = await self._read(db, owner, identifier)
@@ -284,7 +294,7 @@ class ServiceOrders:
             async with self._image_asset(row):
                 pass
         if row['audio_work']:
-            async with self.commerce.data.open_content(owner, row['audio_work']):
+            async with self._paid_input(row, 'audio_work'):
                 pass
         key = f'web-service:{identifier}'
         try:
@@ -348,7 +358,7 @@ class ServiceOrders:
             return True
         try:
             if row['audio_work']:
-                async with self.commerce.data.open_content(owner, row['audio_work']) as (asset, _):
+                async with self._paid_input(row, 'audio_work') as (asset, _):
                     data = await thread_call(self._read_bytes, asset)
             else:
                 data = await self.provider.poll(row['provider_job'])
@@ -403,6 +413,23 @@ class ServiceOrders:
             return await thread_call(target.read_bytes)
 
     @asynccontextmanager
+    async def _paid_input(self, row, field):
+        owner, identifier, work = row['owner'], row['id'], row[field]
+        bound_field = {'audio_work': 'audio_bound_at', 'source_work': 'source_bound_at'}[field]
+        async with self.store.write() as db:
+            current = await self._read(db, owner, identifier)
+            intent = await one(db, 'SELECT 1 FROM web_media_delivery WHERE owner=? AND order_id=?', (owner, identifier))
+            order = await self._order(db, owner, identifier)
+        bound = current[bound_field]
+        retained = (intent is not None and current['product'] in MUSICAL and current[field] == work
+                    and type(bound) is int and current['created'] <= bound <= self.store.now()
+                    and current['stage'] in {'review','checkout','queued','submitting','polling','held'}
+                    and order is not None and await self.allowed(owner)
+                    and await self.commerce.payment.scope.registry.order_state(order) == 'settled')
+        async with self.commerce.data.open_content(owner, work, retained_dependency=retained) as pair:
+            yield pair
+
+    @asynccontextmanager
     async def _image_asset(self, row):
         if row['source_draft']:
             try:
@@ -413,7 +440,7 @@ class ServiceOrders:
             except APIError:
                 raise APIError(409, 'material_unavailable') from None
         elif row['source_work']:
-            async with self.commerce.data.open_content(row['owner'], row['source_work']) as (asset, _):
+            async with self._paid_input(row, 'source_work') as (asset, _):
                 yield asset
         else:
             raise APIError(409, 'material_unavailable')

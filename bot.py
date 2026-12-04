@@ -97,6 +97,7 @@ async def main() -> None:
         promo_task = None
         animation_task = None
         payment_incident_task = None
+        cleanup_alert_task = None
         studio_task = None
         dm_task = None
         musical_worker = PaidMusicalWorker(bot, bot_link=config.bot_link,admin_user_id=config.admin_user_id)
@@ -129,10 +130,17 @@ async def main() -> None:
                 if recovery.allowed('animation'):
                     animation_task = asyncio.create_task(PaidAnimationWorker(bot,admin_user_id=config.admin_user_id).run())
             payment_incident_task = asyncio.create_task(PaymentIncidentWorker(bot, admin_user_id=config.admin_user_id).run())
+            from media_cleanup_alerts import enabled as alerts_enabled, run as cleanup_alerts
+
+            if alerts_enabled(config.admin_user_id):
+                cleanup_alert_task = asyncio.create_task(cleanup_alerts(bot, config.admin_user_id))
             logger.info("Запуск получения обновлений MAX.")
             await dispatcher.start_polling(bot)
         finally:
             try:
+                if cleanup_alert_task is not None:
+                    cleanup_alert_task.cancel()
+                    await asyncio.gather(cleanup_alert_task, return_exceptions=True)
                 if dm_task is not None:
                     dm_task.cancel()
                     try:

@@ -14,6 +14,8 @@ from media_lifecycle_runtime import (APPLY, GRACE, RETRY, STATE, ManagedLedger, 
 from media_legacy_plan import _protected, _read
 from media_retention import PRODUCTS, RetentionError
 
+OVERDUE_MARGIN = 3600
+
 
 def current_fsm(path, expected_pid):
     endpoint = path.with_suffix(path.suffix + '.sock')
@@ -53,19 +55,20 @@ def load_approval(path, *, now):
 def _status(db, ledger, item, source_edges, live, products, now, order_created, web_ready):
     key = item['ref']
     if key in live or db.execute('SELECT 1 FROM managed_holds WHERE ref=?', (key,)).fetchone():
-        return 'held'
+        return 'held', None
     groups = ledger.delivery_groups(db, key)
     if not groups:
         if web := web_ready.get(key):
             if web[0] != item['owner'] or source_edges.get(key):
-                return 'dependent'
+                return 'dependent', None
             if web[1] not in products:
-                return 'waiting'
-            return 'eligible' if item['next_attempt'] <= now else 'deferred'
-        return 'no_delivery'
+                return 'waiting', None
+            return ('eligible' if item['next_attempt'] <= now else 'deferred'), web[2]
+        return 'no_delivery', None
     if any(row['expected'] != row['received'] or row['finished'] is None for row in groups):
-        return 'incomplete_delivery'
+        return 'incomplete_delivery', None
     contract = db.execute('SELECT cutoff FROM managed_retention_contracts WHERE ref=?', (key,)).fetchone()
+    last_due = 0
     for row in groups:
         birth = order_created.get((row['product'], row['operation']))
         current = contract is not None and birth is not None and birth >= contract['cutoff']
@@ -76,16 +79,17 @@ def _status(db, ledger, item, source_edges, live, products, now, order_created, 
             elif row['consumable']:
                 due = row['finished']
         if row['product'] not in products or now < due:
-            return 'waiting'
+            return 'waiting', None
+        last_due = max(last_due, due)
     completed = {(row['product'], row['operation']) for row in groups}
     # Studio job receipts are material delivery to the admin, not closure of a project.
     if all(product == 'multstudio' for product, _ in completed) and not any(
             db.execute('SELECT 1 FROM manual_cases WHERE product=? AND operation=?', pair).fetchone()
             for pair in completed):
-        return 'dependent'
+        return 'dependent', None
     if source_edges.get(key, set()) - completed:
-        return 'dependent'
-    return 'eligible' if item['next_attempt'] <= now else 'deferred'
+        return 'dependent', None
+    return ('eligible' if item['next_attempt'] <= now else 'deferred'), last_due
 
 
 def _event(db, ref, action, now):
@@ -112,8 +116,10 @@ def sweep(ledger, source_edges, live, products, backends, now, *, apply=False, l
             current = db.execute('SELECT * FROM managed_objects WHERE ref=?', (ref,)).fetchone()
             if current['state'] == 'deleted':
                 continue
-            status = _status(db, ledger, current, source_edges, live, products, now, order_created, web_ready)
+            status, due = _status(db, ledger, current, source_edges, live, products, now, order_created, web_ready)
             counts[status] += 1
+            if due is not None and now - due >= OVERDUE_MARGIN:
+                counts['overdue'] += 1
             remover = backends.get(current['store'])
             if status != 'eligible' or remover is None:
                 if status == 'eligible':
@@ -125,7 +131,7 @@ def sweep(ledger, source_edges, live, products, backends, now, *, apply=False, l
                 latest_edges, latest_live, latest_births, latest_web = refresh()
                 if stopping is not None and stopping():
                     break
-                if _status(db, ledger, current, latest_edges, latest_live, products, now, latest_births, latest_web) != 'eligible':
+                if _status(db, ledger, current, latest_edges, latest_live, products, now, latest_births, latest_web)[0] != 'eligible':
                     counts['changed_dependency'] += 1
                     continue
             attempts = current['attempts'] + 1
@@ -179,7 +185,7 @@ def clean_metadata(path, ledger):
             return sanitize_database(db, operations, eligible_refs=blocked, studio_closed=studio_closed)
 
 
-def backends(config, proof, stack, studio):
+def backends(config, proof, stack, studio, web_files=None):
     from legacy_media import BUCKET, configured_bucket
     from legacy_photo_recovery import signed_legacy_sdk
     from media_retention_storage import exact_local_remover, exact_s3_remover
@@ -198,6 +204,10 @@ def backends(config, proof, stack, studio):
         result['s3:'+bucket] = exact_s3_remover(sdk, bucket, conditional_verified=True, evidence=True)
     if studio is not None:
         result['local'] = exact_local_remover(studio, evidence=True)
+    if web_files is not None:
+        from media_lifecycle_web import local_web_store
+
+        result[local_web_store(web_files)] = exact_local_remover(web_files, evidence=True)
     return result
 
 
@@ -210,6 +220,7 @@ def main():
     parser.add_argument('--studio', type=Path)
     parser.add_argument('--web-db', type=Path)
     parser.add_argument('--web-media-registry', type=Path)
+    parser.add_argument('--web-files', type=Path)
     parser.add_argument('--limit', type=int, default=8)
     parser.add_argument('--time-budget', type=int, default=30)
     parser.add_argument('--pause-file', type=Path)
@@ -224,13 +235,17 @@ def main():
             raise RetentionError('Permanent media deletion is disabled')
         if (args.web_db is None) != (args.web_media_registry is None):
             raise RetentionError('Web dependencies require both the orders and media registry databases')
+        if args.web_files is not None and (args.web_db is None or args.studio is not None and
+                                             (args.web_files.is_relative_to(args.studio)
+                                              or args.studio.is_relative_to(args.web_files))):
+            raise RetentionError('Web filesystem cleanup requires a separate root and both metadata sources')
         ledger = ManagedLedger(os.environ[STATE])
         with _lock(exclusive=True), ExitStack() as stack:
             if args.apply:
                 ledger.verify_checkpoint()
             now = int(time.time())
             proof = load_approval(args.approval, now=now) if args.approval else None
-            stores = backends(Config.from_env(), proof, stack, args.studio) if args.apply else {}
+            stores = backends(Config.from_env(), proof, stack, args.studio, args.web_files) if args.apply else {}
             with ledger._connection() as db:
                 studio_closed = dict(db.execute('SELECT operation,fingerprint FROM studio_closures'))
                 custom_births = {('custom_order', key): opened for key, opened in
@@ -265,6 +280,10 @@ def main():
 
             verified = set(proof['conditional_buckets']) if proof else set()
             with ledger._write() as db:
+                db.execute('''INSERT INTO managed_cleanup_alert(singleton,observed,overdue,enabled) VALUES(1,?,?,?)
+                    ON CONFLICT(singleton) DO UPDATE SET observed=excluded.observed, overdue=excluded.overdue,
+                    enabled=excluded.enabled''', (int(time.time()), remaining.get('overdue', 0),
+                    int(args.apply and not (args.pause_file and os.path.lexists(args.pause_file)))))
                 db.execute('INSERT OR REPLACE INTO managed_scheduler_status VALUES(1,?,?,?,?,?,?)',
                            (int(time.time()), 'paused' if args.pause_file and os.path.lexists(args.pause_file)
                             else 'apply' if args.apply else 'observe', remaining.get('eligible', 0),

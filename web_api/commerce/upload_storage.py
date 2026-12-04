@@ -16,6 +16,9 @@ from PIL import Image, ImageOps
 from starlette.requests import ClientDisconnect
 
 from media_registry import registry_connection
+from media_lifecycle_runtime import configured, require_readable
+from media_lifecycle_web import register_web_file
+from private_media import PREFIX
 from web_api.account_data.media import version
 from web_api.security import APIError
 
@@ -74,6 +77,7 @@ def save_private(media, identifier, owner, order, operation, data, now, *, retry
         raise ValueError('Expected a server-generated media identifier.')
     mime = {'image': 'image/webp', 'audio': 'audio/mpeg', 'video': 'video/mp4'}[kind]
     root = media.directory
+    require_readable(PREFIX + identifier)
     filename = root / identifier
     digest = hashlib.sha256(data).hexdigest()
     with tempfile.NamedTemporaryFile(dir=root, prefix='.write-') as tmp:
@@ -102,6 +106,11 @@ def save_private(media, identifier, owner, order, operation, data, now, *, retry
             db.execute('INSERT INTO media_objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (*expected, now, 'order'))
         elif not retry or tuple(current)[:11] != expected or current['owner_access'] != 'order':
             raise APIError(409, 'photo_slot_used')
+    if configured():
+        info = filename.lstat()
+        if not regular(info) or info.st_size != len(data):
+            raise OSError('Local media changed before lifecycle registration')
+        register_web_file(root, identifier, owner, digest, info)
     return digest, len(data)
 
 

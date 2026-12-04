@@ -2,9 +2,10 @@
 
 from contextlib import closing
 from pathlib import Path
+import re
 import sqlite3
 
-from media_lifecycle_runtime import digest
+from media_lifecycle_runtime import digest, local_identity, register
 from media_retention import RetentionError
 from media_retention_policy import LEGACY_WEB_AUDIO_WINDOW, RESULT_WINDOW
 from private_media import PREFIX
@@ -27,6 +28,19 @@ def notice_values(now, order, owner):
     return now, now, now + RESULT_WINDOW, order, owner
 
 
+def local_web_store(root):
+    root = Path(root)
+    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+        raise RetentionError('Expected canonical local Web media root')
+    return 'local:web:' + digest(str(root))
+
+
+def register_web_file(root, identifier, owner, checksum, info):
+    if not re.fullmatch(r'[a-f0-9]{32}', identifier):
+        raise RetentionError('Invalid local Web asset identifier')
+    register(PREFIX + identifier, local_web_store(root), identifier, local_identity(info, checksum), owner)
+
+
 def _reader(path):
     resolved = Path(path).resolve(strict=True)
     conn = sqlite3.connect(resolved.as_uri() + '?mode=ro', uri=True, timeout=3)
@@ -43,13 +57,24 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
     open_orders, source_drafts, source_works, outputs, known_orders = set(), set(), set(), set(), set()
     with closing(_reader(database)) as db:
         notices = {}
-        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='web_media_delivery' AND type='table'").fetchone():
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if 'web_media_delivery' in tables:
             notices = {(row['owner'], row['order_id']): (row['available_until'], row['product'])
                        for row in db.execute('SELECT owner,order_id,available_until,product FROM web_media_delivery')}
         deadlines = {key: value[0] for key, value in notices.items()}
+        abandoned = set()
+        if {'web_media_delivery', 'web_postcard_jobs', 'web_checkout_drafts'} <= tables:
+            abandoned = {tuple(row) for row in db.execute('''SELECT c.owner,c.id FROM web_postcards c
+                JOIN web_media_delivery n ON (n.owner,n.order_id)=(c.owner,c.id)
+                WHERE c.editor=1 AND c.state='draft' AND c.ready_at IS NULL AND c.reservation_id IS NULL
+                  AND (c.cancelled=1 OR c.expires<=?)
+                  AND NOT EXISTS(SELECT 1 FROM web_postcard_jobs j WHERE j.draft_id=c.id)
+                  AND NOT EXISTS(SELECT 1 FROM web_checkout_drafts p WHERE p.draft_id=c.id)''', (now,))}
         for row in db.execute("""SELECT id,owner,state,ready_at,asset_id FROM web_postcards"""):
             relation = (row['owner'], row['id'])
             known_orders.add(relation)
+            if relation in abandoned:
+                continue
             if row['state'] != 'ready' or row['ready_at'] is None or relation in notices and deadlines[relation] is None:
                 open_orders.add(relation)
             elif now < deadlines.get(relation, row['ready_at'] + image_seconds):
@@ -85,8 +110,8 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
             ref = digest(PREFIX + row['id'])
             if relation not in known_orders or relation in active or (*relation, row['id']) in outputs:
                 held.add(ref)
-            elif relation in notices and deadlines[relation] is not None:
-                ready[ref] = (digest(row['owner_id']), notices[relation][1])
+            elif relation in abandoned or relation in notices and deadlines[relation] is not None:
+                ready[ref] = (digest(row['owner_id']), notices[relation][1], deadlines[relation])
     return held, ready
 
 

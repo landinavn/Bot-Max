@@ -1948,6 +1948,7 @@ def create_router(
                 '🔒 Хранение медиа\n'
                 f"В хранении: {media_summary['files']}, подтверждённо удалено: {media_summary['deleted']}\n"
                 f"Учтено освобождённых байт: {media_summary['confirmed_freed_bytes']}\n"
+                f"Просрочено: {media_summary['overdue'] if media_summary['overdue'] is not None else 'нет данных'}\n"
                 f"Удержания: {media_summary['manual_holds']}, сбои и повторы: {media_summary['errors']}\n"
                 f"Очередь готовых к сверке: {scheduler.get('eligible', 'нет данных')}\n"
                 f"Последний режим планировщика: {scheduler.get('mode', 'нет данных')}\n"

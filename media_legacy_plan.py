@@ -91,13 +91,17 @@ def build_plan(sdk, references, review, snapshot, now):
     seen, entries = set(), {}
     counts = dict(shared_objects=0, shared_only=0, other_db_link=0, protected=0,
                   external_dependency=0, unverifiable_version=0, needs_review=0,
-                  reviewable=0, missing=0, unmatched=0)
+                  reviewable=0, missing=0, unmatched=0, listed_objects=0, listed_bytes=0)
     for page in sdk.get_paginator("list_objects_v2").paginate(Bucket=BUCKET):
         for entry in page.get("Contents", ()):
             key = entry["Key"]
             if key in seen:
                 raise ValueError("Duplicate object in listing")
             seen.add(key)
+            counts['listed_objects'] += 1
+            size = entry.get('Size')
+            if type(size) is int and size >= 0:
+                counts['listed_bytes'] += size
             if key not in shared_keys:
                 if key not in references and key not in evidence and key not in service:
                     counts["unmatched"] += 1

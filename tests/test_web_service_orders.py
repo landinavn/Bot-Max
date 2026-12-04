@@ -110,11 +110,13 @@ async def test_unknown_provider_submission_is_not_replayed(tmp_path):
         assert calls == 1
 
 
-@pytest.mark.parametrize('mode,amount,replace_image', [('direct', 29900, False), ('upsell', 14900, False),
-                                                      ('upsell', 14900, True)])
-async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount, replace_image):
+@pytest.mark.parametrize('mode,amount,expiry', [('direct', 29900, None), ('upsell', 14900, None),
+                                               ('upsell', 14900, 'legacy'), ('upsell', 14900, 'retained')])
+async def test_musical_card_owned_input_and_paid_video(tmp_path, monkeypatch, mode, amount, expiry):
     from test_web_postcard_upload import action, prepared, status, trial, rights
 
+    if expiry == 'retained':
+        monkeypatch.setenv('BOTMAX_MINIMAL_MEDIA_START_UTC', '2026-01-01T00:00:00Z')
     app = await make_preview(tmp_path, upload_enabled=True, provider_mock=True)
     async with client(app) as c:
         owner, headers = await login(c, app, 'empty@example.test')
@@ -161,7 +163,7 @@ async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount, r
         assert queued.status_code == 202, queued.text
         jobs = app.state.commerce.service_orders
         assert await jobs.tick()
-        if replace_image:
+        if expiry == 'legacy':
             async def no_second_song(*args):
                 pytest.fail('A replacement photo must not submit another song job')
 
@@ -177,9 +179,14 @@ async def test_musical_card_owned_input_and_paid_video(tmp_path, mode, amount, r
             attach = await c.post(path + '/media', headers=headers, json={'source_draft':replacement['id']})
             assert attach.status_code == 200 and attach.json()['source_ready'], attach.text
             assert (await c.post(path + '/start', headers=headers, json={})).status_code == 202
+        if expiry == 'retained':
+            source = '/api/v1/account/works/' + params['source_work'] + '/download'
+            app.state.account_data.media_clock = lambda: jobs.store.now() + 86401
+            error(await c.get(source), 409, 'material_unavailable')
         assert await jobs.tick()
         result = (await c.get(path)).json()
         assert result['stage'] == 'ready', result
+        app.state.account_data.media_clock = jobs.store.now
         file = await c.get('/api/v1/account/works/' + result['work_id'] + '/download')
         assert file.status_code == 200 and file.headers['content-type'] == 'video/mp4'
         assert file.content[4:8] == b'ftyp' and await rights(app, owner) == available

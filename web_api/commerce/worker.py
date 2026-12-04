@@ -25,6 +25,7 @@ class PostcardWorker:
         self.lock_path = directory / 'postcard-worker.lock'
         self.wake = asyncio.Event()
 
+    @fenced
     async def submit(self, owner, identifier):
         editor = self.editor
         row = await editor.read(owner, identifier)

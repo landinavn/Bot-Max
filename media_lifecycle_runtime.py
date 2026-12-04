@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS managed_uses (
 CREATE TABLE IF NOT EXISTS managed_holds (ref TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(ref,reason));
 CREATE TABLE IF NOT EXISTS managed_hold_review (
  ref TEXT NOT NULL, reason TEXT NOT NULL, review_at INTEGER NOT NULL, PRIMARY KEY(ref,reason));
+CREATE TABLE IF NOT EXISTS managed_subject_cases (
+ case_ref TEXT PRIMARY KEY, owner_digest TEXT NOT NULL, state TEXT NOT NULL,
+ created INTEGER NOT NULL, updated INTEGER NOT NULL, next_review INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_subject_case_refs (
+ case_ref TEXT NOT NULL REFERENCES managed_subject_cases(case_ref), ref TEXT NOT NULL REFERENCES managed_objects(ref),
+ PRIMARY KEY(case_ref,ref));
 CREATE TABLE IF NOT EXISTS manual_cases (product TEXT NOT NULL, operation TEXT NOT NULL,
  proof TEXT NOT NULL, closed INTEGER NOT NULL, PRIMARY KEY(product,operation));
 CREATE TABLE IF NOT EXISTS manual_case_opening (operation TEXT PRIMARY KEY, opened INTEGER NOT NULL);
@@ -50,6 +56,9 @@ CREATE TABLE IF NOT EXISTS managed_deletion_evidence (
 CREATE TABLE IF NOT EXISTS managed_scheduler_status (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), observed INTEGER NOT NULL, mode TEXT NOT NULL,
  eligible INTEGER NOT NULL, unsupported INTEGER NOT NULL, main_verified INTEGER NOT NULL, private_verified INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_cleanup_alert (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), observed INTEGER NOT NULL, overdue INTEGER NOT NULL,
+ enabled INTEGER NOT NULL, last_alert INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS managed_uses_operation ON managed_uses(product,operation);
 '''
 
@@ -149,9 +158,10 @@ class ManagedLedger(Ledger):
             freed, = db.execute('SELECT COALESCE(SUM(bytes),0) FROM managed_deletion_evidence').fetchone()
             status = db.execute('SELECT observed,mode,eligible,unsupported,main_verified,private_verified '
                                 'FROM managed_scheduler_status WHERE singleton=1').fetchone()
+            alert = db.execute('SELECT overdue FROM managed_cleanup_alert WHERE singleton=1').fetchone()
         return {'files': states.get('retained', 0) + states.get('fenced', 0), 'deleted': states.get('deleted', 0),
                 'manual_holds': held, 'holds_to_review': reviews, 'errors': errors, 'confirmed_freed_bytes': freed,
-                'scheduler': dict(status) if status else None}
+                'overdue': alert['overdue'] if alert else None, 'scheduler': dict(status) if status else None}
 
     def checkpoint(self):
         with self._connection() as db:

@@ -367,3 +367,71 @@ def test_destroy_evidence_excludes_previous_absence_and_protects_owner(ledger, m
     manifest['entries'][0].update(owner=str(OWNER), event=4)
     with pytest.raises(RetentionError):
         draft(ledger, manifest)
+
+
+@pytest.mark.asyncio
+async def test_overdue_notification_is_admin_only_and_rate_limited(ledger, monkeypatch):
+    from unittest.mock import AsyncMock
+    from media_cleanup_alerts import SETTING, notify_once
+
+    now = 43210
+    with ledger._write() as db:
+        db.execute('INSERT INTO managed_cleanup_alert VALUES(1,?,3,1,0)', (now,))
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=object()))
+    assert not await notify_once(bot, OWNER, clock=lambda: now)
+    monkeypatch.setenv(APPLY, 'true')
+    monkeypatch.setenv(SETTING, 'true')
+    assert await notify_once(bot, OWNER, clock=lambda: now)
+    assert not await notify_once(bot, OWNER, clock=lambda: now+1)
+    assert not await notify_once(bot, None, clock=lambda: now+1)
+    bot.send_message.assert_awaited_once()
+    assert bot.send_message.await_args.kwargs['user_id'] == OWNER
+
+
+def test_subject_case_requires_matching_owner_and_real_local_evidence(ledger, monkeypatch):
+    from uuid import uuid4
+    from media_lifecycle_manual import subject_case
+
+    monkeypatch.setenv(APPLY, 'true')
+    ledger.register(REFERENCE, 's3:'+BUCKET, 'test/source.png', IDENTITY, OWNER, 1)
+    ledger.observe_managed('postcards', 'op', OWNER, 0, 1, 'delivered', [('output', REFERENCE)], 10)
+    request = {'case': str(uuid4()), 'identity_verified': True, 'owner': OWNER, 'references': [URL]}
+    assert subject_case(ledger, 'receive', request, 11) == 'received'
+    with pytest.raises(RetentionError, match='ownership'):
+        subject_case(ledger, 'receive', {**request, 'owner': OWNER+1}, 11)
+    assert subject_case(ledger, 'review-request', {**request, 'review_at': 60}, 12) == 'reviewing'
+    with pytest.raises(RetentionError, match='unconfirmed'):
+        subject_case(ledger, 'record-local-outcome', request, 13)
+    with _lock(exclusive=True):
+        sweep(ledger, {}, set(), PRODUCTS, {'s3:'+BUCKET: lambda *_: 'deleted_and_verified'}, GRACE+11, apply=True)
+    assert subject_case(ledger, 'record-local-outcome', request, GRACE+12) == 'local_outcome_recorded'
+
+
+def test_archive_snapshot_keeps_missing_dependencies_explicit(tmp_path, monkeypatch):
+    from media_archive_snapshot import collect
+    from media_legacy_plan import _read
+
+    def no_source(*args):
+        raise OSError('synthetic unavailable')
+
+    monkeypatch.setattr('media_archive_snapshot.current_fsm', no_source)
+    monkeypatch.setattr('media_archive_snapshot.ledger_dependencies', no_source)
+    monkeypatch.setattr('media_archive_snapshot.database_references', lambda *args, **kw: {
+        'shared.png': {('active','shared_image')}, 'linked.mp3': {('active','song')},
+    })
+    sdk = Mock()
+    sdk.get_paginator.return_value.paginate.return_value = [{'Contents':[
+        {'Key':'shared.png','Size':15,'LastModified':TIMESTAMP,'ETag':'"abc"'},
+        {'Key':'unmatched.jpg','Size':9,'LastModified':TIMESTAMP,'ETag':'"def"'},
+    ]}]
+    args = SimpleNamespace(output=tmp_path, review=None, attestations=None, db=tmp_path/'business.sqlite3',
+                           ledger=tmp_path/'ledger.sqlite3', fsm=tmp_path/'fsm.json', pid=1)
+    report = collect(args, None, sdk)
+    assert report['status'] == 'coverage_incomplete'
+    assert report['counts']['listed_objects'] == 2 and report['counts']['listed_bytes'] == 24
+    assert report['counts']['reviewable'] == 0
+    assert report['sources']['provider_jobs'] == {'complete': False, 'references': 1}
+    assert report['automatically_observed'] == {'live_fsm': False, 'ledger': False}
+    assert _read(tmp_path/'plan.json')['entries']['shared.png']['decision'] == 'needs_review'
+    assert 'shared.png' not in json.dumps(report)
+    sdk.delete_object.assert_not_called()

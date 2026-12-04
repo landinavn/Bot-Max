@@ -9,6 +9,9 @@ args=(--db "$repo/database.sqlite3" --fsm "$BOTMAX_FSM_MEDIA_SNAPSHOT" --pid "$p
 if [[ -n ${BOTMAX_WEB_MEDIA_DB:-} || -n ${BOTMAX_WEB_MEDIA_REGISTRY:-} ]]; then
     args+=(--web-db "${BOTMAX_WEB_MEDIA_DB:?missing Web business database}" --web-media-registry "${BOTMAX_WEB_MEDIA_REGISTRY:?missing Web media registry}")
 fi
+if [[ -n ${BOTMAX_WEB_MEDIA_FILES:-} ]]; then
+    args+=(--web-files "$BOTMAX_WEB_MEDIA_FILES")
+fi
 if [[ ${BOTMAX_MEDIA_PERMANENT_DELETE:-false} == true ]]; then
     args+=(--apply --approval "$state/activation.json")
 fi

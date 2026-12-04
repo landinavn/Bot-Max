@@ -1,0 +1,93 @@
+# Обновление MAX после PR №312
+
+Команды внедрения предназначены владельцу для согласованного окна. Коммерческий Web в этой процедуре не запускается. Обычная работа MAX, тарифы, оплаты и права остаются в рабочей БД. Постоянное удаление и новый срок следует включать отдельно для подтверждённых маршрутов.
+
+## Актуальный исторический снимок
+
+Сначала получить из GitHub точный проверенный коммит PR №313 в отдельный каталог `/root/botmax313-src`. Затем выполнить один блок. Он читает рабочую SQLite, защищённый журнал, живую сводку FSM через локальный сокет и перечень объектов основного бакета. В базу и бакет записей нет. Изменяются только файлы аудита и служебный снимок FSM в его штатном каталоге. В консоли выводятся агрегаты и имена неполных источников. Списки ключей остаются в закрытом каталоге.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  cd /root/botmax313-src
+  state=/var/lib/botmax-media-lifecycle
+  report=$(mktemp -d /root/botmax-archive-readonly.XXXXXX)
+  pid=$(systemctl show botmax.service --property=MainPID --value)
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+  args=(--db /root/Bot-Max/database.sqlite3 --ledger "$state/retention.sqlite"
+        --fsm "$state/fsm.json" --pid "$pid" --output "$report")
+  [[ ! -f "$state/archive-review.json" ]] || args+=(--review "$state/archive-review.json")
+  [[ ! -f "$state/archive-attestations.json" ]] || args+=(--attestations "$state/archive-attestations.json")
+  /root/Bot-Max/venv/bin/python -B -c 'from dotenv import load_dotenv; from runpy import run_module; load_dotenv("/root/Bot-Max/.env", override=False); run_module("media_archive_snapshot", run_name="__main__")' "${args[@]}"
+  printf 'Закрытый каталог отчёта — %s\n' "$report"
+)
+```
+
+Система автоматически извлекает наблюдаемые связи из БД, включая задачи провайдеров, ручные заказы, студийные проекты, повторную выдачу и удержания журнала. Полнота внешних источников отдельно учитывается по свежему подтверждению. Если снимок FSM, журнал или операторское подтверждение недоступны, соответствующие источники остаются неполными. `reviewable` относится к отдельной защищённой проверке и не разрешает удаление.
+
+## Подготовка отдельного обновления MAX
+
+Укажите SHA проверенного коммита PR и полный SHA, который владелец сверил в рабочем checkout. Скрипт проверяет происхождение от PR №312, требует чистое дерево отслеживаемых production-файлов и применяет только разрешённый набор изменений в отдельном каталоге. При конфликте остановится. Код Web, платежи, настройки и рабочая БД в патч не входят.
+
+```bash
+cd /root/botmax313-src
+read -r -p 'Проверенный SHA PR 313: ' reviewed
+read -r -p 'Проверенный текущий SHA MAX: ' current
+stage=$(mktemp -d /root/botmax-max-update.XXXXXX)/checkout
+./ops/media-lifecycle/prepare-max-update.sh /root/Bot-Max "$current" "$reviewed" "$stage"
+git -C "$stage" diff --stat "$current" HEAD
+```
+
+До установки сверить фактический рабочий SHA с подготовленным родителем, активность сервиса, Python с aiohttp 3.14.5, свободное место и доступность ключа резервирования. По штатной защищённой процедуре PR №312 создать свежий зашифрованный снимок БД и отдельно сохранить актуальные журнал и контрольную точку. Проверить расшифровку и `restore-prepare` вне рабочего каталога. Перед переключением требуется повторно сверить отсутствие локальных изменений и предусловия безопасности.
+
+В согласованное окно оставить постоянное удаление выключенным. Убедиться, что в настройках планировщика отсутствуют `BOTMAX_WEB_MEDIA_DB`, `BOTMAX_WEB_MEDIA_REGISTRY` и `BOTMAX_WEB_MEDIA_FILES`. Оставить новый cutover и уведомления отключёнными. Поставить на паузу job очистки, дождаться его завершения и затем переключить код:
+
+```bash
+set -euo pipefail
+prod=/root/Bot-Max
+state=/var/lib/botmax-media-lifecycle
+prepared=$(git -C "$stage" rev-parse HEAD)
+[[ $(git -C "$prod" rev-parse HEAD) == "$current" ]]
+[[ $(git -C "$stage" rev-parse HEAD^) == "$current" ]]
+[[ -z $(git -C "$prod" status --porcelain --untracked-files=no) ]]
+install -m 0600 /dev/null "$state/pause"
+systemctl stop botmax-media-lifecycle.timer
+if systemctl is-active --quiet botmax-media-lifecycle.service; then
+  printf '%s\n' 'Планировщик ещё завершает операцию. Дождитесь окончания и повторите блок.' >&2
+  exit 2
+fi
+git -C "$prod" fetch --no-tags "$stage" "$prepared"
+git -C "$prod" merge --ff-only "$prepared"
+systemctl restart botmax.service
+systemctl is-active botmax.service
+"$prod/venv/bin/python" -B "$prod/media_dependency_inventory.py" --request-fsm "$state/fsm.json.sock"
+systemctl start botmax-media-lifecycle.service
+journalctl -u botmax-media-lifecycle.service -n 25 --no-pager
+```
+
+Пауза защищает от удаления. После успешной проверки сервиса, FSM и отчёта наблюдения владелец может возобновить расписание с выключенным удалением. Ссылок на старые результаты в MAX, оплаты и баланс этот блок не меняет. Повторять ранее успешные живые проверки вложений и основного бакета не требуется.
+
+## Откат к наблюдению
+
+До активации новой политики или постоянного удаления откат выполняется обратным коммитом поверх подготовленного обновления. Пауза очистки и зашифрованный снимок остаются. БД, актуальные журнал и контрольная точка остаются на месте. После начала постоянной очистки нужен отдельный совместимый с журналом откат, без помещения в рабочую систему файлов из старых архивов.
+
+```bash
+set -euo pipefail
+prod=/root/Bot-Max
+install -m 0600 /dev/null /var/lib/botmax-media-lifecycle/pause
+systemctl stop botmax-media-lifecycle.timer
+[[ $(git -C "$prod" rev-parse HEAD) == "$prepared" ]]
+[[ -z $(git -C "$prod" status --porcelain --untracked-files=no) ]]
+git -C "$prod" revert --no-edit "$prepared"
+systemctl restart botmax.service
+systemctl is-active botmax.service
+```
+
+## Локальные файлы Web и обращения
+
+Планировщик PR №312 принимает отдельный канонический каталог через `--web-files`, только вместе с `--web-db` и `--web-media-registry`. Режим приложения должен обеспечивать общий межпроцессный барьер для всех писателей. Локальный идентификатор связывает точный каталог, файл, хеш, inode и владельца. Старые незарегистрированные или неопределённые файлы подлежат отдельной инвентаризации. При истёкшем черновике допускаются к очистке только связанные материалы новой политики без счёта, резерва, задания или активной ссылки. Невыясненный платёж удерживает данные. Связанная ранее доступная работа может использоваться только внутри конкретной оплаченной сборки. Открытая загрузка файла после срока недоступна.
+
+Для обращений оператор использует `python -m media_lifecycle_manual receive|review-request|record-local-outcome --db ... --record /закрытый/путь/case.json`. После проверки личности и полномочий в защищённой записи указываются `case` (UUID), `owner`, `identity_verified: true`, на этапе приёма массив `references`, для пересмотра `review_at` в UTC Unix. Журнал не содержит исходных ссылок. Проверенный локальный исход фиксируется лишь по доказанному физическому удалению всех зарегистрированных объектов из обращения. Запись об отсутствии объекта, непроверенные системы, MAX и внешние контрагенты не входят в это подтверждение. Автоматический ответ субъекту и приём запросов в публичном кабинете требуют отдельной операционной интеграции.
+
+`BOTMAX_MEDIA_ALERTS=true` включает отправку сводки единственному указанному администратору после запуска утверждённого режима очистки. Уведомление содержит число просроченных объектов, без ключей и данных клиентов. Известная просрочка считается после часа сверх срока, отправка ограничена одним уведомлением раз в шесть часов. Режим наблюдения сообщений не отправляет.

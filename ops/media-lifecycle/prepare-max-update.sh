@@ -22,7 +22,7 @@ git -C "$source_repo" merge-base --is-ancestor "$previous_policy" "$reviewed"
 [[ "$(git -C "$production" rev-parse HEAD)" == "$expected" ]] || fail 'Production HEAD changed.'
 [[ -z "$(git -C "$production" status --porcelain --untracked-files=no)" ]] || fail 'Tracked production changes need review.'
 git -C "$production" merge-base --is-ancestor "$installed_lifecycle" "$expected" || fail 'Installed history does not prove PR 312 ancestry.'
-paths=(bot.py handlers.py postcard_builder.py media_archive_snapshot.py media_cleanup_alerts.py
+paths=(bot.py handlers.py postcard_builder.py media_archive_snapshot.py media_cleanup_alerts.py media_dependency_inventory.py
        media_destruction_evidence.py media_legacy_executor.py media_legacy_plan.py media_lifecycle_graph.py
        media_lifecycle_manual.py media_lifecycle_runtime.py media_retention.py
        media_retention_policy.py media_retention_storage.py media_safe_backup.py

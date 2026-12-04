@@ -237,8 +237,12 @@ def ledger_dependencies(path):
         db.execute("BEGIN")
         ledger_refs = {legacy_reference(locator) or locator for locator, in db.execute(
             "SELECT locator FROM assets WHERE store='review_only' AND state!='deleted' AND locator IS NOT NULL")}
-        had_handoffs = db.execute("SELECT 1 FROM sqlite_master WHERE name='manual_media_dependencies'").fetchone()
-        manual = {row[0] for row in db.execute("SELECT DISTINCT object_key FROM manual_media_dependencies")} if had_handoffs else set()
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'managed_objects' in tables:
+            ledger_refs.update(locator for locator, in db.execute('''SELECT locator FROM managed_objects
+                WHERE store=? AND state!='deleted' AND locator IS NOT NULL''', ('s3:' + BUCKET,)))
+        manual = ({row[0] for row in db.execute("SELECT DISTINCT object_key FROM manual_media_dependencies")}
+                  if 'manual_media_dependencies' in tables else set())
         return manual, ledger_refs
 
 

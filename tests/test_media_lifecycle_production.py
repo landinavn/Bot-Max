@@ -435,3 +435,15 @@ def test_archive_snapshot_keeps_missing_dependencies_explicit(tmp_path, monkeypa
     assert _read(tmp_path/'plan.json')['entries']['shared.png']['decision'] == 'needs_review'
     assert 'shared.png' not in json.dumps(report)
     sdk.delete_object.assert_not_called()
+
+
+def test_archive_ledger_marks_managed_legacy_objects_as_dependencies(ledger):
+    from media_dependency_inventory import ledger_dependencies
+
+    ledger.register('legacy:active', 's3:' + BUCKET, 'active', {'etag': 'x'}, 10, 10)
+    ledger.register('legacy:pending', 's3:' + BUCKET, 'pending', {'etag': 'y'}, 10, 10)
+    ledger.register('private:test', 's3:private-example', 'private-key', {'etag': 'z'}, 10, 10)
+    with ledger._write() as db:
+        db.execute("UPDATE managed_objects SET state='fenced' WHERE locator='pending'")
+    _, observed = ledger_dependencies(ledger.path)
+    assert observed == {'active', 'pending'}

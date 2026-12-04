@@ -25,6 +25,7 @@ class OrderView(StrictSchema):
     created_at: str | None
     resume_service: bool = False
     resume_fulfillment: bool = False
+    resume_image: bool = False
 
 
 class WorkView(StrictSchema):

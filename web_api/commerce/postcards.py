@@ -309,7 +309,7 @@ class Postcards:
                     corrected = await self.renderer.correct(row['wish'])
                 elif row['private_provider']:
                     corrected = await self.editor_provider.correct_editor(
-                        row['wish'], operation=text,
+                        row['wish'], owner=owner, order=identifier, operation=text,
                         authorize=lambda: self._authorize_dispatch(row, text, Stage.BEFORE_TEXT_PROVIDER, recheck, 'reserved'))
                 else:
                     corrected = await self.renderer.correct_editor(row['wish'])
@@ -329,7 +329,8 @@ class Postcards:
         try:
             if row['product'] == 'vision_board':
                 if row['private_provider']:
-                    result = await self.editor_provider.generate_vision(row['theme'], input_asset, corrected, operation=image,
+                    result = await self.editor_provider.generate_vision(row['theme'], input_asset, corrected,
+                        owner=owner, order=identifier, operation=image,
                         authorize=lambda: self._authorize_dispatch(row, image, Stage.BEFORE_PROVIDER, recheck, 'submitting'))
                 else:
                     result = await self.renderer.generate_vision(row['theme'], input_asset, corrected)
@@ -337,7 +338,7 @@ class Postcards:
                 result = await self.renderer.generate(row['theme'], row['photo'], corrected)
             elif row['private_provider']:
                 result = await self.editor_provider.generate_editor(
-                    row['theme'], input_asset, corrected, operation=image,
+                    row['theme'], input_asset, corrected, owner=owner, order=identifier, operation=image,
                     authorize=lambda: self._authorize_dispatch(row, image, Stage.BEFORE_PROVIDER, recheck, 'submitting'))
             else:
                 result = await self.renderer.generate_editor(row['theme'], input_asset, corrected)

@@ -43,7 +43,7 @@ class PostcardWorker:
             pass
         frozen = binding(row, requirements)
         async with editor.store.write() as db:
-            row = await editor_row(db, owner, identifier)
+            row = await editor.with_payment(db, await editor_row(db, owner, identifier))
             editor.active(row)
             if frozen != binding(row, requirements):
                 raise APIError(409, 'draft_changed')
@@ -135,7 +135,7 @@ class PostcardWorker:
         async def allowed():
             fresh = await editor.read(owner, identifier)
             permissions = await editor.requirements(fresh)
-            if (permissions is None or fresh['cancelled'] or editor.store.now() >= fresh['expires']
+            if (permissions is None or fresh['cancelled'] or editor.expired(fresh)
                     or binding(fresh, permissions) != job['binding'] or asset is None):
                 return False
             try:

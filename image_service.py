@@ -438,10 +438,10 @@ def image_edit_payload(model, quality, prompt, size):
     return {"model": model, "quality": quality, "prompt": prompt, "size": size}
 
 
-async def fix_text_with_ai(text: str) -> str:
+async def fix_text_with_ai(text: str, *, config: Config | None = None, authorize=None) -> str:
     """Исправить поздравление через тот же OpenAI endpoint и прокси, что и фото."""
     payload = postcard_correction_payload(text)
-    config = Config.from_env()
+    config = config or Config.from_env()
     if not config.image_api_key:
         raise GenerationNotConfigured("Не задан IMAGE_API_KEY для коррекции текста.")
     try:
@@ -452,6 +452,8 @@ async def fix_text_with_ai(text: str) -> str:
                 api_key=config.image_api_key, base_url=OPENAI_BASE_URL,
                 http_client=http_client, max_retries=0,
             ) as client:
+                if authorize is not None and not await authorize():
+                    raise ImageGenerationError('Разрешение на коррекцию больше не действует.')
                 result = await client.chat.completions.create(
                     **payload,
                 )

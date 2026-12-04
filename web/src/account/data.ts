@@ -25,6 +25,7 @@ export interface Order {
   created_at: string | null;
   resume_service?: boolean;
   resume_fulfillment?: boolean;
+  resume_image?: boolean;
 }
 export interface Work {
   id: string;

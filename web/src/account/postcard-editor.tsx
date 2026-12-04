@@ -87,6 +87,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct }: 
       const resume = requestedDraft.current;
       if (resume) {
         const original = await api.commerceGet<Draft>(path + "/" + resume);
+        if (original.product !== product) throw new ApiError("not_found");
         setDraft(original);
         requestedDraft.current = undefined;
       } else {

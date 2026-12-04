@@ -63,6 +63,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [returned, setReturned] = useState(false);
+  const [returnedImage, setReturnedImage] = useState<{ id: string; product: "postcard" | "vision_board" }>();
   const key = useRef(crypto.randomUUID());
 
   const load = useCallback(async () => {
@@ -72,6 +73,16 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     setCatalogue(offers);
     setCheckout(latest.checkout);
     const params = new URLSearchParams(location.search);
+    if (offers.editor_enabled && params.has("image")) {
+      const saved = params.get("image") ?? "";
+      const product = params.get("product");
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(saved) ||
+          (product !== "postcard" && product !== "vision_board")) throw new ApiError("not_found");
+      setReturnedImage({ id: saved, product });
+      setStep("studio");
+      setLoaded(true);
+      return;
+    }
     if (offers.editor_enabled && params.has("fulfillment")) {
       const saved = params.get("fulfillment") ?? "";
       if (saved !== "new") {
@@ -239,8 +250,8 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
         })}>Перейти к созданию</button>}
     </section>}
     {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate}
-      initialDraft={returned ? checkout?.draft_id ?? undefined : undefined}
-      initialProduct={returned ? checkout?.draft_product ?? undefined : undefined} />}
+      initialDraft={returnedImage?.id ?? (returned ? checkout?.draft_id ?? undefined : undefined)}
+      initialProduct={returnedImage?.product ?? (returned ? checkout?.draft_product ?? undefined : undefined)} />}
     {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}
       refreshOptions={refreshOptions} navigate={navigate} />}
     {step === "services" && catalogue?.editor_enabled && <ServiceStudio api={api} initial={returnedService} />}

@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from accounts.storage import connect
 from entitlements.repository import one, rows
 from media_lifecycle_runtime import fenced
+from payment_receipts.guard import digest as receipt_digest
 from privacy.dispatch import digest
 from privacy.errors import PrivacyAccessDenied
 from privacy.requirements import Stage
@@ -25,6 +26,12 @@ DRAFT_LIFETIME = 24 * 60 * 60
 POLICY_VERSION = 'TEST-postcard-editor-1'
 WISH_LIMIT = 300
 WISH_LINES = 12
+PAID_IMAGE = '''SELECT e.external_id FROM web_checkout_drafts c
+    JOIN entitlement_grants g ON g.package_ref=c.order_num AND g.account_id=c.owner
+    JOIN entitlement_events e ON e.id=g.event_id AND e.account_id=c.owner
+    WHERE c.owner=? AND c.draft_id=? AND g.kind='image_credit' AND g.bucket='paid'
+      AND e.source IN ('payment.prodamus','synthetic')'''
+PAID_RECEIPT = 'SELECT 1 FROM payment_target_events WHERE receipt_key=?'
 
 
 def normalized_wish(value):
@@ -70,7 +77,28 @@ class Editor:
 
     async def read(self, owner, identifier):
         async with connect(self.store.path, 3, readonly=True) as db:
-            return await editor_row(db, owner, identifier)
+            await db.execute('BEGIN')
+            row = await editor_row(db, owner, identifier)
+            return await self.with_payment(db, row)
+
+    async def with_payment(self, db, row):
+        if self.store.now() < row['expires']:
+            return row
+        grant = await one(db, PAID_IMAGE, (row['owner'], row['id']))
+        if grant and await one(db, PAID_RECEIPT, (receipt_digest(('web', grant['external_id'])),)):
+            return {**row, 'verified_checkout': True}
+        return row
+
+    def with_payment_local(self, db, row):
+        if self.store.now() < row['expires']:
+            return row
+        grant = db.execute(PAID_IMAGE, (row['owner'], row['id'])).fetchone()
+        if grant and db.execute(PAID_RECEIPT, (receipt_digest(('web', grant['external_id'])),)).fetchone():
+            return {**row, 'verified_checkout': True}
+        return row
+
+    def expired(self, row):
+        return self.store.now() >= row['expires'] and not row.get('verified_checkout')
 
     async def status(self, row):
         async with connect(self.store.path, 3, readonly=True) as db:
@@ -81,7 +109,7 @@ class Editor:
             state = 'cancelled'
         elif job and job['state'] in ('queued', 'running'):
             state = job['state']
-        elif state == 'draft' and self.store.now() >= row['expires']:
+        elif state == 'draft' and self.expired(row) and self.expired(await self.read(row['owner'], row['id'])):
             state = 'expired'
         return {
             'id': row['id'], 'theme': row['theme'], 'product': row['product'], 'expires_at': row['expires'], 'state': state,
@@ -117,11 +145,11 @@ class Editor:
             return await editor_row(db, owner, identifier)
 
     def active(self, row):
-        if row['cancelled'] or self.store.now() >= row['expires']:
+        if row['cancelled'] or self.expired(row):
             raise APIError(409, 'draft_unavailable')
 
     async def editable(self, db, owner, identifier):
-        row = await editor_row(db, owner, identifier)
+        row = await self.with_payment(db, await editor_row(db, owner, identifier))
         self.active(row)
         if await one(db, 'SELECT 1 FROM web_postcard_jobs WHERE draft_id=?', (identifier,)):
             raise APIError(409, 'draft_locked')
@@ -132,7 +160,7 @@ class Editor:
                          (identifier, owner)).fetchone()
         if not row:
             raise APIError(404, 'not_found')
-        row = dict(row)
+        row = self.with_payment_local(db, dict(row))
         self.active(row)
         if db.execute('SELECT 1 FROM web_postcard_jobs WHERE draft_id=?', (identifier,)).fetchone():
             raise APIError(409, 'draft_locked')
@@ -164,22 +192,23 @@ class Editor:
 
         with closing(sqlite3.connect(self.store.path.as_uri()+'?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
             row = db.execute("""SELECT p.* FROM web_postcards p JOIN web_postcard_materials m ON p.id=m.draft_id
                 WHERE p.owner=? AND p.id=? AND p.editor=1 AND p.subject IS NOT NULL AND m.slot=?""",
                 (owner, identifier, slot)).fetchone()
-        if not row:
-            raise APIError(404, 'not_found')
-        row = dict(row)
+            if not row:
+                raise APIError(404, 'not_found')
+            row = self.with_payment_local(db, dict(row))
         if not withdrawal:
             self.check_slot(row, slot)
         return {**row, 'withdrawal_only': slot != row['material_id'] or bool(row['cancelled']) or
-                self.store.now() >= row['expires'], 'material_id': slot}
+                self.expired(row), 'material_id': slot}
 
     async def withdrawal_slots(self, owner, identifier):
         row = await self.read(owner, identifier)
         async with connect(self.store.path, 3, readonly=True) as db:
             history = await rows(db, 'SELECT slot FROM web_postcard_materials WHERE draft_id=? ORDER BY created,rowid', (identifier,))
-        if (row['subject'] and not row['cancelled'] and self.store.now() < row['expires']):
+        if row['subject'] and not row['cancelled'] and not self.expired(row):
             return [item['slot'] for item in history if item['slot'] != row['material_id']]
         return [item['slot'] for item in history]
 

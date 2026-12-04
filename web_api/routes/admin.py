@@ -42,6 +42,7 @@ async def snapshot(scope, start, end):
     amounts = defaultdict(lambda: {'sales': 0, 'amount_kopecks': 0, 'buyers': set()})
     buyers = defaultdict(lambda: defaultdict(int))
     paid_max = set()
+    max_orders = []
 
     def add(channel, product, owner, amount):
         entry = amounts[channel, product]
@@ -52,6 +53,9 @@ async def snapshot(scope, start, end):
 
     async with read(scope.max_path) as db:
         for table, product in MAX_TABLES.items():
+            max_orders.extend(dict(product=product, **item) for item in await rows(db, f'''SELECT
+                CASE WHEN status IN ('pending','paid','manual','completed','cancelled') THEN status ELSE 'other' END AS stage,
+                COUNT(*) AS count FROM {table} GROUP BY stage ORDER BY stage'''))
             items = await rows(db, f"""SELECT provider_payment_id,amount_kopecks,user_id
                 FROM {table} WHERE status IN ('paid','manual','completed') AND provider_payment_id IS NOT NULL
                   AND CAST(strftime('%s',paid_at) AS INTEGER)>=? AND CAST(strftime('%s',paid_at) AS INTEGER)<?
@@ -66,10 +70,18 @@ async def snapshot(scope, start, end):
                 add('max', product, item['user_id'], item['amount_kopecks'])
         registered_max = (await rows(db, 'SELECT COUNT(*) AS count FROM users'))[0]['count']
 
-    settled = await scope.registry._run(lambda db, _: [tuple(item) for item in db.execute(
-        """SELECT order_num,receipt,product FROM receipts WHERE channel='web' AND state='settled'
-           AND received_at>=? AND received_at<? ORDER BY receipt LIMIT 50001""", (start, end),
-    )])
+    def receipt_snapshot(db, _):
+        paid = [tuple(item) for item in db.execute('''SELECT order_num,receipt,product FROM receipts
+            WHERE channel='web' AND state='settled' AND received_at>=? AND received_at<?
+            ORDER BY receipt LIMIT 50001''', (start, end))]
+        reviews = [dict(item) for item in db.execute('''SELECT
+            CASE WHEN q.channel IN ('max','web') THEN q.channel ELSE 'unknown' END AS source,
+            COUNT(*) AS count FROM reconciliation_required q
+            LEFT JOIN operator_decisions d USING(event_key) WHERE d.id IS NULL
+            GROUP BY source ORDER BY source''')]
+        return paid, reviews
+
+    settled, reviews = await scope.registry._run(receipt_snapshot)
     if len(settled) > 50000:
         raise APIError(422, 'report_period_too_large')
 
@@ -95,6 +107,9 @@ async def snapshot(scope, start, end):
         if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'"):
             jobs.extend(await rows(db, '''SELECT product,stage,COUNT(*) AS count FROM web_fulfillment_orders
                 GROUP BY product,stage ORDER BY product,stage'''))
+        if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_postcards'"):
+            jobs.extend(await rows(db, '''SELECT product,state AS stage,COUNT(*) AS count FROM web_postcards
+                WHERE cancelled=0 GROUP BY product,state ORDER BY product,state'''))
     combined = defaultdict(int)
     for channel, owners in buyers.items():
         for owner, number in owners.items():
@@ -105,6 +120,7 @@ async def snapshot(scope, start, end):
                             if source == channel) for channel in buyers}
     return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
             'web_accounts': registered_web, 'linked': len(links), 'service_jobs': jobs,
+            'max_orders': max_orders, 'open_payment_reviews': reviews,
             'totals': purchase_summary(combined, sum(revenue.values())),
             'channels': [dict(channel=channel, **purchase_summary(owners, revenue[channel]))
                          for channel, owners in sorted(buyers.items())],

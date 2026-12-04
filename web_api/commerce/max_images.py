@@ -10,7 +10,9 @@ import image_service
 from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt as newyear_prompt, load_style_reference
 from postcard_design import EVENTS, STYLES, SUBJECTS, TEMPLATE_GROUPS, build_prompt
 from web_api.security import APIError
+from .provider import ProviderFailure
 from .provider_scope import generation_scope
+from .render import VISION
 from .upload_storage import NORMAL_LIMIT, read_checked, thread_call
 
 OUTPUT_LIMIT = 2 * 1024**2
@@ -82,6 +84,37 @@ class MaxImageProvider:
             raise ValueError('Web image generation requires reviewed writable PrivateMedia')
         self.config = config
         self.cpu = asyncio.Semaphore(1)
+
+    async def correct_editor(self, text, *, owner, order, operation, authorize):
+        try:
+            with generation_scope(self.config, owner, order, operation.key, 'postcards'):
+                return await image_service.fix_text_with_ai(text, config=self.config, authorize=authorize)
+        except image_service.ImageModerationError:
+            raise ProviderFailure('provider_moderation', definitive=True) from None
+
+    async def generate_editor(self, theme, photo, text, *, owner, order, operation, authorize):
+        if theme != 'winter':
+            raise ProviderFailure('provider_configuration', definitive=True)
+        return await self._editor_image(owner, order, operation, 'postcards', photo,
+                                        image_service.postcard_prompt('mode_ny'), text, 'mode_ny', authorize)
+
+    async def generate_vision(self, category, photo, text, *, owner, order, operation, authorize):
+        if category not in VISION:
+            raise ProviderFailure('provider_configuration', definitive=True)
+        prompt = image_service.vision_board_prompt(VISION[category] + ': ' + text)
+        return await self._editor_image(owner, order, operation, 'vision_board', photo, prompt, None, None, authorize)
+
+    async def _editor_image(self, owner, order, operation, product, photo, prompt, text, mode, authorize):
+        try:
+            return await self._generate(owner, order, operation.key, product, (photo,), prompt, text, mode, authorize)
+        except image_service.ImageModerationError:
+            raise ProviderFailure('provider_moderation', definitive=True) from None
+        except image_service.UnsupportedPhotoFormatError:
+            raise ProviderFailure('provider_rejected', definitive=True) from None
+        except image_service.GenerationNotConfigured:
+            raise ProviderFailure('provider_configuration', definitive=True) from None
+        except image_service.GenerationTimeoutError:
+            raise ProviderFailure('provider_timeout') from None
 
     async def card(self, owner, order, operation, *, event, sources, people, age, greeting, authorize,
                    template=None, occasion=None, subject=None, style=None, details=None):

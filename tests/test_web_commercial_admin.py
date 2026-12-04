@@ -27,6 +27,8 @@ async def test_report_checks_role_and_uses_settled_receipts(tmp_path):
         assert (await simulate(buyer, headers, first)).status_code == 200
         response = await c.get(ROUTE, params=filters)
         assert response.status_code == 200, response.text
+        assert isinstance(response.json()['max_orders'], list)
+        assert response.json()['open_payment_reviews'] == []
         assert response.json()['sales'] == [
             {'channel':'web','product':'postcards','sales':1,'amount_kopecks':19900,'buyers':1},
         ]
@@ -34,3 +36,12 @@ async def test_report_checks_role_and_uses_settled_receipts(tmp_path):
         assert lines == ['channel,product,sales,amount_kopecks,buyers', 'web,postcards,1,19900,1']
         error(await c.get(ROUTE + '?start=1&start=2&end=3'), 422, 'invalid_request')
         error(await c.get(ROUTE + '?start=4&end=3'), 422, 'invalid_report_period')
+
+        from payment_identity import PaymentReference
+
+        scope = app.state.payment_scope
+        await scope.registry.hold(PaymentReference(scope.form.merchant_id, 'hidden-receipt'),
+                                  'hidden-order', 'unverified', 'synthetic-evidence')
+        review = (await c.get(ROUTE, params=filters)).json()
+        assert review['open_payment_reviews'] == [{'source': 'unknown', 'count': 1}]
+        assert 'hidden-receipt' not in str(review) and 'hidden-order' not in str(review)

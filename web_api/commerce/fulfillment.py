@@ -11,6 +11,7 @@ from entitlements import VerifiedOutcome
 from entitlements.errors import InsufficientRights
 from media_lifecycle_runtime import fenced
 from media_lifecycle_web import PUBLISH_NOTICE, UNPAID_SERVICE_WINDOW, notice_values
+from private_media import MediaError
 from privacy.errors import DocumentUnavailable, PrivacyAccessDenied
 from privacy.models import Action, Actor, Permission, Product, Scope
 from privacy.scope_mapping import MaterialSource, OrderSource
@@ -508,13 +509,18 @@ class Fulfillment:
                         WHERE order_id=? AND slot=? AND state='submitting' ''',
                                      (provider_job, self.store.now(), job['order_id'], job['slot']))
             return True
+        saved = await self._saved_output(row, job)
+        if saved is not None:
+            if await self.allowed(row):
+                await self._finish(row, job, saved.sha256, saved.size)
+            return True
         try:
             result = await self.provider.poll(row, job['slot'], job['provider_job'])
         except RejectedMediaJob:
             async with self.store.write() as db:
-                current = await one(db, 'SELECT state FROM web_fulfillment_slots WHERE order_id=? AND slot=?',
+                current = await one(db, 'SELECT state,attempt FROM web_fulfillment_slots WHERE order_id=? AND slot=?',
                                     (job['order_id'], job['slot']))
-                if current['state'] == 'polling':
+                if current['state'] == 'polling' and current['attempt'] == job['attempt']:
                     await self._transition(db, job, 'released', 'rejected', VerifiedOutcome('failed', attempt_key(job)))
                     await db.execute("UPDATE web_fulfillment_slots SET state='failed',provider_job=NULL WHERE order_id=? AND slot=?",
                                      (job['order_id'], job['slot']))
@@ -522,6 +528,17 @@ class Fulfillment:
         if result is not None and await self.allowed(row):
             await self._publish(row, job, result)
         return True
+
+    async def _saved_output(self, row, job):
+        try:
+            return await thread_call(self.media._asset, row['owner'], row['id'], {
+                'asset_id': job['asset'], 'kind': output_kind(row['product']),
+                'operation_id': slot_key(row['id'], job['slot']),
+            })
+        except (APIError, MediaError, OSError):
+            # Only a verified owner/order/slot/digest is evidence of completion.
+            # Without it polling the same task remains safe.
+            return None
 
     @fenced
     async def retry(self, owner, identifier, slot):
@@ -585,12 +602,21 @@ class Fulfillment:
         now = self.store.now()
         checksum, size = await thread_call(save_private, self.media, job['asset'], row['owner'], row['id'],
                                            key, data, now, kind=kind, retry=True)
+        if not await self.allowed(row):
+            raise APIError(409, 'material_unavailable')
+        await self._finish(row, job, checksum, size, operator=operator)
+
+    async def _finish(self, row, job, checksum, size, *, operator=None):
+        kind = output_kind(row['product'])
+        now = self.store.now()
         async with self.store.write() as db:
-            current = await one(db, 'SELECT state FROM web_fulfillment_slots WHERE order_id=? AND slot=?', (row['id'], job['slot']))
+            current = await one(db, 'SELECT state,attempt,reservation FROM web_fulfillment_slots WHERE order_id=? AND slot=?',
+                                (row['id'], job['slot']))
             states = ('manual','held') if operator else ('polling',)
             if current['state'] == 'ready':
                 return
-            if current['state'] not in states:
+            if (current['state'] not in states or current['attempt'] != job['attempt']
+                    or current['reservation'] != job['reservation']):
                 raise APIError(409, 'reconciliation_required')
             await self.studio.allow_publish(db, row, checksum)
             await self._transition(db, job, 'committed', 'commit', VerifiedOutcome('success', checksum))

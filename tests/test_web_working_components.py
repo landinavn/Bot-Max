@@ -135,6 +135,52 @@ async def test_real_card_adapter_uses_max_sdk_for_several_faces(monkeypatch, tmp
     assert edit.await_count == 1
 
 
+async def test_image_order_worker_uses_the_shared_max_provider(tmp_path, monkeypatch):
+    import base64
+    from contextlib import nullcontext
+
+    from test_web_account_data import client
+    from test_web_postcard_provider import enqueue
+    from test_web_postcard_upload import ACCOUNT, WISH, rights, status
+    from web.fixtures.account_server import make_preview
+
+    app = await make_preview(tmp_path, upload_enabled=True, provider_mock=True)
+    config = SimpleNamespace(private_media_storage_verified=True, private_media_read_only=False,
+                             image_api_key='synthetic-key', image_model='gpt-image-1', image_quality='high',
+                             openai_proxy_url=None)
+    app.state.commerce.postcards.editor_provider = MaxImageProvider(config)
+    monkeypatch.setattr('private_media.generation_policy', lambda *args: None)
+    monkeypatch.setattr('web_api.commerce.max_images.generation_scope', lambda *args: nullcontext())
+    img = base64.b64encode(png((1024, 1536), '#202020')).decode()
+    output = SimpleNamespace(status_code=200, json=lambda: {'data': [{'b64_json': img}]})
+    edit = AsyncMock(return_value=SimpleNamespace(http_response=output))
+    correct = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason='stop', message=SimpleNamespace(content=WISH))]))
+
+    @asynccontextmanager
+    async def image_client(cfg):
+        assert cfg is config
+        yield SimpleNamespace(images=SimpleNamespace(with_raw_response=SimpleNamespace(edit=edit)))
+
+    @asynccontextmanager
+    async def text_client(**kwargs):
+        assert kwargs['api_key'] == config.image_api_key and kwargs['max_retries'] == 0
+        yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=correct)))
+
+    monkeypatch.setattr(image_service, '_image_api_client', image_client)
+    monkeypatch.setattr(image_service, 'AsyncOpenAI', text_client)
+    async with client(app) as c:
+        owner, headers, draft = await enqueue(app, c)
+        assert await app.state.postcard_worker.tick()
+        finished = await status(c, draft)
+        assert finished['state'] == 'ready' and await rights(app, owner) == 0
+        assert (await c.get(ACCOUNT + '/works/' + finished['work_id'] + '/download')).status_code == 200
+        assert not await app.state.postcard_worker.tick()
+    correct.assert_awaited_once_with(**image_service.postcard_correction_payload(WISH))
+    assert edit.await_count == 1
+    assert edit.await_args.kwargs['prompt'] == image_service.postcard_prompt('mode_ny')
+
+
 async def test_song_provider_does_not_download_unverified_cdn(monkeypatch):
     from contextlib import nullcontext
 
@@ -222,7 +268,7 @@ async def test_max_working_ui_records_exact_terms_in_verified_dialog(tmp_path):
     assert active and allowed and latest.document == doc.reference
 
 
-def test_preflight_sees_local_only_production_commits(tmp_path):
+def test_preflight_sees_local_only_production_commits(tmp_path, monkeypatch):
     import runpy
     import subprocess
     from pathlib import Path
@@ -239,6 +285,7 @@ def test_preflight_sees_local_only_production_commits(tmp_path):
     (production / 'price.py').write_text('PRICE = 1\n')
     git(production, 'add', '.')
     git(production, 'commit', '-m', 'base')
+    base = git(production, 'rev-parse', 'HEAD')
     git(tmp_path, 'clone', str(production), str(candidate))
     for key, value in (('user.email', 'synthetic@example.test'), ('user.name', 'Synthetic')):
         git(candidate, 'config', key, value)
@@ -248,7 +295,26 @@ def test_preflight_sees_local_only_production_commits(tmp_path):
     git(candidate, 'add', '.')
     git(candidate, 'commit', '-m', 'candidate')
     compare = runpy.run_path(str(Path(__file__).parents[1] / 'ops/web-commercial/release-review.py'))['compare']
-    result = compare(candidate, production, git(candidate, 'rev-parse', 'HEAD'), git(production, 'rev-parse', 'HEAD'))
+    actual = git(production, 'rev-parse', 'HEAD')
+    result = compare(candidate, production, git(candidate, 'rev-parse', 'HEAD'), actual)
     assert not result['exact_production_ancestor']
     assert result['changed_on_max'] == result['max_paths_differ'] == 1
     assert result['both_edited_and_different'] == 0
+    assert not result['reviewed_production_tree']
+
+    (candidate / 'price.py').write_text('PRICE = 2\nWEB_REVIEW = True\n')
+    git(candidate, 'commit', '-am', 'Integrate local change with Web setting')
+    review = git(candidate, 'rev-parse', 'HEAD')
+    snapshot = compare.__globals__['PRODUCTION_SNAPSHOT']
+    for key, value in dict(commit=actual, tree=git(production, 'rev-parse', 'HEAD^{tree}'),
+                           base=base, reviewed_integration=review, reviewed_paths={b'price.py'}).items():
+        monkeypatch.setitem(snapshot, key, value)
+    assert compare(candidate, production, review, actual)['reviewed_production_tree']
+    monkeypatch.setitem(snapshot, 'tree', git(production, 'rev-parse', 'HEAD~1^{tree}'))
+    assert not compare(candidate, production, review, actual)['reviewed_production_tree']
+    monkeypatch.setitem(snapshot, 'tree', git(production, 'rev-parse', 'HEAD^{tree}'))
+
+    (candidate / 'price.py').write_text('PRICE = 1\n')
+    git(candidate, 'commit', '-am', 'Unreviewed price regression')
+    drift = compare(candidate, production, git(candidate, 'rev-parse', 'HEAD'), actual)
+    assert not drift['reviewed_production_tree']

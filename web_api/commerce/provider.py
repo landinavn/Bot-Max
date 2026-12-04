@@ -28,9 +28,9 @@ STATUS_CODES = {400: 'provider_rejected', 401: 'provider_configuration', 403: 'p
 
 
 class EditorProvider(Protocol):
-    async def correct_editor(self, text, *, operation, authorize): ...
-    async def generate_editor(self, theme, photo, text, *, operation, authorize): ...
-    async def generate_vision(self, category, photo, text, *, operation, authorize): ...
+    async def correct_editor(self, text, *, owner, order, operation, authorize): ...
+    async def generate_editor(self, theme, photo, text, *, owner, order, operation, authorize): ...
+    async def generate_vision(self, category, photo, text, *, owner, order, operation, authorize): ...
 
 
 class ProviderFailure(RuntimeError):
@@ -89,7 +89,7 @@ class MockOpenAI:
         except httpx.HTTPError:
             raise ProviderFailure('provider_unknown') from None
 
-    async def correct_editor(self, text, *, operation, authorize):
+    async def correct_editor(self, text, *, owner, order, operation, authorize):
         raw = await self._call('chat/completions', operation, authorize, maximum=16384, seconds=60,
                                json=postcard_correction_payload(text))
         try:
@@ -102,7 +102,7 @@ class MockOpenAI:
         except (ValueError, TypeError, KeyError, IndexError, RecursionError):
             raise ProviderFailure('provider_invalid_response') from None
 
-    async def generate_editor(self, theme, photo, text, *, operation, authorize):
+    async def generate_editor(self, theme, photo, text, *, owner, order, operation, authorize):
         # Both UI presets share the approved MAX classic prompt in this rehearsal.
         async with self.cpu:
             with read_checked(photo.path, photo.version) as file:
@@ -112,7 +112,7 @@ class MockOpenAI:
             return await thread_call(render_response, raw, text)
 
 
-    async def generate_vision(self, category, photo, text, *, operation, authorize):
+    async def generate_vision(self, category, photo, text, *, owner, order, operation, authorize):
         async with self.cpu:
             with read_checked(photo.path, photo.version) as file:
                 prompt = vision_board_prompt(VISION[category] + ': ' + text)

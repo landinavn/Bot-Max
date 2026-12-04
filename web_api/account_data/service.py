@@ -61,6 +61,20 @@ class SyntheticAccountData:
             raise APIError(409, 'ownership_unverified')
         is_service = bool(verified and item['source'] == 'web_service_drafts' and self.service_orders is not None)
         is_fulfillment = bool(verified and item['source'] == 'web_fulfillment_orders' and self.fulfillment is not None)
+        resume_image = False
+        if item['source'] == 'web_postcards' and verified and self.payment is not None:
+            draft = await one(db, '''SELECT d.state,d.cancelled,d.expires,c.order_num FROM web_postcards d
+                LEFT JOIN web_checkout_drafts c ON c.owner=d.owner AND c.draft_id=d.id
+                WHERE d.id=? AND d.owner=? AND d.editor=1''', (item['public_id'],item['account_id']))
+            if draft and not draft['cancelled']:
+                resume_image = draft['state'] != 'draft' or draft['expires'] > int(self.media_clock())
+                if draft['state'] == 'draft' and draft['order_num'] and state in ('queued', 'cancelled'):
+                    checkout = await self.payment.read(item['account_id'], draft['order_num'][4:])
+                    payment = await self.payment.display(checkout)
+                    if payment == 'paid':
+                        state, resume_image = 'paid', True
+                    elif resume_image:
+                        state = 'awaiting_payment' if payment == 'pending' else 'needs_review'
         if is_fulfillment and state == 'awaiting_payment':
             details = await self.fulfillment.status(item['account_id'], item['public_id'])
             if details['stage'] == 'expired':
@@ -85,7 +99,8 @@ class SyntheticAccountData:
                         raise
                     state = 'needs_review'
         return OrderView(id=UUID(item['public_id']), product=PRODUCTS.get(item['product'], item['product']), title=item['title'],
-                         state=state, created_at=item['created_at'], resume_service=is_service, resume_fulfillment=is_fulfillment)
+                         state=state, created_at=item['created_at'], resume_service=is_service,
+                         resume_fulfillment=is_fulfillment, resume_image=resume_image)
 
     async def works(self, owner, limit, cursor, product=None):
         async with self.snapshot.read(account_id(owner)) as (db, native):

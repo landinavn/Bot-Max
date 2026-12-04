@@ -178,6 +178,8 @@ function OrderItem({ api, order }: { api: AccountApi; order: Order }) {
         href={`/account?test=postcard&service=order&draft=${encodeURIComponent(details.id)}`}>Открыть заказ</a>}
       {details.resume_fulfillment && <a className="text-link"
         href={`/account?test=postcard&fulfillment=${encodeURIComponent(details.id)}`}>Продолжить заказ</a>}
+      {details.resume_image && <a className="text-link"
+        href={`/account?test=postcard&image=${encodeURIComponent(details.id)}&product=${details.product === "vision-board" ? "vision_board" : "postcard"}`}>Открыть в редакторе</a>}
     </>}</DataQuery></div>}
   </details>;
 }

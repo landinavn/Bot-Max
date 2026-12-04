@@ -22,6 +22,8 @@ type Report = {
   channels: ({ channel: string } & PurchaseSummary)[];
   sales: { channel: string; product: string; sales: number; buyers: number; amount_kopecks: number }[];
   service_jobs: { product: string; stage: string; count: number }[];
+  max_orders: { product: string; stage: string; count: number }[];
+  open_payment_reviews: { source: string; count: number }[];
   media_lifecycle?: { files: number; deleted: number; manual_holds: number; errors: number; confirmed_freed_bytes: number;
     scheduler: { observed: number; mode: string; eligible: number; unsupported: number; main_verified: number; private_verified: number } | null } | null;
 };
@@ -35,6 +37,8 @@ const labels: Record<string, string> = {
 const stages: Record<string, string> = {
   review: "Подготовка текста", checkout: "Оформление", queued: "В очереди", submitting: "Отправка провайдеру",
   polling: "Проверка результата", held: "Требуется сверка", ready: "Готово", failed: "Ошибка провайдера",
+  draft: "Черновик", pending: "Ожидает оплаты", paid: "Оплачено", manual: "Ручная обработка", completed: "Выполнено",
+  cancelled: "Отменено", running: "В работе", unknown: "Результат уточняется", blocked: "Приостановлено", other: "Прочее",
 };
 const money = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
 
@@ -80,6 +84,10 @@ export function AdminReport({ api }: { api: AccountApi }) {
         Покупателей — {channel.buyers}, повторно купили за период — {channel.repeat_buyers}.
         Средний чек — {money.format((channel.average_kopecks ?? 0) / 100)}.</p>)}
       <a className="text-link" href={"/api/v1/admin/commerce.csv" + (query ? "?" + query : "")} download>Скачать CSV</a>
+      <h3>Открытые платёжные сверки</h3>
+      {data.open_payment_reviews.length ? <ul>{data.open_payment_reviews.map(entry => <li key={entry.source}>
+        {entry.source === "unknown" ? "Канал уточняется" : entry.source === "max" ? "MAX" : "Web"} · {entry.count}
+      </li>)}</ul> : <p>Открытых сверок нет.</p>}
       {data.media_lifecycle && <>
         <h3>Хранение медиа</h3>
         <p>В хранении — {data.media_lifecycle.files}. Подтверждённо удалено — {data.media_lifecycle.deleted}.</p>
@@ -96,6 +104,12 @@ export function AdminReport({ api }: { api: AccountApi }) {
         <h3>Состояние Web-заказов</h3>
         <ul>{data.service_jobs.map(row => <li key={row.product + row.stage}>
           {labels[row.product] ?? productLabels[row.product] ?? row.product} · {stages[row.stage] ?? row.stage} · {row.count}
+        </li>)}</ul>
+      </>}
+      {data.max_orders.length > 0 && <>
+        <h3>Состояние MAX-заказов</h3>
+        <ul>{data.max_orders.map(row => <li key={row.product + row.stage}>
+          {labels[row.product] ?? row.product} · {stages[row.stage] ?? row.stage} · {row.count}
         </li>)}</ul>
       </>}
       {data.can_fulfill && <OperatorFulfillment api={api} />}

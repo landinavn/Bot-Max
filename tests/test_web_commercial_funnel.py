@@ -67,6 +67,38 @@ async def test_checkout_inside_draft_resumes_after_refresh_without_reupload_or_a
         assert await rights(app, owner) == 2
 
 
+async def test_only_settled_checkout_can_resume_expired_image_draft(tmp_path):
+    from contextlib import closing
+    import sqlite3
+
+    app = await make_preview(tmp_path, upload_enabled=True)
+    async with client(app) as c:
+        owner, headers = await login(c, app, 'empty@example.test')
+        await positive_terms(c, headers)
+        paid = await prepared(c, headers)
+        unpaid = await prepared(c, headers)
+        for draft in (paid, unpaid):
+            response = await c.post(f"{EDITOR}/{draft['id']}/checkout", headers=headers,
+                                    json={'package': 'three', 'idempotency_key': str(uuid4())})
+            assert response.status_code == 200, response.text
+            if draft == paid:
+                assert (await simulate(c, headers, response.json())).status_code == 200
+        with closing(sqlite3.connect(app.state.settings.database)) as db, db:
+            db.execute('UPDATE web_postcards SET expires=created-1 WHERE id IN (?,?)', (paid['id'], unpaid['id']))
+        assert (await status(c, unpaid))['state'] == 'expired'
+        error(await action(c, headers, unpaid), 409, 'draft_unavailable')
+        assert (await status(c, paid))['state'] == 'draft'
+        paid_order = (await c.get(f"{ACCOUNT}/orders/{paid['id']}")).json()
+        unpaid_order = (await c.get(f"{ACCOUNT}/orders/{unpaid['id']}")).json()
+        assert paid_order['state'] == 'paid' and paid_order['resume_image']
+        assert unpaid_order['state'] == 'cancelled' and not unpaid_order['resume_image']
+        assert (await c.get(url(paid, '/preview'))).status_code == 200
+        assert (await action(c, headers, paid)).status_code == 202
+        assert await app.state.postcard_worker.tick()
+        assert (await status(c, paid))['state'] == 'ready'
+        assert await rights(app, owner) == 2
+
+
 @pytest.fixture
 async def wallet(tmp_path, monkeypatch):
     path = tmp_path / 'combined.sqlite3'

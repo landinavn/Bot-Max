@@ -250,3 +250,38 @@ async def test_only_confirmed_failure_can_retry_without_payment(tmp_path, defini
         now[0] += 4
         assert await service.tick()
         assert (await c.get(path)).json()['stage'] == 'ready'
+
+
+async def test_fulfillment_recovers_verified_file_after_interrupted_publication(tmp_path, monkeypatch):
+    now = [1796385600]
+    app = await make_preview(tmp_path, upload_enabled=True, clock=lambda: now[0])
+    async with client(app) as c:
+        _, headers = await login(c, app, 'empty@example.test')
+        await positive_terms(c, headers)
+        await personal_data(c, headers)
+        path, _ = await draft(c, headers, 'animation', 'one', 'adult', 'photo_animation')
+        checkout = await pay(c, headers, path)
+        service = app.state.commerce.fulfillment
+        assert await service.tick()
+        now[0] += 4
+        finish = service._finish
+
+        async def interrupted(*args, **kwargs):
+            raise OSError('synthetic interruption after saving')
+
+        monkeypatch.setattr(service, '_finish', interrupted)
+        with pytest.raises(OSError, match='synthetic interruption'):
+            await service.tick()
+        monkeypatch.setattr(service, '_finish', finish)
+
+        async def no_provider_calls(*args, **kwargs):
+            pytest.fail('A verified saved file must be reused')
+
+        monkeypatch.setattr(service.provider, 'submit', no_provider_calls)
+        monkeypatch.setattr(service.provider, 'poll', no_provider_calls)
+        await service.recover()
+        now[0] += 4
+        assert await service.tick()
+        reviewed = (await c.get(path)).json()
+        assert reviewed['stage'] == 'ready' and reviewed['checkout']['id'] == checkout['id']
+        assert not await service.tick()

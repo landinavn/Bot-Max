@@ -8,7 +8,7 @@ import { DataQuery } from "./query.tsx";
 export type ServiceOrder = {
   id: string;
   product: string;
-  stage: "review" | "checkout" | "queued" | "submitting" | "polling" | "held" | "ready" | "failed";
+  stage: "review" | "checkout" | "queued" | "submitting" | "polling" | "held" | "ready" | "failed" | "expired";
   lyrics: string | null;
   source_ready: boolean;
   source_work: string | null;
@@ -24,6 +24,7 @@ const prices = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RU
 const captions: Record<ServiceOrder["stage"], string> = {
   review: "Подготовка текста", checkout: "Подтверждение заказа", queued: "В очереди", submitting: "Отправляем на обработку",
   polling: "Проверяем готовность", held: "Требуется сверка", ready: "Готово", failed: "Сервис подтвердил ошибку",
+  expired: "Срок неоплаченного черновика истёк",
 };
 
 export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: ServiceOrder }) {

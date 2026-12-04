@@ -217,3 +217,42 @@ async def test_new_web_notice_keeps_one_day_window_and_never_extends_it(tmp_path
         app.state.account_data.media_clock = lambda: served['available_until']
         error(await c.get(file_path), 409, 'material_unavailable')
         assert (await c.get(path)).json()['checkout']['id'] == checkout['id']
+
+
+async def test_old_new_policy_service_draft_expires_and_cannot_create_a_late_charge(tmp_path, monkeypatch):
+    from media_lifecycle_web import UNPAID_SERVICE_WINDOW, minimize_unpaid_service_drafts
+
+    monkeypatch.setenv('BOTMAX_MINIMAL_MEDIA_START_UTC', '2026-01-01T00:00:00Z')
+    app = await make_preview(tmp_path, upload_enabled=True)
+    async with client(app) as c:
+        owner, headers = await login(c, app, 'empty@example.test')
+        await positive_terms(c, headers)
+        await personal_data(c, headers)
+        seed = {'product':'song_short','offer':'fun','details':'Synthetic only','occasion':'Тест','voice':'female'}
+
+        async def make():
+            response = await c.post(ROOT, headers=headers, json={**seed, 'idempotency_key':str(uuid4())})
+            assert response.status_code == 200, response.text
+            identifier = response.json()['id']
+            path = ROOT + '/' + identifier
+            review = await c.post(path + '/lyrics', headers=headers, json={})
+            assert (await c.post(path + '/approve', headers=headers, json={'lyrics':review.json()['lyrics']})).status_code == 200
+            return identifier, path
+
+        unpaid, draft = await make()
+        bound, sent = await make()
+        earlier = await c.post(sent + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())})
+        assert earlier.status_code == 200
+        store = app.state.commerce.service_orders.store
+        async with store.write() as db:
+            await db.execute('UPDATE web_service_drafts SET updated=? WHERE owner=?', (store.now()-UNPAID_SERVICE_WINDOW, owner))
+        result = (await c.get(draft)).json()
+        assert result['stage'] == 'expired' and result['lyrics'] is None
+        error(await c.post(draft + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())}), 409, 'draft_unavailable')
+        assert (await c.get(sent)).json()['checkout'] == earlier.json()['checkout']
+        assert minimize_unpaid_service_drafts(store.path, now=store.now()) == 1
+        async with store.write() as db:
+            rows = {r['id']: (r['details'],r['discarded_at']) for r in await (await db.execute(
+                'SELECT id,details,discarded_at FROM web_service_drafts WHERE owner=?', (owner,))).fetchall()}
+        assert rows[unpaid][0] == '' and rows[unpaid][1] is not None
+        assert rows[bound] == ('Synthetic only', None)

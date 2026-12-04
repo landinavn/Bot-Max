@@ -275,6 +275,10 @@ def main():
                            order_created=births, web_ready=web_ready, refresh=refresh, stopping=stopping)
             if args.apply and not stopping():
                 counts['rows_minimized'] = clean_metadata(args.db, ledger)
+                if args.web_db is not None:
+                    from media_lifecycle_web import minimize_unpaid_service_drafts
+
+                    counts['web_abandoned_minimized'] = minimize_unpaid_service_drafts(args.web_db, now=now)
             remaining = sweep(ledger, edges, live, products, stores, now, order_created=births, web_ready=web_ready)
             from legacy_media import BUCKET
 

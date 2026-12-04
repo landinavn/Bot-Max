@@ -22,6 +22,12 @@ DELIVERY_SCHEMA = '''CREATE TABLE IF NOT EXISTS web_media_delivery (
 PUBLISH_NOTICE = '''UPDATE web_media_delivery
     SET processed_at=?,notice_available_at=?,available_until=? WHERE order_id=? AND owner=?
     AND notice_available_at IS NULL'''
+UNPAID_SERVICE_WINDOW = 7 * RESULT_WINDOW
+EXPIRED_UNPAID_SERVICE = '''SELECT d.owner,d.id FROM web_service_drafts d
+    JOIN web_media_delivery n ON (n.owner,n.order_id)=(d.owner,d.id)
+    WHERE d.stage IN ('review','checkout') AND d.reservation IS NULL AND d.provider_job IS NULL
+      AND n.processed_at IS NULL AND (d.discarded_at IS NOT NULL OR d.updated<=?)
+      AND NOT EXISTS(SELECT 1 FROM web_checkout_drafts p WHERE p.draft_id=d.id)'''
 
 
 def notice_values(now, order, owner):
@@ -79,10 +85,15 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
                 open_orders.add(relation)
             elif now < deadlines.get(relation, row['ready_at'] + image_seconds):
                 outputs.add((*relation, row['asset_id']))
+        service_fields = {row[1] for row in db.execute('PRAGMA table_info(web_service_drafts)')}
+        if {'web_media_delivery', 'web_checkout_drafts'} <= tables and 'discarded_at' in service_fields:
+            abandoned.update(tuple(row) for row in db.execute(EXPIRED_UNPAID_SERVICE, (now - UNPAID_SERVICE_WINDOW,)))
         for row in db.execute("""SELECT id,owner,stage,ready_at,asset,source_work,source_draft,audio_work
                                  FROM web_service_drafts"""):
             relation = (row['owner'], row['id'])
             known_orders.add(relation)
+            if relation in abandoned:
+                continue
             if row['stage'] != 'ready' or row['ready_at'] is None or relation in notices and deadlines[relation] is None:
                 open_orders.add(relation)
                 if row['source_draft']:
@@ -113,6 +124,21 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
             elif relation in abandoned or relation in notices and deadlines[relation] is not None:
                 ready[ref] = (digest(row['owner_id']), notices[relation][1], deadlines[relation])
     return held, ready
+
+
+def minimize_unpaid_service_drafts(database, *, now):
+    """Clear only data of v2 drafts with no financial or provider dependency."""
+    resolved = Path(database).resolve(strict=True)
+    with closing(sqlite3.connect(resolved.as_uri() + '?mode=rw', uri=True, timeout=3)) as db, db:
+        db.execute('PRAGMA secure_delete=ON')
+        db.execute('BEGIN IMMEDIATE')
+        fields = {row[1] for row in db.execute('PRAGMA table_info(web_service_drafts)')}
+        if 'discarded_at' not in fields:
+            return 0
+        return db.execute('''UPDATE web_service_drafts SET discarded_at=?, details='',occasion='',style='',
+            lyrics=NULL,tags=NULL,title=NULL,source_work=NULL,source_draft=NULL,audio_work=NULL,
+            source_bound_at=NULL,audio_bound_at=NULL WHERE discarded_at IS NULL AND (owner,id) IN ('''
+                          + EXPIRED_UNPAID_SERVICE + ')', (now, now - UNPAID_SERVICE_WINDOW)).rowcount
 
 
 def pending_web_refs(database, registry, *, now, image_seconds=RESULT_WINDOW, audiovisual_seconds=LEGACY_WEB_AUDIO_WINDOW):

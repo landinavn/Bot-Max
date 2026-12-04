@@ -4,6 +4,7 @@ import time
 from uuid import UUID
 
 from accounts.models import account_id
+from media_lifecycle_web import EXPIRED_UNPAID_SERVICE, UNPAID_SERVICE_WINDOW
 from media_retention_policy import RESULT_WINDOW
 from entitlements.errors import LegacySchemaError, UnverifiedLink
 from entitlements.legacy_reader import LegacyReader
@@ -60,6 +61,10 @@ class SyntheticAccountData:
         if is_service and state == 'awaiting_payment':
             binding = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?',
                                 (item['account_id'], item['public_id']))
+            if binding is None and await one(db, EXPIRED_UNPAID_SERVICE + ' AND d.owner=? AND d.id=?',
+                                            (self.service_orders.store.now() - UNPAID_SERVICE_WINDOW,
+                                             item['account_id'], item['public_id'])):
+                state = 'cancelled'
             if binding is not None:
                 try:
                     checkout = await self.payment.read(item['account_id'], binding['order_num'][4:])

@@ -15,7 +15,7 @@ from commercial_catalog import service_offers
 from entitlements import VerifiedOutcome
 from entitlements.errors import InsufficientRights
 from media_lifecycle_runtime import fenced
-from media_lifecycle_web import PUBLISH_NOTICE, notice_values
+from media_lifecycle_web import EXPIRED_UNPAID_SERVICE, PUBLISH_NOTICE, UNPAID_SERVICE_WINDOW, notice_values
 from media_retention_policy import LEGACY_WEB_AUDIO_WINDOW
 from media_scratch import temporary_media
 from media_service import render_musical_files
@@ -64,7 +64,7 @@ class ServiceOrders:
             for field in ('source_work', 'source_draft', 'audio_work'):
                 if field not in columns:
                     await db.execute(f'ALTER TABLE web_service_drafts ADD COLUMN {field} TEXT')
-            for field in ('source_bound_at', 'audio_bound_at'):
+            for field in ('source_bound_at', 'audio_bound_at', 'discarded_at'):
                 if field not in columns:
                     await db.execute(f'ALTER TABLE web_service_drafts ADD COLUMN {field} INTEGER')
             await db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS web_service_one_upsell ON web_service_drafts(owner,source_work)
@@ -79,6 +79,18 @@ class ServiceOrders:
     async def _order(self, db, owner, identifier):
         row = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?', (owner, identifier))
         return row['order_num'] if row else None
+
+    async def _expired(self, db, row):
+        if row['discarded_at'] is not None:
+            return True
+        return bool(await one(db, EXPIRED_UNPAID_SERVICE + ' AND d.owner=? AND d.id=?',
+                              (self.store.now() - UNPAID_SERVICE_WINDOW, row['owner'], row['id'])))
+
+    async def _mutable(self, db, owner, identifier):
+        row = await self._read(db, owner, identifier)
+        if await self._expired(db, row):
+            raise APIError(409, 'draft_unavailable')
+        return row
 
     async def allowed(self, owner):
         privacy = self.commerce.consent
@@ -126,16 +138,22 @@ class ServiceOrders:
         async with self.store.write() as db:
             previous = await one(db, 'SELECT * FROM web_service_drafts WHERE owner=? AND command=?', (owner, command))
             if previous:
+                if await self._expired(db, previous):
+                    return previous['id']
                 if tuple(previous[key] for key in ('product', 'offer', 'occasion', 'style', 'voice', 'source_work')) != (
                     product, offer, occasion, style, voice, source_work
                 ) or previous['details'] not in ('', details):
                     raise APIError(409, 'idempotency_conflict')
                 return previous['id']
             if source_work is not None:
-                saved = await one(db, "SELECT id FROM web_service_drafts WHERE owner=? AND source_work=? AND product='musical_upsell'",
+                saved = await one(db, "SELECT * FROM web_service_drafts WHERE owner=? AND source_work=? AND product='musical_upsell'",
                                   (owner, source_work))
                 if saved:
-                    return saved['id']
+                    if not await self._expired(db, saved):
+                        return saved['id']
+                    await db.execute('''UPDATE web_service_drafts SET discarded_at=?,details='',occasion='',style='',
+                        lyrics=NULL,tags=NULL,title=NULL,source_work=NULL,source_draft=NULL,audio_work=NULL,
+                        source_bound_at=NULL,audio_bound_at=NULL WHERE owner=? AND id=?''', (now, owner, saved['id']))
             await db.execute("""INSERT INTO web_service_drafts
                 (id,owner,command,product,offer,stage,details,occasion,style,voice,lyrics,tags,title,work,asset,created,updated)
                 VALUES (?,?,?,?,?,'review',?,?,?,?,?,?,?,?,?,?,?)""",
@@ -153,7 +171,7 @@ class ServiceOrders:
     async def draft_lyrics(self, owner, identifier):
         await self._require(owner)
         async with self.store.write() as db:
-            row = await self._read(db, owner, identifier)
+            row = await self._mutable(db, owner, identifier)
             order = await self._order(db, owner, identifier)
             if row['stage'] != 'review':
                 raise APIError(409, 'draft_locked')
@@ -172,7 +190,7 @@ class ServiceOrders:
     async def approve(self, owner, identifier, lyrics):
         await self._require(owner)
         async with self.store.write() as db:
-            row = await self._read(db, owner, identifier)
+            row = await self._mutable(db, owner, identifier)
             try:
                 validate_song_arguments(lyrics, row['tags'], row['title'])
                 validate_lyrics(lyrics, SONGS.get(row['product'], 'gift'))
@@ -188,7 +206,7 @@ class ServiceOrders:
     @fenced
     async def attach(self, owner, identifier, source, audio):
         async with self.store.write() as db:
-            row = await self._read(db, owner, identifier)
+            row = await self._mutable(db, owner, identifier)
             order = await self._order(db, owner, identifier)
         await self._require(owner)
         if row['product'] not in MUSICAL or row['stage'] not in ('review', 'checkout'):
@@ -215,10 +233,11 @@ class ServiceOrders:
             if result.rowcount != 1:
                 raise APIError(409, 'draft_locked')
 
+    @fenced
     async def checkout(self, owner, identifier, command):
         await self._require(owner)
         async with self.store.write() as db:
-            row = await self._read(db, owner, identifier)
+            row = await self._mutable(db, owner, identifier)
             order = await self._order(db, owner, identifier)
         scope = self.commerce.payment.scope
         await scope._verify_scope()
@@ -235,6 +254,7 @@ class ServiceOrders:
     async def status(self, owner, identifier):
         async with self.store.write() as db:
             row = await self._read(db, owner, identifier)
+            expired = await self._expired(db, row)
             order = await self._order(db, owner, identifier)
             delivery = await one(db, 'SELECT available_until FROM web_media_delivery WHERE owner=? AND order_id=?',
                                  (owner, identifier))
@@ -247,7 +267,7 @@ class ServiceOrders:
                         'payment_flow': 'prodamus_mock' if pay.synthetic else 'prodamus',
                         'payment_url': view.payment_link if state == 'pending' else None,
                         'simulator': pay.link_token(view) if state in ('pending', 'paid') and view.state == 'link_ready' else None}
-        source_ready = bool(row['source_draft'] or row['source_work'])
+        source_ready = not expired and bool(row['source_draft'] or row['source_work'])
         if source_ready and row['product'] in MUSICAL and row['stage'] in ('review', 'checkout'):
             try:
                 async with self._image_asset(row):
@@ -256,7 +276,8 @@ class ServiceOrders:
                 if error.code not in ('not_found', 'material_unavailable'):
                     raise
                 source_ready = False
-        return {'id': row['id'], 'product': row['product'], 'stage': row['stage'], 'lyrics': row['lyrics'],
+        return {'id': row['id'], 'product': row['product'], 'stage': 'expired' if expired else row['stage'],
+                'lyrics': None if expired else row['lyrics'],
                 'checkout': checkout, 'source_ready': source_ready,
                 'source_work': row['source_work'],
                 'audio_reused': bool(row['audio_work']), 'work_id': row['work'] if row['stage'] == 'ready' else None,
@@ -280,7 +301,7 @@ class ServiceOrders:
     @fenced
     async def start(self, owner, identifier):
         async with self.store.write() as db:
-            row = await self._read(db, owner, identifier)
+            row = await self._mutable(db, owner, identifier)
             order = await self._order(db, owner, identifier)
         await self._require(owner)
         if not order or await self.commerce.payment.scope.registry.order_state(order) != 'settled':

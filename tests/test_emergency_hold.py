@@ -88,6 +88,8 @@ async def test_sale_and_generation_guards_run_before_transport(sales_payments, e
 
 
 async def test_start_keeps_webhook_and_skips_workers(emergency, monkeypatch, sales_payments):
+    from media_lifecycle_runtime import LifecycleFenceMiddleware
+
     max_bot = object()
     @asynccontextmanager
     async def open_bot(token):
@@ -111,7 +113,7 @@ async def test_start_keeps_webhook_and_skips_workers(emergency, monkeypatch, sal
     await entrypoint.main()
     dispatcher.start_polling.assert_awaited_once_with(max_bot)
     middleware = [call.args[0] for call in dispatcher.register_outer_middleware.call_args_list]
-    assert isinstance(middleware[0], entrypoint.LifecycleFenceMiddleware)
+    assert isinstance(middleware[0], LifecycleFenceMiddleware)
     assert isinstance(middleware[1], hold.EmergencyHoldMiddleware)
     assert sum(isinstance(item, hold.EmergencyHoldMiddleware) for item in middleware) == 1
     assert start_webhook.await_args.kwargs == {'audio_worker': None, 'musical_worker': None}

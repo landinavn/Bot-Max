@@ -12,6 +12,9 @@ fi
 if [[ -n ${BOTMAX_WEB_MEDIA_FILES:-} ]]; then
     args+=(--web-files "$BOTMAX_WEB_MEDIA_FILES")
 fi
+if [[ -n ${BOTMAX_WEB_MEDIA_INPUTS:-} ]]; then
+    args+=(--web-files "$BOTMAX_WEB_MEDIA_INPUTS")
+fi
 if [[ ${BOTMAX_MEDIA_PERMANENT_DELETE:-false} == true ]]; then
     args+=(--apply --approval "$state/activation.json")
 fi

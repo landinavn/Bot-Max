@@ -185,7 +185,22 @@ def clean_metadata(path, ledger):
             return sanitize_database(db, operations, eligible_refs=blocked, studio_closed=studio_closed)
 
 
-def backends(config, proof, stack, studio, web_files=None):
+def web_file_backends(roots, studio):
+    from media_lifecycle_web import local_web_store
+    from media_retention_storage import exact_local_remover
+
+    known_roots = [studio.resolve(strict=True)] if studio is not None else []
+    stores = {}
+    for root in roots:
+        store = local_web_store(root)
+        if any(root.is_relative_to(known) or known.is_relative_to(root) for known in known_roots):
+            raise RetentionError('Web media roots must be distinct and must not overlap studio')
+        stores[store] = exact_local_remover(root, evidence=True)
+        known_roots.append(root)
+    return stores
+
+
+def backends(config, proof, stack, studio):
     from legacy_media import BUCKET, configured_bucket
     from legacy_photo_recovery import signed_legacy_sdk
     from media_retention_storage import exact_local_remover, exact_s3_remover
@@ -204,10 +219,6 @@ def backends(config, proof, stack, studio, web_files=None):
         result['s3:'+bucket] = exact_s3_remover(sdk, bucket, conditional_verified=True, evidence=True)
     if studio is not None:
         result['local'] = exact_local_remover(studio, evidence=True)
-    if web_files is not None:
-        from media_lifecycle_web import local_web_store
-
-        result[local_web_store(web_files)] = exact_local_remover(web_files, evidence=True)
     return result
 
 
@@ -220,7 +231,7 @@ def main():
     parser.add_argument('--studio', type=Path)
     parser.add_argument('--web-db', type=Path)
     parser.add_argument('--web-media-registry', type=Path)
-    parser.add_argument('--web-files', type=Path)
+    parser.add_argument('--web-files', type=Path, action='append', default=[])
     parser.add_argument('--limit', type=int, default=8)
     parser.add_argument('--time-budget', type=int, default=30)
     parser.add_argument('--pause-file', type=Path)
@@ -235,17 +246,16 @@ def main():
             raise RetentionError('Permanent media deletion is disabled')
         if (args.web_db is None) != (args.web_media_registry is None):
             raise RetentionError('Web dependencies require both the orders and media registry databases')
-        if args.web_files is not None and (args.web_db is None or args.studio is not None and
-                                             (args.web_files.is_relative_to(args.studio)
-                                              or args.studio.is_relative_to(args.web_files))):
-            raise RetentionError('Web filesystem cleanup requires a separate root and both metadata sources')
+        if args.web_files and args.web_db is None:
+            raise RetentionError('Web filesystem cleanup requires both metadata sources')
+        web_stores = web_file_backends(args.web_files, args.studio) if args.web_files else {}
         ledger = ManagedLedger(os.environ[STATE])
         with _lock(exclusive=True), ExitStack() as stack:
             if args.apply:
                 ledger.verify_checkpoint()
             now = int(time.time())
             proof = load_approval(args.approval, now=now) if args.approval else None
-            stores = backends(Config.from_env(), proof, stack, args.studio, args.web_files) if args.apply else {}
+            stores = backends(Config.from_env(), proof, stack, args.studio) | web_stores if args.apply else {}
             with ledger._connection() as db:
                 studio_closed = dict(db.execute('SELECT operation,fingerprint FROM studio_closures'))
                 custom_births = {('custom_order', key): opened for key, opened in
@@ -276,9 +286,9 @@ def main():
             if args.apply and not stopping():
                 counts['rows_minimized'] = clean_metadata(args.db, ledger)
                 if args.web_db is not None:
-                    from media_lifecycle_web import minimize_unpaid_service_drafts
+                    from media_lifecycle_web import minimize_unpaid_drafts
 
-                    counts['web_abandoned_minimized'] = minimize_unpaid_service_drafts(args.web_db, now=now)
+                    counts['web_abandoned_minimized'] = minimize_unpaid_drafts(args.web_db, now=now)
             remaining = sweep(ledger, edges, live, products, stores, now, order_created=births, web_ready=web_ready)
             from legacy_media import BUCKET
 

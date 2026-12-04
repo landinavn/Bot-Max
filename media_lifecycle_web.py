@@ -23,6 +23,12 @@ PUBLISH_NOTICE = '''UPDATE web_media_delivery
     SET processed_at=?,notice_available_at=?,available_until=? WHERE order_id=? AND owner=?
     AND notice_available_at IS NULL'''
 UNPAID_SERVICE_WINDOW = 7 * RESULT_WINDOW
+EXPIRED_UNPAID_EDITOR = '''SELECT c.owner,c.id FROM web_postcards c
+    JOIN web_media_delivery n ON (n.owner,n.order_id)=(c.owner,c.id)
+    WHERE c.editor=1 AND c.state='draft' AND c.ready_at IS NULL AND c.reservation_id IS NULL
+      AND n.available_until IS NULL AND (c.cancelled=1 OR c.expires<=?)
+      AND NOT EXISTS(SELECT 1 FROM web_postcard_jobs j WHERE j.draft_id=c.id)
+      AND NOT EXISTS(SELECT 1 FROM web_checkout_drafts p WHERE p.draft_id=c.id)'''
 EXPIRED_UNPAID_SERVICE = '''SELECT d.owner,d.id FROM web_service_drafts d
     JOIN web_media_delivery n ON (n.owner,n.order_id)=(d.owner,d.id)
     WHERE d.stage IN ('review','checkout') AND d.reservation IS NULL AND d.provider_job IS NULL
@@ -70,12 +76,7 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
         deadlines = {key: value[0] for key, value in notices.items()}
         abandoned = set()
         if {'web_media_delivery', 'web_postcard_jobs', 'web_checkout_drafts'} <= tables:
-            abandoned = {tuple(row) for row in db.execute('''SELECT c.owner,c.id FROM web_postcards c
-                JOIN web_media_delivery n ON (n.owner,n.order_id)=(c.owner,c.id)
-                WHERE c.editor=1 AND c.state='draft' AND c.ready_at IS NULL AND c.reservation_id IS NULL
-                  AND (c.cancelled=1 OR c.expires<=?)
-                  AND NOT EXISTS(SELECT 1 FROM web_postcard_jobs j WHERE j.draft_id=c.id)
-                  AND NOT EXISTS(SELECT 1 FROM web_checkout_drafts p WHERE p.draft_id=c.id)''', (now,))}
+            abandoned = {tuple(row) for row in db.execute(EXPIRED_UNPAID_EDITOR, (now,))}
         for row in db.execute("""SELECT id,owner,state,ready_at,asset_id FROM web_postcards"""):
             relation = (row['owner'], row['id'])
             known_orders.add(relation)
@@ -126,19 +127,28 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
     return held, ready
 
 
-def minimize_unpaid_service_drafts(database, *, now):
+def minimize_unpaid_drafts(database, *, now):
     """Clear only data of v2 drafts with no financial or provider dependency."""
     resolved = Path(database).resolve(strict=True)
     with closing(sqlite3.connect(resolved.as_uri() + '?mode=rw', uri=True, timeout=3)) as db, db:
         db.execute('PRAGMA secure_delete=ON')
         db.execute('BEGIN IMMEDIATE')
-        fields = {row[1] for row in db.execute('PRAGMA table_info(web_service_drafts)')}
-        if 'discarded_at' not in fields:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        service_fields = {row[1] for row in db.execute('PRAGMA table_info(web_service_drafts)')}
+        if not {'web_media_delivery', 'web_checkout_drafts'} <= tables or 'discarded_at' not in service_fields:
             return 0
-        return db.execute('''UPDATE web_service_drafts SET discarded_at=?, details='',occasion='',style='',
-            lyrics=NULL,tags=NULL,title=NULL,source_work=NULL,source_draft=NULL,audio_work=NULL,
-            source_bound_at=NULL,audio_bound_at=NULL WHERE discarded_at IS NULL AND (owner,id) IN ('''
-                          + EXPIRED_UNPAID_SERVICE + ')', (now, now - UNPAID_SERVICE_WINDOW)).rowcount
+        expired_services = db.execute('''UPDATE web_service_drafts SET discarded_at=?, details='',occasion='',style='',
+                lyrics=NULL,tags=NULL,title=NULL,source_work=NULL,source_draft=NULL,audio_work=NULL,
+                source_bound_at=NULL,audio_bound_at=NULL WHERE discarded_at IS NULL AND (owner,id) IN ('''
+                                      + EXPIRED_UNPAID_SERVICE + ')', (now, now - UNPAID_SERVICE_WINDOW)).rowcount
+        if not {'web_postcards', 'web_postcard_jobs'} <= tables:
+            return expired_services
+        expired_editors = db.execute('''UPDATE web_postcards AS c SET wish='',photo='',photo_sha256=NULL,photo_size=NULL
+              WHERE (wish!='' OR photo!='' OR photo_sha256 IS NOT NULL OR photo_size IS NOT NULL)
+                AND (c.owner,c.id) IN (''' + EXPIRED_UNPAID_EDITOR + ''')
+                AND NOT EXISTS(SELECT 1 FROM web_service_drafts d
+                    WHERE d.owner=c.owner AND d.source_draft=c.id AND d.stage!='ready')''', (now,)).rowcount
+        return expired_editors + expired_services
 
 
 def pending_web_refs(database, registry, *, now, image_seconds=RESULT_WINDOW, audiovisual_seconds=LEGACY_WEB_AUDIO_WINDOW):

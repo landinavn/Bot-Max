@@ -220,7 +220,7 @@ async def test_new_web_notice_keeps_one_day_window_and_never_extends_it(tmp_path
 
 
 async def test_old_new_policy_service_draft_expires_and_cannot_create_a_late_charge(tmp_path, monkeypatch):
-    from media_lifecycle_web import UNPAID_SERVICE_WINDOW, minimize_unpaid_service_drafts
+    from media_lifecycle_web import UNPAID_SERVICE_WINDOW, minimize_unpaid_drafts
 
     monkeypatch.setenv('BOTMAX_MINIMAL_MEDIA_START_UTC', '2026-01-01T00:00:00Z')
     app = await make_preview(tmp_path, upload_enabled=True)
@@ -250,7 +250,7 @@ async def test_old_new_policy_service_draft_expires_and_cannot_create_a_late_cha
         assert result['stage'] == 'expired' and result['lyrics'] is None
         error(await c.post(draft + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())}), 409, 'draft_unavailable')
         assert (await c.get(sent)).json()['checkout'] == earlier.json()['checkout']
-        assert minimize_unpaid_service_drafts(store.path, now=store.now()) == 1
+        assert minimize_unpaid_drafts(store.path, now=store.now()) == 1
         async with store.write() as db:
             rows = {r['id']: (r['details'],r['discarded_at']) for r in await (await db.execute(
                 'SELECT id,details,discarded_at FROM web_service_drafts WHERE owner=?', (owner,))).fetchall()}

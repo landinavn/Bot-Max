@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from media_lifecycle_runtime import digest
 from media_lifecycle_web import pending_web_refs
 from private_media import PREFIX
@@ -41,15 +43,18 @@ def test_local_web_cleanup_preserves_paid_and_unknown_sources(tmp_path, monkeypa
     from hashlib import sha256
     from unittest.mock import Mock
 
-    from media_lifecycle_jobs import sweep
+    from media_lifecycle_jobs import sweep, web_file_backends
+    from media_retention import RetentionError
     from media_lifecycle_runtime import APPLY, STATE, ManagedLedger, _lock
-    from media_lifecycle_web import local_web_store, register_web_file, web_retention_snapshot
+    from media_lifecycle_web import local_web_store, minimize_unpaid_drafts, register_web_file, web_retention_snapshot
     from media_retention_storage import exact_local_remover
 
     business = tmp_path / 'business.sqlite3'
     registry = tmp_path / 'registry.sqlite3'
     root = tmp_path / 'media'
     root.mkdir(mode=0o700)
+    uploads = tmp_path / 'uploads'
+    uploads.mkdir(mode=0o700)
     ledger_path = tmp_path / 'ledger.sqlite3'
     ledger = ManagedLedger(ledger_path, initialize=True)
     ledger.initialize_managed()
@@ -73,6 +78,23 @@ def test_local_web_cleanup_preserves_paid_and_unknown_sources(tmp_path, monkeypa
             INSERT INTO web_service_drafts VALUES('video','owner','ready',10,'00000000000000000000000000000004',NULL,NULL,NULL);
             INSERT INTO web_media_delivery VALUES('owner','song',90,'song'),('owner','video',90,'musical_card'),
                 ('owner','unpaid',NULL,'postcards'),('owner','paid',NULL,'postcards'),('owner','referenced',NULL,'postcards');
+            ALTER TABLE web_postcards ADD COLUMN wish TEXT DEFAULT 'synthetic';
+            ALTER TABLE web_postcards ADD COLUMN photo TEXT DEFAULT '';
+            ALTER TABLE web_postcards ADD COLUMN photo_sha256 TEXT DEFAULT 'synthetic';
+            ALTER TABLE web_postcards ADD COLUMN photo_size INTEGER DEFAULT 100;
+            ALTER TABLE web_service_drafts ADD COLUMN discarded_at INTEGER;
+            ALTER TABLE web_service_drafts ADD COLUMN updated INTEGER;
+            ALTER TABLE web_service_drafts ADD COLUMN details TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN occasion TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN style TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN lyrics TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN tags TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN title TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN reservation TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN provider_job TEXT;
+            ALTER TABLE web_service_drafts ADD COLUMN source_bound_at INTEGER;
+            ALTER TABLE web_service_drafts ADD COLUMN audio_bound_at INTEGER;
+            ALTER TABLE web_media_delivery ADD COLUMN processed_at INTEGER;
         ''')
     records = [('unpaid',1),('paid',2),('song',3),('video',4),('referenced',5),('mismatched',6)]
     files = {}
@@ -80,21 +102,33 @@ def test_local_web_cleanup_preserves_paid_and_unknown_sources(tmp_path, monkeypa
         db.execute('CREATE TABLE media_objects(id,owner_id,order_id,operation_id,owner_namespace,state)')
         for order, number in records:
             name = f'{number:032x}'
-            path = root / name
+            path = (root if order in ('song', 'video') else uploads) / name
             data = f'synthetic {number}'.encode()
             path.write_bytes(data)
             path.chmod(0o600)
             files[order] = path
-            register_web_file(root, name, 'owner', sha256(data).hexdigest(), path.stat())
+            register_web_file(path.parent, name, 'owner', sha256(data).hexdigest(), path.stat())
             db.execute('INSERT INTO media_objects VALUES(?,?,?, ?,\'account\',\'ready\')', (name,'owner',order,'test'))
     held, ready = web_retention_snapshot(business, registry, now=100)
     assert {digest(PREFIX + files[label].name) for label in ('unpaid','video')} == ready.keys()
-    store = local_web_store(root)
+    stores = web_file_backends([root, uploads], None)
+    assert stores.keys() == {local_web_store(root), local_web_store(uploads)}
+    with pytest.raises(RetentionError):
+        web_file_backends([root], tmp_path)
+    with pytest.raises(RetentionError):
+        web_file_backends([uploads, uploads], None)
     remove = Mock(side_effect=exact_local_remover(root, evidence=True))
+    stores[local_web_store(root)] = remove
     with _lock(exclusive=True):
-        results = sweep(ledger, {}, held, {'postcards','song','musical_card'}, {store:remove}, 100,
+        results = sweep(ledger, {}, held, {'postcards','song','musical_card'}, stores, 100,
                         web_ready=ready, apply=True, refresh=lambda: ({}, held, {}, ready))
     assert results['deleted'] == 2
     assert not files['unpaid'].exists() and not files['video'].exists()
     assert all(files[label].exists() for label in ('song','paid','referenced','mismatched'))
-    assert remove.call_count == 2
+    assert remove.call_count == 1
+    assert minimize_unpaid_drafts(business, now=100) == 1
+    assert minimize_unpaid_drafts(business, now=100) == 0
+    with sqlite3.connect(business) as db:
+        assert db.execute('SELECT id,wish,photo_sha256 FROM web_postcards ORDER BY id').fetchall() == [
+            ('paid', 'synthetic', 'synthetic'), ('referenced', 'synthetic', 'synthetic'), ('unpaid', '', None),
+        ]

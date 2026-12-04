@@ -288,7 +288,7 @@ def main():
                 if args.web_db is not None:
                     from media_lifecycle_web import minimize_unpaid_drafts
 
-                    counts['web_abandoned_minimized'] = minimize_unpaid_drafts(args.web_db, now=now)
+                    counts['web_abandoned_minimized'] = minimize_unpaid_drafts(args.web_db, now=now, products=products)
             remaining = sweep(ledger, edges, live, products, stores, now, order_created=births, web_ready=web_ready)
             from legacy_media import BUCKET
 

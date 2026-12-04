@@ -126,8 +126,9 @@ def test_local_web_cleanup_preserves_paid_and_unknown_sources(tmp_path, monkeypa
     assert not files['unpaid'].exists() and not files['video'].exists()
     assert all(files[label].exists() for label in ('song','paid','referenced','mismatched'))
     assert remove.call_count == 1
-    assert minimize_unpaid_drafts(business, now=100) == 1
-    assert minimize_unpaid_drafts(business, now=100) == 0
+    assert minimize_unpaid_drafts(business, now=100, products={'song'}) == 0
+    assert minimize_unpaid_drafts(business, now=100, products={'postcards'}) == 1
+    assert minimize_unpaid_drafts(business, now=100, products={'postcards'}) == 0
     with sqlite3.connect(business) as db:
         assert db.execute('SELECT id,wish,photo_sha256 FROM web_postcards ORDER BY id').fetchall() == [
             ('paid', 'synthetic', 'synthetic'), ('referenced', 'synthetic', 'synthetic'), ('unpaid', '', None),

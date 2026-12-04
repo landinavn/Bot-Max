@@ -127,8 +127,12 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
     return held, ready
 
 
-def minimize_unpaid_drafts(database, *, now):
+def minimize_unpaid_drafts(database, *, now, products):
     """Clear only data of v2 drafts with no financial or provider dependency."""
+    approved = tuple(sorted(set(products) & {'postcards', 'vision_board', 'song', 'musical_card'}))
+    if not approved:
+        return 0
+    product_filter = ' AND n.product IN (' + ','.join('?' for _ in approved) + ')'
     resolved = Path(database).resolve(strict=True)
     with closing(sqlite3.connect(resolved.as_uri() + '?mode=rw', uri=True, timeout=3)) as db, db:
         db.execute('PRAGMA secure_delete=ON')
@@ -140,14 +144,15 @@ def minimize_unpaid_drafts(database, *, now):
         expired_services = db.execute('''UPDATE web_service_drafts SET discarded_at=?, details='',occasion='',style='',
                 lyrics=NULL,tags=NULL,title=NULL,source_work=NULL,source_draft=NULL,audio_work=NULL,
                 source_bound_at=NULL,audio_bound_at=NULL WHERE discarded_at IS NULL AND (owner,id) IN ('''
-                                      + EXPIRED_UNPAID_SERVICE + ')', (now, now - UNPAID_SERVICE_WINDOW)).rowcount
+                                      + EXPIRED_UNPAID_SERVICE + product_filter + ')',
+                                      (now, now - UNPAID_SERVICE_WINDOW, *approved)).rowcount
         if not {'web_postcards', 'web_postcard_jobs'} <= tables:
             return expired_services
         expired_editors = db.execute('''UPDATE web_postcards AS c SET wish='',photo='',photo_sha256=NULL,photo_size=NULL
               WHERE (wish!='' OR photo!='' OR photo_sha256 IS NOT NULL OR photo_size IS NOT NULL)
-                AND (c.owner,c.id) IN (''' + EXPIRED_UNPAID_EDITOR + ''')
+                AND (c.owner,c.id) IN (''' + EXPIRED_UNPAID_EDITOR + product_filter + ''')
                 AND NOT EXISTS(SELECT 1 FROM web_service_drafts d
-                    WHERE d.owner=c.owner AND d.source_draft=c.id AND d.stage!='ready')''', (now,)).rowcount
+                    WHERE d.owner=c.owner AND d.source_draft=c.id AND d.stage!='ready')''', (now, *approved)).rowcount
         return expired_editors + expired_services
 
 

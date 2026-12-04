@@ -250,7 +250,8 @@ async def test_old_new_policy_service_draft_expires_and_cannot_create_a_late_cha
         assert result['stage'] == 'expired' and result['lyrics'] is None
         error(await c.post(draft + '/checkout', headers=headers, json={'idempotency_key':str(uuid4())}), 409, 'draft_unavailable')
         assert (await c.get(sent)).json()['checkout'] == earlier.json()['checkout']
-        assert minimize_unpaid_drafts(store.path, now=store.now()) == 1
+        assert minimize_unpaid_drafts(store.path, now=store.now(), products={'postcards'}) == 0
+        assert minimize_unpaid_drafts(store.path, now=store.now(), products={'song'}) == 1
         async with store.write() as db:
             rows = {r['id']: (r['details'],r['discarded_at']) for r in await (await db.execute(
                 'SELECT id,details,discarded_at FROM web_service_drafts WHERE owner=?', (owner,))).fetchall()}

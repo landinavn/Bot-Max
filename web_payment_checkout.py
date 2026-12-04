@@ -17,7 +17,7 @@ from aiohttp import ClientError
 import aiosqlite
 
 import black_friday as friday
-from commercial_catalog import QUOTED_PRODUCTS, SERVICE_RIGHTS, ServiceOffer, service_offers
+from commercial_catalog import FULFILLMENT_PRODUCTS, QUOTED_PRODUCTS, SERVICE_RIGHTS, ServiceOffer, service_offers
 from database import MUSICAL_TARIFFS
 from generation_packages import PACKAGES as STANDARD_PACKAGES
 from payment_identity import OrderIdentity
@@ -268,11 +268,14 @@ class WebCheckoutStore(WebOrderStore):
                                 (?='musical_direct' AND stage IN ('review','checkout'))
                                 OR (stage='checkout' AND source_work IS NOT NULL))""",
                                            (draft, owner, offer.product, offer.product))
-                elif offer.product in SERVICE_RIGHTS and await _one(db, "SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'") and await _one(db, '''SELECT 1 FROM web_fulfillment_orders WHERE id=? AND owner=? AND product=?''', (draft, owner, offer.product)):
+                elif offer.product in FULFILLMENT_PRODUCTS:
+                    if not await _one(db, "SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'"):
+                        raise CheckoutConflict('Fulfillment orders have not been initialized')
+                    quoted = offer.product in QUOTED_PRODUCTS
                     valid = await _one(db, '''SELECT 1 FROM web_fulfillment_orders WHERE id=? AND owner=? AND product=?
                         AND offer=? AND stage='draft' AND submitted=1 AND expires>?
-                        AND (quote_amount IS NULL OR (quote_amount=? AND quote_revision=?))''',
-                                       (draft, owner, offer.product, offer.code, now, offer.amount_kopecks, offer.version))
+                        AND CASE WHEN ? THEN quote_amount=? AND quote_revision=? ELSE quote_amount IS NULL END''',
+                                       (draft, owner, offer.product, offer.code, now, quoted, offer.amount_kopecks, offer.version))
                 else:
                     valid = await _one(db, """SELECT 1 FROM web_service_drafts
                         WHERE id=? AND owner=? AND product=? AND offer=? AND stage='checkout'""",

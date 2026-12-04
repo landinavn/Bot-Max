@@ -165,12 +165,13 @@ class Fulfillment:
                                withdrawal_document={**document_summary(previous), 'text': previous.text} if previous else None))
         return result
 
-    def challenge(self, row, permission, action, reference):
+    def challenge(self, row, permission, action, reference, *, paid=False):
         actor, scope = self._scope(row)
         service = self.privacy.service
         if permission not in self._required(row) or action not in (POSITIVE[permission], Action.REVOKE, Action.DECLINE):
             raise PrivacyAccessDenied('Unexpected permission')
-        if action is not Action.REVOKE and (row['stage'] in ('expired','ready') or self.store.now() >= row['expires']):
+        if action is not Action.REVOKE and (row['stage'] in ('expired','ready') or
+                                            not paid and self.store.now() >= row['expires']):
             raise APIError(409, 'draft_unavailable')
         doc = service.material_withdrawal_document(actor, permission, scope) if action is Action.REVOKE else service.current_document(permission)
         if doc is None or doc.reference != reference:

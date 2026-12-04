@@ -149,7 +149,11 @@ async def challenge(request: Request, identifier: UUIDText, body: ChallengeReque
     row = await service.read(await owner(request, change=True), identifier)
     ref = DocumentRef(body.document.id, body.document.version, body.document.sha256)
     withdraw = body.action == Action.REVOKE
-    return await _execute(request, lambda *_: service.challenge(row, Permission(body.permission), Action(body.action), ref),
+    paid = False
+    if not withdraw and service.store.now() >= row['expires']:
+        checkout = (await service.status(row['owner'], identifier))['checkout']
+        paid = checkout is not None and checkout['state'] == 'paid'
+    return await _execute(request, lambda *_: service.challenge(row, Permission(body.permission), Action(body.action), ref, paid=paid),
                           change=True, priority=withdraw, withdrawal=withdraw)
 
 

@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
-import { routes } from "./src/site.ts";
+import { buildRoutes } from "./src/site.ts";
+import seeds from "./content/articles.json";
+import { readPublishedArticles } from "./scripts/article-content.mjs";
 import { readReleaseConfig } from "./scripts/release-config.mjs";
 
 export default defineConfig(({ command, mode, isPreview }) => {
@@ -10,7 +12,8 @@ export default defineConfig(({ command, mode, isPreview }) => {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("Invalid loopback TEST API port");
   const fixtureProxy = { target: "http://127.0.0.1:" + port, changeOrigin: false };
   const accountTest = command === "serve" && !isPreview && mode === "account-test";
-  const prerendered = new Set(routes.map(route => route.path));
+  const articles = readPublishedArticles();
+  const prerendered = new Set(buildRoutes([...seeds, ...articles]).map(route => route.path));
   return {
     appType: isPreview ? "custom" : "spa",
     plugins: [{
@@ -38,9 +41,10 @@ export default defineConfig(({ command, mode, isPreview }) => {
     }],
     build: { manifest: false, target: "es2022" },
     define: {
+      __WISH_ARTICLES__: JSON.stringify(articles),
       __ACCOUNT_PREVIEW__: JSON.stringify(accountTest),
       __WISH_RELEASE__: JSON.stringify(readReleaseConfig(
-        process.env.WISH_RELEASE_CONFIG, "preview", !accountTest && process.env.WISH_ENABLE_ANALYTICS === "true",
+        process.env.WISH_RELEASE_CONFIG, command === "build" ? process.env.WEB_BUILD_MODE ?? "preview" : "preview", !accountTest && process.env.WISH_ENABLE_ANALYTICS === "true",
       )),
     },
     server: {

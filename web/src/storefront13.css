@@ -259,3 +259,14 @@ figcaption small { display:block; font:14px/1.5 Arial,sans-serif; color:var(--mu
   .analytics-notice { bottom: calc(70px + env(safe-area-inset-bottom)); }
   .analytics-settings { margin-inline: 16px; }
 }
+
+.service-copy p, .editorial-page p { max-width: 72ch; }
+.editorial-links, .tariff-list { padding-inline-start: 1.25rem; }
+.editorial-links li, .tariff-list li { margin-block: .45rem; }
+.editorial-page { max-width: 900px; }
+.editorial-page picture { display: block; margin-block: 1.5rem; }
+.editorial-page img { width: min(100%, 680px); height: auto; max-height: 540px; object-fit: cover; border-radius: 20px; }
+.editorial-page section + section { margin-block-start: 2rem; }
+.journal-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 1.5rem; }
+.journal-grid article { min-width: 0; }
+.journal-grid img { width: 100%; aspect-ratio: 16 / 10; height: auto; object-fit: cover; border-radius: 16px; }

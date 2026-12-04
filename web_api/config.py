@@ -35,10 +35,18 @@ class APISettings:
     admin_accounts: tuple[str, ...] = ()
     fulfillment_operators: tuple[str, ...] = ()
     web_privacy_registry: Path | None = None
+    article_database: Path | None = None
+    article_editors: tuple[str, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
         AuthSettings(secret=self.secret, environment=self.environment)
+        if (bool(self.article_database) != bool(self.article_editors) or len(self.article_editors) > 10
+                or len(set(self.article_editors)) != len(self.article_editors)
+                or any(str(UUID(actor)) != actor for actor in self.article_editors)
+                or self.article_database is not None and self.article_database.resolve() in (self.database, self.web_privacy_registry)):
+            raise ValueError('The article editor requires a separate private database and explicit editors')
+
         if (not isinstance(self.admin_accounts, tuple) or len(self.admin_accounts) > 20
                 or len(set(self.admin_accounts)) != len(self.admin_accounts)
                 or any(not isinstance(value, str) or str(UUID(value)) != value for value in self.admin_accounts)):
@@ -128,6 +136,8 @@ class APISettings:
             secure_cookies=os.getenv('WEB_API_SECURE_COOKIES','true')=='true',
             max_linking_enabled=os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true',
             linking_secret=os.environ['ACCOUNT_LINKING_SECRET'].encode() if os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true' else None,
+            article_database=Path(os.environ['WEB_ARTICLE_DATABASE']) if os.getenv('WEB_ARTICLE_DATABASE') else None,
+            article_editors=tuple(filter(None, (item.strip() for item in os.getenv('WEB_ARTICLE_EDITORS', '').split(',')))),
             web_privacy_enabled=os.getenv('WEB_PRIVACY_ENABLED', 'false') == 'true',
             web_privacy_registry=Path(os.environ['WEB_PRIVACY_REGISTRY']) if os.getenv('WEB_PRIVACY_REGISTRY') else None,
             web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true',

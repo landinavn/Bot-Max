@@ -80,6 +80,7 @@ const messages: Record<string, string> = {
   material_unavailable: "Материал сейчас недоступен.",
   quote_changed: "Стоимость изменилась или ещё не согласована. Обновите заказ перед оплатой.",
   invalid_service_options: "Проверьте выбранный сюжет и данные заказа.",
+  article_conflict: "Проверьте адрес, обложку и версию статьи. Откройте редактор заново, если материал изменился.",
   invalid_service_result: "Не удалось принять готовый файл. Проверьте формат и размер.",
   studio_review_out_of_sequence: "Дождитесь согласования текущего этапа.",
   studio_revision_changed: "Редакция изменилась. Обновите список версий.",
@@ -256,6 +257,9 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
     studioPost: <T,>(id: string, operator: boolean, value: object) =>
       post<T>((operator ? "/admin" : "/commerce") + "/fulfillment/" + encodeURIComponent(id) + "/studio", value),
     fulfillmentQuote: <T,>(id: string, amount: number) => post<T>("/admin/fulfillment/" + encodeURIComponent(id) + "/quote", { amount_kopecks: amount }),
+    articleDashboard: <T,>() => get<T>("/admin/articles"),
+    saveArticle: (body: object) => post<{ id: string }>("/admin/articles", body),
+    publishArticle: (body: object) => post<{ id: string }>("/admin/articles/publish", body),
     adminGet: <T,>(query: string) => get<T>("/admin/commerce" + (query ? "?" + query : "")),
     commerceGet: <T,>(path: string) => get<T>("/commerce" + path),
     commercePost: <T,>(path: string, body: object) => post<T>("/commerce" + path, body),

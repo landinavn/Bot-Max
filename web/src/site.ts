@@ -1,3 +1,6 @@
+import { articles } from "./articles.ts";
+import type { Article } from "./articles.ts";
+import { serviceSeo } from "./service-seo.ts";
 import { products } from "./catalog.ts";
 import type { Product } from "./catalog.ts";
 import { site } from "./config.ts";
@@ -6,21 +9,11 @@ export interface Route {
   title: string;
   description: string;
   kind:
-    "home" | "product" | "gallery" | "prices" | "blog" | "private" | "legal" | "notfound";
+    "home" | "product" | "gallery" | "prices" | "blog" | "private" | "legal" | "notfound" | "article";
   product?: Product;
+  article?: Article;
   noindex?: boolean;
 }
-const productTitles: Record<string, string> = {
-  postcards: "Персональные открытки с вашим фото — Нейрофото",
-  "vision-board": "Карта желаний по фотографии — Нейрофото",
-  photosessions: "Нейрофотосессии по фото — Нейрофото",
-  "musical-postcards": "Музыкальная открытка с персональной песней — Нейрофото",
-  songs: "Персональная песня с вашими словами — Нейрофото",
-  animation: "Оживление фотографий — Нейрофото",
-  cartoons: "Персональные мультфильмы по фото — Нейрофото",
-  "ded-moroz": "Поздравление Деда Мороза для ребёнка или семьи — Нейрофото",
-  "custom-order": "Индивидуальный творческий подарок — Нейрофото",
-};
 export const legalTitles = {
   "/legal/offer": "Оферта",
   "/legal/privacy": "Политика конфиденциальности",
@@ -29,84 +22,90 @@ export const legalTitles = {
   "/legal/cookies": "Использование файлов cookie",
   "/contacts": "Контакты",
 } as const;
-export const routes: Route[] = [
-  {
-    path: "/",
-    title: "Персональные открытки, песни и подарки по фото — Нейрофото",
-    description:
-      "Открытки с вашим фото, карты желаний, нейрофотосессии, песни и видеопоздравления Деда Мороза. Выберите персональный творческий подарок.",
-    kind: "home",
-  },
-  ...products.map((product) => ({
-    path: product.path,
-    title: productTitles[product.id] ?? product.name + " — Нейрофото",
-    description: product.summary + " " + product.intro,
-    kind: "product" as const,
-    product,
-    noindex: product.mode === "coming_soon",
-  })),
-  {
-    path: "/photosessions/new-year",
-    title: "Новогодняя нейрофотосессия — семейные образы | Нейрофото",
-    description:
-      "Новогодние семейные сюжеты по фотографиям: мама и дочка, семейный образ и праздничное настроение. Выбор доступных вариантов в MAX.",
-    kind: "product",
-    product: {
-      ...products.find((p) => p.id === "photosessions")!,
-      heading: "Сохраните это новогоднее тепло.",
-      intro:
-        "Ёлка, огоньки и ощущение дома. Выберите доступный новогодний сюжет в MAX — для семьи, мамы и дочки или другого праздничного образа.",
+export function buildRoutes(items = articles): Route[] {
+  return [
+    {
+      path: "/",
+      title: "Персональные открытки, песни и подарки по фото — Нейрофото",
+      description:
+        "Открытки с вашим фото, карты желаний, нейрофотосессии, песни и видеопоздравления Деда Мороза. Выберите персональный творческий подарок.",
+      kind: "home",
     },
-  },
-  {
-    path: "/gallery",
-    title: "Вдохновение и примеры творческих подарков — Нейрофото",
-    description:
-      "Реальные примеры открыток, карт желаний, фотосессий, мультфильмов и песен. Посмотрите изображения и включите видео или аудио по запросу.",
-    kind: "gallery",
-    noindex: true,
-  },
-  {
-    path: "/prices",
-    title: "Каталог услуг и актуальная стоимость — Нейрофото",
-    description:
-      "Как узнать стоимость открыток, песен, нейрофотосессий и видео. Актуальная цена и доступные условия подтверждаются в MAX перед оплатой.",
-    kind: "prices",
-  },
-  {
-    path: "/blog",
-    title: "Журнал о подарках и мечтах — Нейрофото",
-    description:
-      "Будущие статьи о персональных подарках, фотографиях и творческих идеях. Раздел готовится к публикации.",
-    kind: "blog",
-    noindex: true,
-  },
-  ...[
-    "/login",
-    "/account",
-    "/account/works",
-    "/account/orders",
-    "/account/balance",
-    "/account/linking",
-    "/account/privacy",
-    "/account/settings",
-    "/account/data-requests",
-  ].map((path) => ({
-    path,
-    title: "Личный кабинет — Нейрофото",
-    description:
-      "Веб-кабинет ещё не подключён. Заказы доступны в действующем MAX-боте.",
-    kind: "private" as const,
-    noindex: true,
-  })),
-  ...Object.entries(legalTitles).map(([path, title]) => ({
-    path,
-    title: title + " — Нейрофото",
-    description: "Сведения и документы сервиса.",
-    kind: "legal" as const,
-    noindex: true,
-  })),
-];
+    ...products.map((product) => ({
+      path: product.path,
+      title: serviceSeo[product.path].title,
+      description: serviceSeo[product.path].description,
+      kind: "product" as const,
+      product,
+      noindex: product.mode === "coming_soon",
+    })),
+    {
+      path: "/photosessions/new-year",
+      title: serviceSeo["/photosessions/new-year"].title,
+      description: serviceSeo["/photosessions/new-year"].description,
+      kind: "product",
+      product: {
+        ...products.find((p) => p.id === "photosessions")!,
+        heading: "Сохраните это новогоднее тепло.",
+        intro:
+          "Ёлка, огоньки и ощущение дома. Выберите доступный новогодний сюжет в MAX — для семьи, мамы и дочки или другого праздничного образа.",
+      },
+    },
+    {
+      path: "/gallery",
+      title: "Вдохновение и примеры творческих подарков — Нейрофото",
+      description:
+        "Реальные примеры открыток, карт желаний, фотосессий, мультфильмов и песен. Посмотрите изображения и включите видео или аудио по запросу.",
+      kind: "gallery",
+    },
+    {
+      path: "/prices",
+      title: "Каталог услуг и актуальная стоимость — Нейрофото",
+      description:
+        "Как узнать стоимость открыток, песен, нейрофотосессий и видео. Актуальная цена и доступные условия подтверждаются в MAX перед оплатой.",
+      kind: "prices",
+    },
+    {
+      path: "/blog",
+      title: "Статьи о подарках, фотографиях и картах желаний — Нейрофото",
+      description: "Практические советы по открыткам, картам желаний 2027 и семейным видеопоздравлениям. Подготовьте фото, текст или личные детали для подарка.",
+      kind: "blog",
+    },
+    ...items.map(article => ({
+      path: "/blog/" + article.slug,
+      title: article.seoTitle,
+      description: article.description,
+      kind: "article" as const,
+      article,
+    })),
+    ...[
+      "/login",
+      "/account",
+      "/account/works",
+      "/account/orders",
+      "/account/balance",
+      "/account/linking",
+      "/account/privacy",
+      "/account/settings",
+      "/account/data-requests",
+    ].map((path) => ({
+      path,
+      title: (path === "/login" ? "Вход в кабинет" : "Личный кабинет" + (path.slice("/account".length) ? " · " + path.split("/").at(-1) : "")) + " — Нейрофото",
+      description:
+        "Веб-кабинет ещё не подключён. Заказы доступны в действующем MAX-боте.",
+      kind: "private" as const,
+      noindex: true,
+    })),
+    ...Object.entries(legalTitles).map(([path, title]) => ({
+      path,
+      title: title + " — Нейрофото",
+      description: "Сведения и документы сервиса.",
+      kind: "legal" as const,
+      noindex: true,
+    })),
+  ];
+}
+export const routes = buildRoutes();
 export function routeFor(path: string): Route {
   const clean = path.replace(/\/+$/, "") || "/";
   return (

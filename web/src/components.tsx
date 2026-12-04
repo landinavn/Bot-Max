@@ -5,7 +5,7 @@ import { categoryLabels, media, site, exampleFor, imageExamplesNotice, videoExam
 import type { Category, MediaItem } from "./config.ts";
 import { responsiveMedia } from "./responsive-media.ts";
 import { botUrl, recordMaxClick, trackEvent } from "./analytics.ts";
-import { legalPages } from "./release.ts";
+import { legalPages, release, publicHref } from "./release.ts";
 
 export function Picture({
   src,
@@ -120,12 +120,11 @@ export function Header() {
           className={open ? "navigation is-open" : "navigation"}
         >
           <a href="/#catalog">Каталог</a>
-          <a href="/gallery">Примеры</a>
+          <a href={publicHref("/gallery")}>Примеры</a>
           <a href="/#how">Как это работает</a>
-          <a href="/prices">Цены</a>
-          <a href="/login" className="account-link">
-            Личный кабинет
-          </a>
+          <a href={publicHref("/prices")}>Цены</a>
+          <a href={publicHref("/blog")}>Статьи</a>
+          {!release.indexPublicSite && <a href="/login" className="account-link">Личный кабинет</a>}
         </nav>
       </div>
     </header>
@@ -146,32 +145,32 @@ export function Footer() {
         </div>
         <div>
           <h2>Ваша история</h2>
-          <a href="/postcards">Открытки</a>
-          <a href="/vision-board">Карта желаний</a>
-          <a href="/ded-moroz">Дед Мороз</a>
-          <a href="/photosessions">Фотосессии</a>
+          <a href={publicHref("/postcards")}>Открытки</a>
+          <a href={publicHref("/vision-board")}>Карта желаний</a>
+          <a href={publicHref("/ded-moroz")}>Дед Мороз</a>
+          <a href={publicHref("/photosessions")}>Фотосессии</a>
         </div>
         <div>
           <h2>Больше вдохновения</h2>
-          <a href="/gallery">Галерея</a>
-          <a href="/songs">Песни</a>
-          <a href="/cartoons">Мультфильмы</a>
-          <a href="/blog">Журнал</a>
-          <a href="/prices">Стоимость услуг</a>
+          <a href={publicHref("/gallery")}>Галерея</a>
+          <a href={publicHref("/songs")}>Песни</a>
+          <a href={publicHref("/cartoons")}>Мультфильмы</a>
+          <a href={publicHref("/blog")}>Статьи</a>
+          <a href={publicHref("/prices")}>Стоимость услуг</a>
         </div>
         <div>
           <h2>Связаться</h2>
           <p>Вопросы о заказе можно задать в MAX.</p>
           <OrderAction label="Перейти в MAX" className="footer-contact" />
           <p className="footer-note">
-            Контакты владельца и юридические документы готовятся к публикации.
+            {release.operator ? "Реквизиты, условия и документы доступны по ссылкам ниже." : "Контакты владельца и юридические документы готовятся к публикации."}
           </p>
         </div>
       </div>
       <div className="container footer-bottom">
         <span>{site.name}</span>
         <div>
-          {Object.entries(legalPages).map(([path, label]) => <a key={path} href={path}>{label}</a>)}
+          {Object.entries(legalPages).map(([path, label]) => <a key={path} href={publicHref(path)}>{label}</a>)}
         </div>
       </div>
     </footer>
@@ -201,12 +200,12 @@ export function ProductVisual({ productId, eager = false, playable = false }: { 
     <strong>{productId === "animation" ? "Оживите момент" : "Ваша особенная идея"}</strong>
     <p>{productId === "animation" ? "Видеопример готовится" : "Индивидуальный результат — после обсуждения"}</p>
   </div>;
-  if (playable) return <MediaPlayer item={item} />;
+  if (playable) return <MediaPlayer item={item} eager={eager} />;
   return <Picture src={item.poster} alt={item.title} eager={eager} sizes="(max-width: 767px) 78vw, 28vw" />;
 }
 export function ProductCard({ product }: { product: Product }) {
   return <article className={"product-card " + product.color}>
-    <a className="product-card-link" href={product.path} onClick={() => trackEvent("product_click", { product: product.id })}>
+    <a className="product-card-link" href={publicHref(product.path)} onClick={() => trackEvent("product_click", { product: product.id })}>
       <div className={"product-image visual-" + product.id}>
         <ProductVisual productId={product.id} />
         <span className="product-label">{product.id === "songs" ? "♫ Персональная песня" : product.label}</span>
@@ -222,7 +221,7 @@ export function MobileNav() {
   return <nav className="mobile-bottom-nav" aria-label="Быстрые переходы">
     <a href="/">Главная</a><a href="/#catalog">Каталог</a>
     <OrderAction label="Создать" className="mobile-create" />
-    <a href="/gallery">Примеры</a><a href="/login">Профиль</a>
+    <a href={publicHref("/gallery")}>Примеры</a>{release.indexPublicSite ? <a href={publicHref("/blog")}>Статьи</a> : <a href="/login">Профиль</a>}
   </nav>;
 }
 export function FAQ({ items }: { items: [string, string][] }) {
@@ -240,7 +239,7 @@ export function FAQ({ items }: { items: [string, string][] }) {
     </div>
   );
 }
-export function MediaPlayer({ item }: { item: MediaItem }) {
+export function MediaPlayer({ item, eager = false }: { item: MediaItem; eager?: boolean }) {
   const [loaded, setLoaded] = useState(false);
   const [needsPlay, setNeedsPlay] = useState(false);
   const player = useRef<HTMLMediaElement | null>(null);
@@ -248,15 +247,15 @@ export function MediaPlayer({ item }: { item: MediaItem }) {
     // Only this explicit user action mounts a src. There is no autoplay attribute.
     if (loaded && player.current) void player.current.play().catch(() => setNeedsPlay(true));
   }, [loaded]);
-  if (item.kind === "image") return <Picture src={item.poster} alt={item.title} />;
-  if (!item.src) return <Picture src={item.poster} alt={item.title} />;
+  if (item.kind === "image") return <Picture src={item.poster} alt={item.title} eager={eager} />;
+  if (!item.src) return <Picture src={item.poster} alt={item.title} eager={eager} />;
   return <div className={"media-player player-" + item.kind} data-media-id={item.id}>
-    {item.kind === "audio" && loaded && <Picture src={item.poster} alt={item.title} />}
+    {item.kind === "audio" && loaded && <Picture src={item.poster} alt={item.title} eager={eager} />}
     {loaded ? item.kind === "video" ? <video ref={node => {player.current=node;}} controls playsInline preload="none" poster={item.poster} src={item.src} aria-label={item.title}
       width={responsiveMedia[item.poster]?.width} height={responsiveMedia[item.poster]?.height} />
       : <audio ref={node => {player.current=node;}} controls preload="none" src={item.src} aria-label={item.title} />
     : <button className="media-start" onClick={() => setLoaded(true)} aria-label={(item.kind === "video" ? "Смотреть видео: " : "Слушать песню: ") + item.title}>
-      <Picture src={item.poster} alt={item.title} />
+      <Picture src={item.poster} alt={item.title} eager={eager} />
       <span className="play-badge"><span className="play-circle" aria-hidden="true"/><span>{item.kind === "video" ? "Смотреть видео" : "Слушать песню"}</span></span>
     </button>}
     {item.kind === "audio" && <div className="sound-wave" aria-hidden="true">{[12,22,34,18,42,28,50,32,20,38,54,26,44,30,18,40,24,48,34,16,28,42,22,12].map((height,i)=><span key={i} style={{height}}/>)}</div>}
@@ -293,10 +292,10 @@ export function Gallery({ compact = false, items = media, photoFilters = false, 
       {shown.length===0 && <p className="empty-gallery">Примеры этой категории готовятся.</p>}
       {shown.map(item=><figure key={item.id} className={"work-"+item.id}>
         <button className="gallery-open" aria-label={"Рассмотреть: "+item.title} onClick={e=>{trigger.current=e.currentTarget;setChosen(item);dialog.current?.showModal();trackEvent("gallery_view",{category:item.category});}}>
-          <Picture src={item.poster} alt={item.title} sizes={layout.includes("postcard") ? "(max-width: 767px) 92vw, 46vw" : item.id === "mother-daughter" ? "(max-width: 767px) 78vw, 60vw" : "(max-width: 767px) 78vw, 30vw"}/>
+          <Picture src={item.poster} alt={item.title} sizes={layout.includes("postcard") ? "(max-width: 767px) 92vw, 46vw" : item.id === "mother-daughter" && layout.includes("photo-rail") ? "(max-width: 767px) 78vw, 60vw" : "(max-width: 767px) 78vw, 30vw"}/>
           <span className="media-kind">{item.kind==="image"?"Рассмотреть":item.kind==="video"?"▶ Смотреть видео":"♫ Слушать"}</span>
         </button>
-        <figcaption><WorkCaption item={item}/></figcaption>
+        <figcaption><WorkCaption item={item}/>{item.src && <noscript> · <a href={item.src}>Открыть файл</a></noscript>}</figcaption>
       </figure>)}
     </div>
     {layout.includes("photo-rail") && <div className="rail-controls" aria-label="Прокрутка примеров">

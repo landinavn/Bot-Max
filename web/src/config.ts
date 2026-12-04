@@ -8,7 +8,6 @@ export const site = {
   maxSource: "config.py:DEFAULT_BOT_LINK (main 6cc6c10), проверено 2026-11-26",
   logo: "/media/logo/bot-logo.webp" as string | null,
   webOrdering: false,
-  readyForIndexing: false,
   legal: { offer: null, privacy: null, consent: null } as Record<
     string,
     string | null

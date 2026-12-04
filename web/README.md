@@ -55,7 +55,7 @@ media/frontend-1.3-sources.tsv приватный реестр исходник�
 scripts/                     локальные проверки, подготовка и упаковка
 ```
 
-Неизвестный URL получает HTTP 404, без SPA fallback. Уникальные SEO-данные и canonical сохранены; preview `noindex,nofollow`, robots Disallow: /, пустой sitemap. `site.readyForIndexing=false` блокирует production-индексацию. Noindex не защищает от посторонних: для будущего размещения предусмотрен HTTP Basic Auth.
+Неизвестный URL получает HTTP 404, без SPA fallback. Уникальные SEO-данные и canonical сохранены; preview `noindex,nofollow`, robots Disallow: /, пустой sitemap. Индексация витрины включается отдельно через режим сборки и проверенную конфигурацию. См. [SEO-релиз](../docs/web-seo-313.md). Noindex не защищает от посторонних: для будущего размещения предусмотрен HTTP Basic Auth.
 
 ## Сборка и тесты вне production
 

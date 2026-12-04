@@ -74,6 +74,10 @@ class Boundary:
         upload = next((rule for rule in (self.upload, self.result) if rule and scope['method'] == 'POST'
                        and rule[0].fullmatch(scope['path'])), None)
         maximum = upload[1] if upload else s.body_limit
+        if s.article_database and scope['method'] == 'POST' and scope['path'] == '/api/v1/admin/articles':
+            from .routes.articles import BODY_LIMIT
+
+            maximum = BODY_LIMIT
         if lengths and int(lengths[0]) > maximum:
             return await reject(413, 'upload_too_large' if upload else 'body_too_large')
         if upload:
@@ -88,7 +92,7 @@ class Boundary:
                 message=await receive()
                 if message['type']=='http.disconnect':return
                 chunk=message.get('body',b'');size+=len(chunk)
-                if size>s.body_limit:return await reject(413,'body_too_large')
+                if size>maximum:return await reject(413,'body_too_large')
                 chunks.append(chunk)
                 if not message.get('more_body'):break
             if scope['method']=='POST':
@@ -204,6 +208,12 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
     from .routes import auth, account, health, linking
     for router in (health.router,auth.router,account.router,linking.router):app.include_router(router)
+    if settings.article_database:
+        from .articles import ArticleStore
+        from .routes import articles
+
+        app.state.article_store = ArticleStore(settings.article_database)
+        app.include_router(articles.router)
     if settings.web_privacy_enabled:
         from .privacy_backend import SyntheticWebPrivacy, WorkingWebPrivacy
         from .routes import privacy
@@ -268,9 +278,9 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 if method=='post':
                     operation.setdefault('parameters',[]).append({'name':'Origin','in':'header','required':True,
                         'schema':{'type':'string'},'description':'Exact configured origin; absent Origin is rejected.'})
-                    session=path.endswith('/logout') or path.endswith('/logout-all') or path.startswith(('/api/v1/account/', '/api/v1/commerce/'))
+                    session=path.endswith('/logout') or path.endswith('/logout-all') or path.startswith(('/api/v1/account/', '/api/v1/commerce/', '/api/v1/admin/'))
                     operation['security']=[{'sessionCookie' if session else 'preauthCookie':[], 'csrfHeader':[]}]
-                elif path=='/api/v1/me' or path.startswith(('/api/v1/account/', '/api/v1/commerce/')):
+                elif path=='/api/v1/me' or path.startswith(('/api/v1/account/', '/api/v1/commerce/', '/api/v1/admin/')):
                     operation['security']=[{'sessionCookie':[]}]
         app.openapi_schema=schema
         return schema

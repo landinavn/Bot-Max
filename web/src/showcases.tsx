@@ -1,3 +1,4 @@
+import { publicHref } from "./release.ts";
 import { commonFAQ, products } from "./catalog.ts";
 import { media, season, seasonalCards } from "./config.ts";
 import { release } from "./release.ts";
@@ -20,7 +21,7 @@ export function PhotosShowcase() {
   return <section id="photosession-gallery" className="section container photo-showcase reveal">
     <SectionHeading eyebrow="Новый взгляд на знакомые лица" title="Фотосессия мечты — без фотостудии" text="Семейный вечер, яркий портрет или особенный образ для мамы и дочки. Выберите историю, в которой хочется оказаться."/>
     <Gallery items={media.filter(item=>item.category==='photosessions')} photoFilters showCategories={false} layout="photo-rail"/>
-    <div className="section-action"><OrderAction product={product('photosessions')} label="Создать свою фотосессию"/><a className="text-link" href="/photosessions">О нейрофотосессиях</a></div>
+    <div className="section-action"><OrderAction product={product('photosessions')} label="Создать свою фотосессию"/><a className="text-link" href={publicHref("/photosessions")}>О нейрофотосессиях</a></div>
   </section>;
 }
 export function Home() {
@@ -35,14 +36,14 @@ export function Home() {
       </div>
       <div className="hero-mosaic" aria-label="Реальные примеры персональных подарков">
         <figure className="hero-feature"><Picture src={work('family-2').poster} alt="Светлая семейная нейрофотосессия, коллекция кадров" eager sizes="(max-width: 767px) 52vw, 30vw"/><figcaption>Близкие люди. Новые истории.</figcaption></figure>
-        {[["woman-red","Индивидуальная фотосессия","/photosessions","woman"],["granddaughter","Открытка для ребёнка","/postcards","child"],["seaside-home","Место для мечты","/vision-board","dream"],["santa","Поздравление Деда Мороза","/ded-moroz","santa"]].map(([id,label,path,style])=><a className={'hero-tile hero-'+style} href={path} key={id}><Picture src={work(id).poster} alt={label} sizes="(max-width: 767px) 28vw, 14vw"/><span>{label}</span></a>)}
+        {[["woman-red","Индивидуальная фотосессия","/photosessions","woman"],["granddaughter","Открытка для ребёнка","/postcards","child"],["seaside-home","Место для мечты","/vision-board","dream"],["santa","Поздравление Деда Мороза","/ded-moroz","santa"]].map(([id,label,path,style])=><a className={'hero-tile hero-'+style} href={publicHref(path)} key={id}><Picture src={work(id).poster} alt={label} sizes="(max-width: 767px) 28vw, 14vw"/><span>{label}</span></a>)}
         <span className="mosaic-spark" aria-hidden="true">✧</span>
       </div>
     </section>
     <div className="promise-strip"><div className="container"><span>Ваше фото</span><span>Ваши слова</span><span>Подарок с личной историей</span></div></div>
     {season.enabled && <section id="new-year" className="season-section container reveal"><div className="season-panel season-v13">
       <div className="season-heading"><div><p className="eyebrow">Новогодняя коллекция · 2027</p><h2>Дарите тепло.<br/><em>Создавайте чудеса.</em></h2></div><p>{season.text}</p></div>
-      <div className="season-grid">{seasonalCards.map(card=><a className="season-card" key={card.path} href={card.path}><Picture src={work(card.mediaId).poster} alt={work(card.mediaId).title} sizes="(max-width: 767px) 86vw, 23vw"/><div><h3>{card.title}</h3><p>{card.text}</p><span className="card-cta">{card.action}</span></div></a>)}</div>
+      <div className="season-grid">{seasonalCards.map(card=><a className="season-card" key={card.path} href={publicHref(card.path)}><Picture src={work(card.mediaId).poster} alt={work(card.mediaId).title} sizes="(max-width: 767px) 86vw, 23vw"/><div><h3>{card.title}</h3><p>{card.text}</p><span className="card-cta">{card.action}</span></div></a>)}</div>
     </div></section>}
     <section id="santa-story" className="section container santa-showcase reveal">
       <div className="santa-copy"><p className="eyebrow">Пусть сказка обратится по имени</p><h2>А что, если Дед Мороз знает <em>имя вашего ребёнка?</em></h2><p>Дедушка Мороз поздравит вашего ребёнка лично, расскажет о его увлечениях, достижениях и добавит его фотографию в волшебное видео</p><ul><li>Имя и индивидуальные факты о ребёнке</li><li>Поздравление одному ребёнку или нескольким детям</li><li>Проверка данных и озвучки перед созданием видео</li></ul><OrderAction product={product('ded-moroz')} label="Заказать персональное поздравление"/><a className="text-link" href="/ded-moroz#family">Поздравить нескольких детей</a></div>
@@ -65,7 +66,7 @@ export function Home() {
       <div className="music-examples">{[['mom','cartoons','Создать мультфильм'],['music','musical-postcards','Создать музыкальную открытку'],['song','songs','Создать песню']].map(([id,pid,label])=><article key={id}><MediaPlayer item={work(id)}/><h3>{product(pid).name}</h3><p>{id==='song'?'Минутный фрагмент песни из мультфильма для мамы.':work(id).title}</p><OrderAction product={product(pid)} label={label} className="button button-outline"/></article>)}</div>
     </section>
     <section id="how" className="section container reveal"><SectionHeading eyebrow="Проще, чем кажется" title="От вашей идеи — к тёплым эмоциям."/><div className="steps">{[['Выберите свою историю','Открытка, мечта, песня или мультфильм — начните с того, что откликается.'],['Добавьте немного личного','Отправьте фото и расскажите о важном. Порядок шагов подскажет выбранный продукт в MAX.'],['Получите свой подарок','Готовый результат приходит в чат MAX. Сохраните его и подарите близким.']].map(([title,text],i)=><article key={title}><span>{String(i+1).padStart(2,'0')}</span><h3>{title}</h3><p>{text}</p></article>)}</div></section>
-    <section id="home-pricing" className="container pricing-note reveal"><div><p className="eyebrow">Подарок под ваш повод</p><h2>Выберите эмоцию.<br/>Стоимость уточним перед заказом.</h2><p>Первая генерация открытки бесплатная. Актуальные тарифы и условия остальных услуг показываем в MAX до оплаты.</p><a className="text-link" href="/prices">Все услуги и условия</a></div><OrderAction label="Выбрать подарок в MAX"/></section>
+    <section id="home-pricing" className="container pricing-note reveal"><div><p className="eyebrow">Подарок под ваш повод</p><h2>Выберите эмоцию.<br/>Стоимость уточним перед заказом.</h2><p>Первая генерация открытки бесплатная. Актуальные тарифы и условия остальных услуг показываем в MAX до оплаты.</p><a className="text-link" href={publicHref("/prices")}>Все услуги и условия</a></div><OrderAction label="Выбрать подарок в MAX"/></section>
     <section id="home-faq" className="section container faq-section reveal"><SectionHeading eyebrow="Осталось чуть-чуть узнать" title="Частые вопросы"/><FAQ items={commonFAQ}/></section>
     {release.mediaRetentionVerified && <section id="media-protection" className="section container">
       <h2>Ваши фотографии под защитой</h2>

@@ -196,3 +196,6 @@ body:has(.account-preview, .account-login, .account-legal, .private-page) .heade
 @media (prefers-reduced-motion: reduce) {
   .account-preview .button, .account-login .button { transition: none; }
 }
+
+.article-service-option { display: inline-flex; gap: .35rem; margin: .4rem .8rem .4rem 0; align-items: center; }
+.article-cover-preview { height: auto; border-radius: 12px; }

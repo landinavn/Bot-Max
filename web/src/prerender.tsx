@@ -5,12 +5,12 @@ import { App } from "./App.tsx";
 import { routeFor, routes, validateCatalogue } from "./site.ts";
 import { head, robots, sitemap } from "./seo.ts";
 import type { BuildMode } from "./seo.ts";
-import { site } from "./config.ts";
+import { release } from "./release.ts";
 validateCatalogue();
 const mode = (process.env.WEB_BUILD_MODE ?? "preview") as BuildMode;
 if (!["preview", "production"].includes(mode))
   throw Error("WEB_BUILD_MODE must be preview or production");
-if (mode === "production" && !site.readyForIndexing)
+if (mode === "production" && !release.indexPublicSite)
   throw Error(
     "Production indexing is blocked: complete owner assets, legal information and release review first.",
   );
@@ -22,8 +22,8 @@ for (const route of [...routes, routeFor("/404")]) {
       : path.join("dist", route.path, "index.html");
   await mkdir(path.dirname(output), { recursive: true });
   const html = template
-    .replace("<!--app-head-->", head(route, mode))
-    .replace("<!--app-html-->", renderToString(<App route={route} />));
+    .replace("<!--app-head-->", () => head(route, mode))
+    .replace("<!--app-html-->", () => renderToString(<App route={route} />));
   if (!html.includes("<h1") || html.includes("<!--app-html-->"))
     throw Error("Missing prerendered content");
   await writeFile(output, html);

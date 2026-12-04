@@ -69,7 +69,7 @@ try{
  assert.deepEqual(await page.locator('main section[id]').evaluateAll(nodes=>nodes.map(n=>n.id).filter(id=>['new-year','santa-story','catalog','photosession-gallery','postcard-stories','vision-stories','animation-stories','musical-gifts','how','home-pricing','home-faq'].includes(id))),sectionOrder);
  assert.equal(await page.locator('#santa-story h2').textContent(),'А что, если Дед Мороз знает имя вашего ребёнка?');
  assert.equal(await page.locator('#santa-story').getByRole('link',{name:'Заказать персональное поздравление',exact:true}).count(),1);
- assert.equal(await page.locator('.season-grid .season-card').count(),4);assert.equal(await page.locator('#catalog .product-card').count(),9);
+ assert.equal(await page.locator('.season-grid .season-card').count(),4);assert.equal(await page.locator('#catalog .product-card').count(),10);
  assert.equal(await page.locator('.comparison-tabs button').count(),5);
  const range=page.getByRole('slider');await range.focus();await page.keyboard.press('ArrowRight');assert.equal(await range.inputValue(),'51');
  const box=await range.boundingBox();await page.mouse.click(box.x+box.width*.75,box.y+box.height/2);assert.ok(Number(await range.inputValue())>65);
@@ -98,7 +98,7 @@ try{
  await page.locator('main a[target="_blank"]').first().click();assert.ok(await page.evaluate(()=>window.events.some(e=>e.name==='max_redirect')));
  assert.equal(new URL(await page.locator('main a[target="_blank"]').first().getAttribute('href')).searchParams.get("start"), "ded_moroz");
  const touch=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,isMobile:true});const tp=await touch.newPage();await tp.goto(base);const tr=tp.getByRole('slider');await tr.scrollIntoViewIfNeeded();const tb=await tr.boundingBox();await tp.touchscreen.tap(tb.x+tb.width*.8,tb.y+tb.height/2);assert.ok(Number(await tr.inputValue())>65);await touch.close();
- const nojs=await browser.newContext({javaScriptEnabled:false});const np=await nojs.newPage();await np.goto(base+'/songs');assert.equal(await np.locator('h1').textContent(),'Ваша история. Свой припев.');assert.equal(await np.locator('.product-grid article').count(),3);await nojs.close();
+ const nojs=await browser.newContext({javaScriptEnabled:false});const np=await nojs.newPage();await np.goto(base+'/songs');assert.equal(await np.locator('h1').textContent(),'Персональная песня в подарок');assert.equal(await np.locator('.product-grid article').count(),3);await nojs.close();
  for(const [width,height] of [[1440,900],[393,852]]){
   await page.setViewportSize({width,height});await page.goto(base);await page.evaluate(async()=>{for(let y=0;y<document.body.scrollHeight;y+=700){scrollTo(0,y);await new Promise(r=>setTimeout(r,25));}scrollTo(0,0);});await page.screenshot({path:`${out}/home-full-${width}.png`,fullPage:true});report.screenshots.push(`home-full-${width}.png`);
  }

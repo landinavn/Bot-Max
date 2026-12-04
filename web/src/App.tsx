@@ -1,3 +1,7 @@
+import { articles } from "./articles.ts";
+import type { Article } from "./articles.ts";
+import { serviceSeo } from "./service-seo.ts";
+import { santaPrices, tariffs } from "./tariffs.ts";
 import { Home } from "./showcases.tsx";
 import { useEffect, useState } from "react";
 import { commonFAQ, products } from "./catalog.ts";
@@ -5,6 +9,8 @@ import { media } from "./config.ts";
 import type { Route } from "./site.ts";
 import {
   FAQ,
+  MediaPlayer,
+  Picture,
   Footer,
   Gallery,
   Header,
@@ -16,11 +22,14 @@ import {
 } from "./components.tsx";
 import { trackEvent } from "./analytics.ts";
 import { AnalyticsControls, LegalPage } from "./Legal.tsx";
-import { legalPages } from "./release.ts";
+import { legalPages, publicHref } from "./release.ts";
 import { PrivateEntry } from "./account/entry.tsx";
 
 function ProductPage({ route }: { route: Route }) {
   const p = route.product!;
+  const seo = serviceSeo[route.path];
+  const formatExample = ["multstudio", "custom-order"].includes(p.id) ? media.find(item => item.id === "mom") : undefined;
+  const prices = seo.tariff ? tariffs[seo.tariff] : undefined;
   const [family, setFamily] = useState(false);
   useEffect(() => {
     if (location.hash === "#family") setFamily(true);
@@ -39,7 +48,7 @@ function ProductPage({ route }: { route: Route }) {
       <section className={"product-hero container " + p.color}>
         <div>
           <p className="eyebrow">{p.name}</p>
-          <h1>{p.heading}</h1>
+          <h1>{seo.heading}</h1>
           <p className="lead">{p.intro}</p>
           <OrderAction
             product={p}
@@ -56,8 +65,8 @@ function ProductPage({ route }: { route: Route }) {
           )}
         </div>
         <figure className={"product-main-visual visual-" + p.id}>
-          <ProductVisual productId={p.id} eager playable />
-          <figcaption>{p.id === "animation" ? "Пример оживления семейной фотографии" : p.id === "custom-order" ? "" : "Реальный пример · ваш результат создаётся по вашим фото и словам"}</figcaption>
+          {formatExample ? <MediaPlayer item={formatExample} eager /> : <ProductVisual productId={p.id} eager playable />}
+          <figcaption>{p.id === "animation" ? "Пример оживления семейной фотографии" : formatExample ? "Пример мультформата из каталога" : "Реальный пример · ваш результат создаётся по вашим фото и словам"}</figcaption>
         </figure>
       </section>
       {p.id === "ded-moroz" && (
@@ -71,22 +80,23 @@ function ProductPage({ route }: { route: Route }) {
             <button aria-pressed={!family} onClick={() => setFamily(false)}>
               <span>01</span>
               <strong>Одному ребёнку</strong>
-              <p>Имя, несколько фактов и фотография в новогоднем оформлении.</p>
+              <p>Дед Мороз произносит имя, рассказывает об увлечениях и озвучивает пожелание. Текст и произношение можно проверить перед сборкой видео.</p>
             </button>
             <button aria-pressed={family} onClick={() => setFamily(true)}>
               <span>02–06</span>
               <strong>Нескольким детям</strong>
-              <p>Данные каждого по очереди. Общее фото можно пропустить.</p>
+              <p>Одно именное видео для двух–шести детей. Укажите домашнее имя, возраст и один факт о каждом ребёнке. Общее фото можно пропустить.</p>
             </button>
           </div>
-          <p className="family-detail">
-            {family
-              ? "Для каждого ребёнка укажите домашнее имя, возраст, пол, один факт и пожелание. Затем добавьте общий факт о детях. Перед озвучкой всё можно проверить."
-              : "Расскажите об увлечениях, достижениях и качествах ребёнка. Факты можно проверить до озвучки, а затем прослушать готовый вариант."}
-          </p>
+          <p className="family-detail">Для семейного поздравления добавьте общее пожелание. Переслушайте озвучку и проверьте, что каждое имя произнесено правильно.</p>
           <OrderAction product={p} label="Выбрать вариант в MAX" />
         </section>
       )}
+      <section className="section container service-copy">
+        <h2>{p.id === "ded-moroz" ? "Как подготовить именное поздравление" : "Что подготовить к заказу"}</h2>
+        {seo.body.map(paragraph => <p key={paragraph}>{paragraph}</p>)}
+        <ul className="editorial-links">{seo.links.map(([link, label]) => <li key={link}><a className="text-link" href={publicHref(link)}>{label}</a></li>)}</ul>
+      </section>
       <section className="section container">
         <SectionHeading
           eyebrow="Для ваших поводов"
@@ -126,7 +136,7 @@ function ProductPage({ route }: { route: Route }) {
           <div>
             <h3>{p.label}</h3>
             <p>{p.summary}</p>
-            <a className="text-link" href="/gallery">
+            <a className="text-link" href={publicHref("/gallery")}>
               Посмотреть галерею
             </a>
           </div>
@@ -134,12 +144,14 @@ function ProductPage({ route }: { route: Route }) {
       </section>
       <section className="container pricing-note">
         <div>
-          <p className="eyebrow">Стоимость и доступные варианты</p>
-          <h2>Точная цена — перед заказом.</h2>
-          <p>
-            В MAX вы увидите действующие тарифы и предложения. Мы не фиксируем
-            цену на витрине, чтобы не вводить вас в заблуждение во время акций.
-          </p>
+          <h2>Тарифы и стоимость</h2>
+          {prices ? <ul className="tariff-list">{prices.map(price => <li key={price.name}>
+            <span>{price.name}</span> <strong>{price.rubles} ₽</strong>
+          </li>)}</ul> : seo.tariff === "santa" ? <>
+            <p>Один тариф для индивидуального и семейного видео. Даты указаны по московскому времени.</p>
+            <ul className="tariff-list">{santaPrices.map(price => <li key={price.dates}><span>{price.dates}</span> <strong>{price.rubles} ₽</strong></li>)}</ul>
+          </> : <p>Стоимость и сроки рассчитываются после согласования замысла и объёма работы.</p>}
+          <p>{p.pricing.note}</p>
         </div>
         <OrderAction product={p} label="Узнать стоимость в MAX" />
       </section>
@@ -159,6 +171,52 @@ function ProductPage({ route }: { route: Route }) {
     </>
   );
 }
+function tariffSummary(path: string) {
+  const group = serviceSeo[path].tariff;
+  if (group === "santa") return "Сезонные тарифы на странице услуги.";
+  return tariffs[group ?? ""]?.map(offer => offer.name + " " + offer.rubles + " ₽").join(" · ")
+    ?? "Стоимость согласуется индивидуально.";
+}
+
+function RelatedOffers({ paths }: { paths: string[] }) {
+  return <ul className="editorial-links">{paths.map(path => <li key={path}>
+    <a className="text-link" href={publicHref(path)}>{products.find(product => product.path === path)?.name}</a>
+    <p>{tariffSummary(path)}</p>
+  </li>)}</ul>;
+}
+
+function ArticlePage({ article }: { article: Article }) {
+  return <article className="container section editorial-page">
+    <nav className="breadcrumbs" aria-label="Хлебные крошки"><a href="/">Главная</a><span>/</span><a href={publicHref("/blog")}>Статьи</a></nav>
+    <h1>{article.title}</h1>
+    <p className="lead">{article.description}</p>
+    <Picture src={article.cover} alt={article.title} eager sizes="(max-width: 767px) 92vw, 680px" />
+    {article.sections.map(({ heading, text }, index) => <section key={index}>
+      <h2>{heading}</h2>
+      {text.split(/\n\s*\n/).map((part, i) => <p key={i}>{part}</p>)}
+    </section>)}
+    <h2>Услуги и тарифы по теме</h2>
+    <RelatedOffers paths={article.products} />
+    <h2>Вопросы по заказу</h2>
+    <FAQ items={article.products.flatMap(path => products.find(product => product.path === path)?.faq.slice(0, 1) ?? [])} />
+  </article>;
+}
+function Journal() {
+  return <section className="container section journal">
+    <h1>Статьи о подарках, фотографиях и картах желаний</h1>
+    <p className="page-intro">Советы по подготовке фото, пожеланий и семейных историй для подарка.</p>
+    <div className="journal-grid">{articles.map(article => <article key={article.slug}>
+      <a href={publicHref("/blog/" + article.slug)}>
+        <Picture src={article.cover} alt={article.title} sizes="(max-width: 767px) 92vw, 28vw" />
+        <h2>{article.title}</h2>
+      </a>
+      <p>{article.description}</p>
+    </article>)}</div>
+    <h2>Услуги из статей</h2>
+    <RelatedOffers paths={["/vision-board", "/postcards", "/ded-moroz"]} />
+    <FAQ items={[["Где посмотреть результат до заказа?", "Примеры изображений и видео есть в статьях и на страницах соответствующих услуг."]]} />
+  </section>;
+}
 function Prices() {
   return (
     <section className="section container">
@@ -175,15 +233,9 @@ function Prices() {
             <article key={p.id}>
               <div>
                 <h2>
-                  <a href={p.path}>{p.name}</a>
+                  <a href={publicHref(p.path)}>{p.name}</a>
                 </h2>
-                <p>
-                  {p.id === "postcards"
-                    ? "Первая генерация открытки бесплатная. Доступность проверяется в MAX."
-                    : p.id === "custom-order"
-                      ? "Индивидуальный расчёт после обсуждения идеи."
-                      : "Актуальные тарифы и условия — при выборе в MAX."}
-                </p>
+                <p>{tariffSummary(p.path)}</p>
               </div>
               <OrderAction
                 product={p}
@@ -193,6 +245,7 @@ function Prices() {
             </article>
           ))}
       </div>
+      <p><a className="text-link" href={publicHref("/gallery")}>Сравнить примеры изображений, видео и открыток</a></p>
       <div className="faq-section">
         <SectionHeading title="Об оплате" />
         <FAQ items={commonFAQ.slice(1, 4)} />
@@ -235,27 +288,17 @@ export function App({ route }: { route: Route }) {
               Открытки, фотосессии, мультфильмы и песни, созданные сервисом. Откройте работу, чтобы рассмотреть или включить запись.
             </p>
             <Gallery />
+            <h2>Тарифы на популярные форматы</h2>
+            <RelatedOffers paths={["/postcards", "/photosessions", "/animation"]} />
+            <FAQ items={[
+              ["Как открыть видео или песню?", "Выберите работу в галерее и запустите проигрыватель."],
+              ["Можно заказать работу с другим фото?", "Да. Откройте страницу нужной услуги и загрузите свой исходник в MAX."],
+            ]} />
           </section>
         ) : route.kind === "blog" ? (
-          <section className="section container journal">
-            <p className="eyebrow">Вдохновение рядом</p>
-            <h1>
-              Журнал о подарках
-              <br />и маленьких чудесах.
-            </h1>
-            <p className="page-intro">
-              Здесь появятся идеи для поздравлений, советы по выбору фотографий
-              и истории о мечтах. Первые материалы готовятся.
-            </p>
-            <div className="journal-topics">
-              <span>Подарки для близких</span>
-              <span>Фотографии с настроением</span>
-              <span>Мечты и вдохновение</span>
-            </div>
-            <a href="/#catalog" className="button">
-              Найти свою идею
-            </a>
-          </section>
+          <Journal />
+        ) : route.kind === "article" ? (
+          <ArticlePage article={route.article!} />
         ) : route.kind === "legal" ? (
           <LegalPage path={route.path as keyof typeof legalPages} />
         ) : route.kind === "private" ? (

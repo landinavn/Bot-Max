@@ -1,6 +1,10 @@
 export type DocumentContent = { url: string } | { text: string };
 
 export interface ReleaseSettings {
+  indexPublicSite?: boolean;
+  googleVerification?: string;
+  yandexVerification?: string;
+  videoPublicationDates?: Record<string, string>;
   operator?: string;
   contactEmail?: string;
   contactUrl?: string;
@@ -25,3 +29,11 @@ export const legalPages = {
   "/legal/photo-rules": "Правила работы с фотографиями",
   "/contacts": "Контакты",
 } as const;
+
+/** Match the configured production directory URLs while preserving fragments. */
+export function publicHref(path: string) {
+  if (!release.indexPublicSite || !path.startsWith("/") || path.startsWith("//")) return path;
+  const [base, fragment] = path.split("#");
+  if (base === "/" || base.endsWith("/")) return path;
+  return base + "/" + (fragment ? "#" + fragment : "");
+}

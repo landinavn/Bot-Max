@@ -10,6 +10,7 @@ const goals = {
   '/cartoons': 'max_click_cartoons',
   '/custom-order': 'max_click_custom_order',
   '/ded-moroz': 'max_click_ded_moroz',
+  '/multstudio': 'max_click_multstudio',
   '/musical-postcards': 'max_click_musical_postcards',
   '/photosessions': 'max_click_photosessions',
   '/photosessions/new-year': 'max_click_photosessions_new_year',
@@ -128,7 +129,18 @@ try {
   await clickToMax(accepted.context, mainLink(page), 'ded_moroz');
   assert.deepEqual(await commands(page), []);
   assert.equal(accepted.tagRequests.length, requestsBeforeWithdrawal);
-  console.log('PASS: consent, refusal and withdrawal, direct MAX links, release counter and all 11 goals (no live requests)');
+  const organic = await isolatedContext();
+  const landing = await organic.context.newPage();
+  await landing.goto(base + '/vision-board', { referer: 'https://www.google.com/search?q=synthetic' });
+  await landing.getByRole('button', { name: 'Разрешить аналитику', exact: true }).click();
+  await waitForMetrika(landing);
+  await clickToMax(organic.context, mainLink(landing), null);
+  assert.deepEqual((await commands(landing)).filter(command => command[1] === 'reachGoal'), [
+    [counter, 'reachGoal', 'max_click', { traffic_source: 'google_organic' }],
+    [counter, 'reachGoal', 'max_click_vision_board', { traffic_source: 'google_organic' }],
+  ]);
+  await organic.context.close();
+  console.log('PASS: consent, refusal and withdrawal, direct MAX links, release counter and all 12 goals and organic attribution (no live requests)');
 } finally {
   await browser.close();
 }

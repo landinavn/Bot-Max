@@ -35,13 +35,20 @@ export function readReleaseConfig(file, mode, enableAnalytics = false) {
     consent: document,
     cookies: document,
     photoRules: document,
+    googleVerification: value => typeof value === 'string' && /^[A-Za-z0-9_-]{10,128}$/.test(value),
+    yandexVerification: value => typeof value === 'string' && /^[a-fA-F0-9]{16}$/.test(value),
+    videoPublicationDates: value => value && typeof value === 'object' && !Array.isArray(value) &&
+      Object.entries(value).every(([id, date]) => ['animation-horizontal', 'mom', 'music', 'santa'].includes(id) &&
+        typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) &&
+        new Date(date).toISOString().slice(0, 10) === date),
     mediaRetentionVerified: value => typeof value === 'boolean',
   };
   for (const [key, value] of Object.entries(input)) {
     if (!Object.hasOwn(checks, key) || !checks[key](value)) throw Error('Invalid release setting: ' + key);
   }
-  if (mode === 'production' && !(input.operator && (input.contactEmail || input.contactUrl) && input.offer && input.privacy)) {
-    throw Error('Production indexing is blocked: supply approved operator, contact, offer and privacy');
+  if (mode === 'production' && !(process.env.WISH_INDEXING_APPROVED === 'true' &&
+      input.operator && (input.contactEmail || input.contactUrl) && input.offer && input.privacy)) {
+    throw Error('Production indexing is blocked: approve public indexing and supply approved operator, contact, offer and privacy');
   }
   if (enableAnalytics && !(input.privacy && input.cookies)) {
     throw Error('Provide approved privacy and cookie documents to enable analytics');
@@ -49,5 +56,9 @@ export function readReleaseConfig(file, mode, enableAnalytics = false) {
   if (input.mediaRetentionVerified && !(input.offer && input.privacy && input.photoRules)) {
     throw Error('Confirm the aligned offer, privacy and photo rules before claiming active media retention');
   }
-  return { ...input, ...(enableAnalytics ? { metrikaCounterId: counterId } : {}) };
+  return { ...input, indexPublicSite: mode === 'production', ...(enableAnalytics ? { metrikaCounterId: counterId } : {}) };
+}
+
+export function storefrontRelease(mode = process.env.WEB_BUILD_MODE ?? 'preview') {
+  return readReleaseConfig(process.env.WISH_RELEASE_CONFIG, mode, process.env.WISH_ENABLE_ANALYTICS === 'true');
 }

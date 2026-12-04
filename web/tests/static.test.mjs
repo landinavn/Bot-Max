@@ -21,7 +21,7 @@ const sourceLines = text => {
 };
 
 test("storefront, account and legal routes prerender without JavaScript", () => {
-  assert.equal(routes.length, 29);
+  assert.equal(routes.length, 33);
   const publicRoutes = routes.filter((r) => r.kind !== "private" && r.kind !== "legal");
   assert.equal(
     new Set(publicRoutes.map((r) => r.title)).size,
@@ -67,7 +67,7 @@ test("all internal navigation and media resolve to generated files/anchors", () 
 });
 test("product modes fail closed and preserve verified pricing provenance", () => {
   validateCatalogue();
-  assert.equal(products.length, 9);
+  assert.equal(products.length, 10);
   assert.ok(products.every((p) => p.mode === "max_redirect"));
   assert.equal(site.maxUrl, "https://max.ru/se14596751_1_bot");
   assert.equal(new URL(site.maxUrl).search, "");
@@ -95,11 +95,10 @@ test("preview stays unindexed; production SEO excludes unfinished/private routes
   }
   assert.ok(sitemap("production").includes("/postcards"));
   assert.ok(!sitemap("production").includes("/account"));
-  assert.ok(!sitemap("production").includes("/blog"));
+  assert.ok(sitemap("production").includes("/blog/karta-zhelaniy-2027"));
   assert.ok(
     head(routeFor("/account"), "production").includes("noindex,nofollow"),
   );
-  assert.equal(site.readyForIndexing, false);
   assert.ok(
     fs
       .readFileSync("src/prerender.tsx", "utf8")
@@ -186,7 +185,7 @@ test('public media use explicit approvals; no SVG placeholder is presented as a 
 test('release keeps provenance private, unique and bound to every public file', async () => {
   const {checkPublic,checkDist,readRegistry}=await import('../scripts/release-safety.mjs');
   const registry=readRegistry(process.cwd());
-  assert.equal(registry.length,65);
+  assert.equal(registry.length,69);
   assert.equal(new Set(registry.map(x=>x.file)).size,registry.length);
   const os=await import('node:os');
   const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'wish-registry-test-'));
@@ -195,10 +194,10 @@ test('release keeps provenance private, unique and bound to every public file', 
     fs.writeFileSync(path.join(temporary,'media/manifest.json'),JSON.stringify([...registry,registry[0]]));
     assert.throws(()=>readRegistry(temporary),/Duplicate provenance/);
   }finally{fs.rmSync(temporary,{recursive:true,force:true});}
-  assert.equal(checkPublic(process.cwd()).length,65);
+  assert.equal(checkPublic(process.cwd()).length,69);
   const result=checkDist(process.cwd());
-  assert.equal(result.html,30);
-  assert.equal(result.files.length,99);
+  assert.equal(result.html,routes.length + 1);
+  assert.equal(result.files.length,107);
   for(const name of ['media/works/manifest.json','media/README.md','media/logo/README.md','.vite/manifest.json'])
     assert.ok(!result.files.includes(name),name+' must not be public');
 });
@@ -339,7 +338,7 @@ test("static build excludes account TEST content, endpoints and legal links", ()
   assert.equal(site.contacts, null);
   for (const route of routes.filter(route => route.kind === "private" || route.kind === "legal")) {
     assert.equal(indexable(route, "production"), false);
-    assert.doesNotMatch(sitemap("production"), new RegExp(`>${site.origin}${route.path}</loc>`));
+    assert.doesNotMatch(sitemap("production"), new RegExp(`>${site.origin}${route.path}/</loc>`));
     assert.doesNotMatch(htmlFor(route), /<form|Тестовый кабинет|Тестовый документ/);
   }
   const app = fs.readdirSync("dist/assets").filter(name => name.endsWith(".js"));
@@ -348,4 +347,39 @@ test("static build excludes account TEST content, endpoints and legal links", ()
     assert.doesNotMatch(text, /__account-test|example\.test|\/fixtures\/media|TEST-DATA-|Гостевая открытка|guest\.test|Подтвердить в TEST MAX|\/api\/v1\/commerce|test=postcard|Открытки TEST|Тестовая оплата|Новогодняя открытка · Тепло зимних огней|Редактор новогодней открытки|Синтетическая фотография|photo-scope|upload-quarantine/);
   }
   assert.equal(fs.existsSync("dist/fixtures"), false);
+});
+
+test("service markup is present in HTML and contains only published offers", () => {
+  for (const product of products) {
+    const route = routeFor(product.path);
+    const html = htmlFor(route);
+    const schema = JSON.parse(html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)[1]);
+    const service = schema["@graph"].find(entry => entry["@type"] === "Service");
+    assert.ok(service, product.path);
+    assert.ok(schema["@graph"].some(entry => entry["@type"] === "BreadcrumbList"));
+    assert.doesNotMatch(JSON.stringify(schema), /aggregateRating|reviewRating|"@type":"Review"/);
+    for (const offer of service.offers ?? []) {
+      assert.equal(offer.priceCurrency, "RUB");
+      assert.ok(html.includes(offer.price + " ₽") || html.includes(offer.price + "<!-- --> ₽"));
+    }
+  }
+});
+
+test("only published articles with approved local covers enter the static build", async () => {
+  const { readPublishedArticles } = await import("../scripts/article-content.mjs");
+  const { articles } = await import("../src/articles.ts");
+  const os = await import("node:os");
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "wish-article-export-"));
+  const file = path.join(temp, "published.json");
+  try {
+    const candidate = { ...articles[0], slug: "publication-check" };
+    fs.writeFileSync(file, JSON.stringify([candidate]));
+    assert.deepEqual(readPublishedArticles(file), [candidate]);
+    fs.writeFileSync(file, JSON.stringify([{ ...candidate, cover: "/account/works/private.webp" }]));
+    assert.throws(() => readPublishedArticles(file), /unregistered public cover/);
+    fs.writeFileSync(file, JSON.stringify([{ ...candidate, status: "draft" }]));
+    assert.throws(() => readPublishedArticles(file), /Invalid published article/);
+    fs.writeFileSync(file, JSON.stringify([articles[0]]));
+    assert.throws(() => readPublishedArticles(file), /Invalid published article/);
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });

@@ -11,6 +11,7 @@ const git=(...args)=>execFileSync('git',args,{cwd:webRoot,encoding:'utf8'}).trim
 if(git('status','--porcelain','--untracked-files=normal','--','.'))throw Error('Commit web sources before packaging');
 const commit=git('rev-parse','HEAD'),timestamp=git('show','-s','--format=%ct','HEAD');
 const result=checkDist(webRoot,dist);
+if(result.mode!=='preview')throw Error('Use the indexed build deployment procedure for a production storefront');
 const receipt=JSON.parse(fs.readFileSync(path.join(webRoot,'.ssr/build-receipt.json'),'utf8'));
 if(!receipt.sourceClean||receipt.sourceCommit!==commit||receipt.distSha256!==distDigest(dist,result.files))throw Error('Build is stale or not from this clean commit: rebuild and test before packaging');
 const tar=spawnSync('tar',['--null','--verbatim-files-from','--sort=name',`--mtime=@${timestamp}`,'--owner=0','--group=0','--numeric-owner','--mode=0644','--format=ustar','-C',dist,'-cf','-','-T','-'],{input:result.files.join('\0')+'\0',maxBuffer:64*1024*1024});

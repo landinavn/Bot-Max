@@ -16,6 +16,20 @@ const attributionKey = "wish:attribution";
 let consent: Consent | undefined;
 let visit: Record<string, string> = {};
 let metrikaActive = false;
+type SearchSource = "yandex_organic" | "google_organic";
+const searchKey = "wish:organic-source";
+let searchSource: SearchSource | undefined;
+
+export function organicSource(referrer: string): SearchSource | undefined {
+  try {
+    const source = new URL(referrer);
+    if (!["https:", "http:"].includes(source.protocol)) return undefined;
+    if (["yandex.ru", "www.yandex.ru", "ya.ru", "yandex.com", "yandex.kz", "yandex.by"].includes(source.hostname)) return "yandex_organic";
+    if (["google.ru", "www.google.ru", "google.com", "www.google.com"].includes(source.hostname)) return "google_organic";
+  } catch {
+    // Referrer may be missing.
+  }
+}
 
 export function trackEvent(name: AnalyticsEvent, payload: { product?: string; category?: string } = {}) {
   if (typeof window === "undefined") return;
@@ -64,6 +78,18 @@ function readVisit() {
   }
   const current = attribution(location.search);
   if (current.yclid || current.utm_source || !Object.keys(visit).length) visit = current;
+  const previous = organicSource(document.referrer);
+  const query = new URLSearchParams(location.search);
+  const tagged = Boolean(current.yclid || current.utm_source || ["gclid", "gbraid", "wbraid"].some(key => query.has(key)));
+  try {
+    const saved = sessionStorage.getItem(searchKey);
+    searchSource = previous ?? (saved === "yandex_organic" || saved === "google_organic" ? saved : undefined);
+    if (tagged) searchSource = undefined;
+    if (searchSource) sessionStorage.setItem(searchKey, searchSource);
+    else sessionStorage.removeItem(searchKey);
+  } catch {
+    searchSource = tagged ? undefined : previous;
+  }
   try {
     sessionStorage.setItem(attributionKey, JSON.stringify(visit));
   } catch {
@@ -121,8 +147,10 @@ export function applyAnalyticsChoice(choice: Consent) {
     startMetrika();
   } else {
     visit = {};
+    searchSource = undefined;
     try {
       sessionStorage.removeItem(attributionKey);
+      sessionStorage.removeItem(searchKey);
     } catch {
       // Ignore unavailable storage.
     }
@@ -143,7 +171,8 @@ export function recordMaxClick(link: HTMLAnchorElement, product?: string) {
   if (consent === "allowed" && release.metrikaCounterId) {
     const counter = Number(release.metrikaCounterId);
     const goal = maxGoal(location.pathname, product);
-    window.ym?.(counter, "reachGoal", "max_click");
-    if (goal !== "max_click") window.ym?.(counter, "reachGoal", goal);
+    const params = searchSource ? [{ traffic_source: searchSource }] : [];
+    window.ym?.(counter, "reachGoal", "max_click", ...params);
+    if (goal !== "max_click") window.ym?.(counter, "reachGoal", goal, ...params);
   }
 }

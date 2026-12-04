@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, createAccountApi, errorMessage } from "./api.ts";
 import type { Account, EmailChallenge } from "./api.ts";
+import { ArticleEditor } from "./articles.tsx";
+import type { ArticleCatalog } from "./articles.tsx";
 import { Linking } from "./linking.tsx";
 import { Permissions } from "./permissions.tsx";
 import "../styles.css";
@@ -10,6 +12,7 @@ import "./account.css";
 function Cabinet() {
   const [session, setSession] = useState<Account>();
   const [booting, setBooting] = useState(true);
+  const [articleCatalog, setArticleCatalog] = useState<ArticleCatalog>();
   const [linked, setLinked] = useState<boolean>();
   const [email, setEmail] = useState("");
   const [challenge, setChallenge] = useState<EmailChallenge>();
@@ -18,6 +21,7 @@ function Cabinet() {
   const [error, setError] = useState("");
   function reset() {
     setSession(undefined);
+    setArticleCatalog(undefined);
     setLinked(undefined);
     setChallenge(undefined);
     setCode("");
@@ -45,6 +49,15 @@ function Cabinet() {
     return () => { present = false; };
   }, [api, session]);
 
+  useEffect(() => {
+    if (!session) return;
+    let present = true;
+    api.articleDashboard<ArticleCatalog>().then(value => {
+      if (present) setArticleCatalog(value);
+    }).catch(() => { /* An account without the editor role has no article controls. */ });
+    return () => { present = false; };
+  }, [api, session]);
+
   async function perform(action: () => Promise<void>) {
     if (busy) return;
     setError("");
@@ -65,6 +78,7 @@ function Cabinet() {
           api.clear();
           reset();
         })}>Выйти</button>
+        {articleCatalog && <ArticleEditor api={api} initial={articleCatalog} />}
         <Permissions api={api} />
         {linked !== undefined && <Linking api={api} linked={linked} refreshIdentity={refreshIdentity} />}
       </>

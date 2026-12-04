@@ -22,7 +22,8 @@ export const responsiveMedia: Record<string, {width: number; height: number; src
   },
   "/media/works/family-1.webp": {
     "width": 1100,
-    "height": 1091
+    "height": 1091,
+    "srcSet": "/media/works/family-1-480.webp 480w, /media/works/family-1-760.webp 760w, /media/works/family-1.webp 1100w"
   },
   "/media/works/mother-cartoon.webp": {
     "width": 960,
@@ -38,7 +39,8 @@ export const responsiveMedia: Record<string, {width: number; height: number; src
   },
   "/media/works/vision-after.webp": {
     "width": 933,
-    "height": 1400
+    "height": 1400,
+    "srcSet": "/media/works/vision-after-480.webp 480w, /media/works/vision-after-760.webp 760w, /media/works/vision-after.webp 933w"
   },
   "/media/works/vision-before.webp": {
     "width": 522,
@@ -243,5 +245,21 @@ export const responsiveMedia: Record<string, {width: number; height: number; src
   "/media/works/animation-family-portrait-horizontal-480.webp": {
     "width": 480,
     "height": 383
+  },
+  "/media/works/family-1-480.webp": {
+    "width": 480,
+    "height": 476
+  },
+  "/media/works/family-1-760.webp": {
+    "width": 760,
+    "height": 754
+  },
+  "/media/works/vision-after-480.webp": {
+    "width": 480,
+    "height": 720
+  },
+  "/media/works/vision-after-760.webp": {
+    "width": 760,
+    "height": 1140
   }
 };

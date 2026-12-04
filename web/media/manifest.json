@@ -802,5 +802,53 @@
     "note": "Full approved source composition resized only; no crop/redraw. Collages remain collages.",
     "width": 1024,
     "height": 1536
+  },
+  {
+    "file": "/media/works/family-1-480.webp",
+    "kind": "image",
+    "source": "/media/works/family-1.webp",
+    "sourceSha256": "1167fa2cdd1c9c77034a40f9d2129f5ac28ffe5a07e1be334c2b897107aef94f",
+    "sha256": "67fa96898b725109cd9295ed471d55aa3ba05d4de7f049f35b1c053615aef984",
+    "bytes": 54378,
+    "approval": "Owner approved public use on 2026-11-26.",
+    "note": "Responsive preview of the already approved image. Same composition, no crop.",
+    "width": 480,
+    "height": 476
+  },
+  {
+    "file": "/media/works/family-1-760.webp",
+    "kind": "image",
+    "source": "/media/works/family-1.webp",
+    "sourceSha256": "1167fa2cdd1c9c77034a40f9d2129f5ac28ffe5a07e1be334c2b897107aef94f",
+    "sha256": "a51b8d754a7ee74a7d52764e4d48213bbb0edc590e67bce5a2a600a0d5571745",
+    "bytes": 109864,
+    "approval": "Owner approved public use on 2026-11-26.",
+    "note": "Responsive preview of the already approved image. Same composition, no crop.",
+    "width": 760,
+    "height": 754
+  },
+  {
+    "file": "/media/works/vision-after-480.webp",
+    "kind": "image",
+    "source": "/media/works/vision-after.webp",
+    "sourceSha256": "4c26dabdcb6e523234981754535e664154b1244af4b5f53f0ee89ea618b48d86",
+    "sha256": "c132bfe132dd7bf7ac6efc611ee3928ad268d6c722d40093be7e4c92f4116b08",
+    "bytes": 54274,
+    "approval": "Owner approved public use on 2026-11-26.",
+    "note": "Responsive preview of the already approved image. Same composition, no crop.",
+    "width": 480,
+    "height": 720
+  },
+  {
+    "file": "/media/works/vision-after-760.webp",
+    "kind": "image",
+    "source": "/media/works/vision-after.webp",
+    "sourceSha256": "4c26dabdcb6e523234981754535e664154b1244af4b5f53f0ee89ea618b48d86",
+    "sha256": "754b4889547c8a07cc9d1be72e102c5e61481f1fcda87b7d982766f1cfda3be2",
+    "bytes": 101494,
+    "approval": "Owner approved public use on 2026-11-26.",
+    "note": "Responsive preview of the already approved image. Same composition, no crop.",
+    "width": 760,
+    "height": 1140
   }
 ]

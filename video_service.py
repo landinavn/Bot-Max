@@ -1,4 +1,5 @@
 """Генерация видео PiAPI/Kling: повторы внутренних ошибок и ограниченное ожидание."""
+from safe_logging import get_logger
 
 import asyncio
 import json
@@ -12,7 +13,7 @@ import httpx
 from config import Config
 from image_service import count_people_in_photo
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 TASK_URL = "https://api.piapi.ai/api/v1/task"
 POLL_INTERVAL = 15
 REQUEST_TIMEOUT = 30
@@ -113,9 +114,10 @@ async def _request(client, method: str, url: str, key: str, **kwargs) -> dict:
         raise VideoServiceError("Таймаут HTTP-запроса PiAPI.") from None
     except httpx.RequestError:
         raise VideoServiceError("Не удалось подключиться к PiAPI.") from None
+    from commercial_recovery import active
     if not response.is_success:
-        raise VideoServiceError(f"PiAPI HTTP {response.status_code}: {_safe_detail(response.text, key)}",
-                                http_status=response.status_code)
+        detail = '' if active() else ': ' + _safe_detail(response.text, key)
+        raise VideoServiceError(f"PiAPI HTTP {response.status_code}{detail}", http_status=response.status_code)
     try:
         result = response.json()
     except ValueError:
@@ -123,11 +125,14 @@ async def _request(client, method: str, url: str, key: str, **kwargs) -> dict:
     if not isinstance(result, dict):
         raise VideoServiceError("PiAPI вернул некорректный объект ответа.")
     if result.get("code") not in (None, 200):
-        raise VideoServiceError(f"Ошибка PiAPI: {_safe_detail(result, key)}", code=result.get("code"))
+        detail = '' if active() else ': ' + _safe_detail(result, key)
+        raise VideoServiceError(f"Ошибка PiAPI{detail}", code=result.get("code"))
     return result
 
 
 async def create_video_task(image_url: str, prompt: str) -> str:
+    from legacy_media import vendor_input
+    image_url = await vendor_input(image_url, 'piapi-kling')
     """Создать платную задачу Kling; POST автоматически не повторяется."""
     if not _is_https_url(image_url):
         raise ValueError("Для PiAPI нужна HTTPS-ссылка на изображение.")
@@ -153,6 +158,9 @@ async def create_video_task(image_url: str, prompt: str) -> str:
 
 async def create_video_task_with_retry(image_url: str, prompt: str) -> str:
     """До трёх POST только после явного ответа 10000/500 без принятой задачи."""
+    from commercial_recovery import active
+    if active():
+        return await create_video_task(image_url, prompt)
     for attempt in range(3):
         try:
             return await create_video_task(image_url, prompt)

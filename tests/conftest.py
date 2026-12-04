@@ -1,6 +1,43 @@
+from inspect import signature
+from types import SimpleNamespace
+
+import aioresponses.core
+from aiohttp import StreamReader
 import pytest
 
 import database
+
+
+@pytest.fixture(scope='session', autouse=True)
+def compatible_aioresponses():
+    # Keep aioresponses' actual request matching, callbacks and response handling.
+    # aiohttp 3.14 gives ClientResponse a stream writer and flow-control protocol.
+    response = aioresponses.core.ClientResponse
+    if 'stream_writer' not in signature(response).parameters:
+        yield
+        return
+
+    class MockResponse(response):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, stream_writer=SimpleNamespace(output_size=0), **kwargs)
+
+    class MockProtocol:
+        connected = True
+        _reading_paused = False
+
+        def pause_reading(self):
+            self._reading_paused = True
+
+        def resume_reading(self, *, resume_parser=True):
+            self._reading_paused = False
+
+    def reader(loop):
+        return StreamReader(MockProtocol(), limit=2**16, loop=loop)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(aioresponses.core, 'ClientResponse', MockResponse)
+        patch.setattr(aioresponses.core, 'stream_reader_factory', reader)
+        yield
 
 
 @pytest.fixture

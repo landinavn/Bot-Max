@@ -1,0 +1,81 @@
+import { useCallback, useEffect, useState } from "react";
+import { site } from "../config.ts";
+import { errorMessage } from "./api.ts";
+import type { AccountApi, LinkOperation, LinkStart } from "./api.ts";
+import { Notice, Status } from "./panels.tsx";
+
+const statusText: Record<LinkOperation["status"], string> = {
+  pending: "Ждём подтверждения в MAX", max_confirmed: "Подтверждено в MAX",
+  completed: "MAX привязан", cancelled: "Операция отменена", expired: "Срок кода истёк",
+  conflict: "Привязка недоступна из-за конфликта",
+};
+
+export function Linking({ api, linked, refreshIdentity }: { api: AccountApi; linked: boolean; refreshIdentity: () => Promise<void> }) {
+  const fixture = import.meta.env.DEV && import.meta.env.MODE === "account-test";
+  const [operation, setOperation] = useState<LinkOperation | null>();
+  const [started, setStarted] = useState<LinkStart>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(async () => setOperation((await api.linkStatus()).operation), [api]);
+  useEffect(() => { load().catch(failure => setError(errorMessage(failure))); }, [load]);
+  useEffect(() => {
+    if (busy || operation?.status !== "pending") return;
+    const id = window.setInterval(() => load().catch(failure => setError(errorMessage(failure))), 3000);
+    return () => window.clearInterval(id);
+  }, [load, operation?.status, busy]);
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try { await action(); }
+    catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  }
+
+  const pending = operation?.status === "pending" || operation?.status === "max_confirmed";
+  const shownCode = operation?.status === "pending" && started?.operation?.operation_id === operation.operation_id ? started : undefined;
+  return <div className="account-stack">
+    <Notice>{fixture
+      ? "Тестовая привязка проходит в два шага. Согласия, работы и права остаются раздельными. Сообщения в MAX не отправляются."
+      : "Подтвердите привязку сначала в личном диалоге с ботом, затем в кабинете."}</Notice>
+    <section className="account-card account-stack">
+      <h2>{linked ? "Профиль MAX связан" : "Привязать MAX"}</h2>
+      {operation && <div aria-live="polite"><Status>{statusText[operation.status]}</Status></div>}
+      {error && <p role="alert" className="account-error">{error}</p>}
+      {!operation && !linked && <p>Запросите код после входа по email.</p>}
+      {shownCode && <div className="account-confirm">
+        <p>Откройте бота и введите команду <code>{shownCode.command}</code>, затем код отдельным сообщением.</p>
+        <output className="account-link-code">{shownCode.code}</output>
+        <p>Действует до {new Date(operation!.expires_at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}.</p>
+        <div className="account-actions">
+          <a className="button secondary" href={site.maxUrl} rel="noopener noreferrer" target="_blank">Открыть бота MAX</a>
+          {fixture && <button className="button" disabled={busy} onClick={() => run(async () => {
+            await api.fixtureMax(shownCode.code, operation!.operation_id);
+            setStarted(undefined);
+            await load();
+          })}>Подтвердить в TEST MAX</button>}
+        </div>
+      </div>}
+      {operation?.status === "pending" && !shownCode && <p>Код можно посмотреть только при выдаче. Отмените операцию, чтобы получить новый код.</p>}
+      {operation?.status === "max_confirmed" && <div className="account-confirm">
+        <p>MAX подтвердил профиль{operation.max_hint ? " " + operation.max_hint : ""}. Подтвердите привязку в кабинете.</p>
+        <button className="button" disabled={busy} onClick={() => run(async () => {
+          setOperation((await api.confirmLink(operation.operation_id)).operation);
+          await refreshIdentity();
+        })}>Подтвердить в Web</button>
+      </div>}
+      <div className="account-actions">
+        {!pending && !linked && <button className="button" disabled={busy || operation === undefined} onClick={() => run(async () => {
+          const next = await api.startLink();
+          setOperation(next.operation);
+          setStarted(next);
+        })}>Получить код привязки</button>}
+        {operation && pending && <button className="text-link" disabled={busy} onClick={() => run(async () => {
+          setOperation((await api.cancelLink(operation.operation_id)).operation);
+          setStarted(undefined);
+        })}>Отменить привязку</button>}
+        <button className="text-link" disabled={busy} onClick={() => run(load)}>Проверить состояние</button>
+      </div>
+    </section>
+  </div>;
+}

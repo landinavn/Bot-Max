@@ -1,4 +1,5 @@
 """Paid Ded Moroz entitlements; Moscow prices, signed-receipt grants and public offer."""
+from media_policy import checkout_policy
 import json
 import os
 import asyncio
@@ -21,7 +22,7 @@ PRODUCT='Персональное видеопоздравление Деда М
 FAMILY_PRODUCT='Персональное видеопоздравление Деда Мороза для нескольких детей'
 EXAMPLE=BASE_DIR/'examples/ded_moroz_preview.mp4'
 PRICE_TEXT=('🎁 Стоимость поздравления:\n'
-            'До 30 ноября — 1490 ₽.\nВ декабре — 1990 ₽.\nВсе даты — по московскому времени.')
+            '2–10 декабря — 790 ₽.\n11–30 декабря — 990 ₽.\nВсе даты — по московскому времени.')
 DESCRIPTION=('🎅 Персональное поздравление от Дедушки Мороза вашему ребёнку!\n\n'
     'Укажите имя ребёнка и несколько коротких фактов: увлечение, достижение, качество и маленькое задание на год. '
     'Дед Мороз озвучит их в поздравлении. Добавьте фотографию ребёнка — она тоже появится в видео, в новогодней рамке.\n\n'
@@ -36,10 +37,17 @@ CHECKOUT_LOCKS=WeakValueDictionary()
 def enabled():return os.getenv('DED_MOROZ_PUBLIC_ENABLED','1').strip().lower() not in ('0','false','no')
 
 
+def _december_price(day):
+    if 2<=day<=10:return 79000
+    if 11<=day<=30:return 99000
+    # Dates outside the new offer retain their existing tariff.
+    return 199000
+
+
 def price_at(timestamp=None):
     value=datetime.fromtimestamp(database._now_ts() if timestamp is None else timestamp,ZoneInfo('Europe/Moscow'))
     if value.year!=2026 or value.month not in (11,12):return None
-    if value.month==12:return 199000
+    if value.month==12:return _december_price(value.day)
     if value.day<15:return None
     return 99000 if value.day<=18 else 149000
 
@@ -47,7 +55,7 @@ def price_at(timestamp=None):
 def family_price_at(timestamp=None):
     value=datetime.fromtimestamp(database._now_ts() if timestamp is None else timestamp,ZoneInfo('Europe/Moscow'))
     if value.year!=2026 or value.month not in (11,12):return None
-    if value.month==12:return 199000
+    if value.month==12:return _december_price(value.day)
     if value.day<19:return None
     return 99000 if value.day<=22 else 149000
 
@@ -55,12 +63,13 @@ def family_price_at(timestamp=None):
 def family_price_text(timestamp=None):
     price=family_price_at(timestamp)
     if price is None:return 'Заказ семейного поздравления сейчас недоступен.'
+    value=datetime.fromtimestamp(database._now_ts() if timestamp is None else timestamp,ZoneInfo('Europe/Moscow'))
+    if value.month==12:return PRICE_TEXT
     if price==99000:
         return ('🔥 До 22 ноября 23:59 МСК — 990 ₽.\n'
-                'С 23 по 30 ноября — 1490 ₽.\nВ декабре — 1990 ₽.')
-    if price==149000:
-        return (f'🖤 До 29 ноября 23:59 МСК — {friday.discount(price)//100} ₽ вместо 1490 ₽.\n30 ноября — 1490 ₽.\nВ декабре — 1990 ₽.' if friday.active() else '🎁 До 30 ноября — 1490 ₽.\nВ декабре — 1990 ₽.')
-    return '🎁 В декабре — 1990 ₽.'
+                'С 23 по 30 ноября — 1490 ₽.\n'+PRICE_TEXT)
+    return (f'🖤 До 29 ноября 23:59 МСК — {friday.discount(price)//100} ₽ вместо 1490 ₽.\n30 ноября — 1490 ₽.\n'+PRICE_TEXT
+            if friday.active() else '🎁 До 30 ноября — 1490 ₽.\n'+PRICE_TEXT)
 
 
 def validate_field(field,value):
@@ -109,13 +118,14 @@ def validate_order(row):
     expected=FAMILY_PRODUCT if family else PRODUCT
     prefix='ded_moroz_family_' if family else 'ded_moroz_'
     n=row.get('children_count')
-    if (variant not in ('single','family') or row['amount_kopecks'] not in (99000,149000,199000)
+    if (variant not in ('single','family') or row['amount_kopecks'] not in (79000,99000,149000,199000)
         or row['credits']!=0 or row['product_name']!=expected
         or row['package_id']!=prefix+str(row['amount_kopecks']//100)
         or (family and (type(n) is not int or not 2<=n<=6)) or (not family and n is not None)):
         raise ValueError('Некорректный тариф поздравления Деда Мороза.')
 
 
+@checkout_policy('ded_moroz')
 async def checkout(user_id,*,variant='single',children_count=None):
     if isinstance(user_id,bool) or not isinstance(user_id,int) or user_id<=0:
         raise ValueError('Некорректный пользователь.')
@@ -190,12 +200,17 @@ async def claim(user_id,admin=None,*,payment_key=None):
     return row if row and await allowed(row,admin) else None
 
 
-async def mark_paid(key,payment_id):
-    async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
+async def mark_paid(key,payment_id, *, database_path=None, check_order=None, payment_permit=None):
+    async with aiosqlite.connect(database_path if database_path is not None else database.DATABASE_PATH,timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE');db.row_factory=aiosqlite.Row
         async with db.execute('SELECT * FROM ded_moroz_payments WHERE order_id=?',(key,)) as cur:row=await cur.fetchone()
         if not row:raise ValueError('Заказ Деда Мороза не найден.')
         row=dict(row);validate_order(row)
+        from payment_receipts.guard import authorize_max
+
+        await authorize_max(db, 'ded_moroz', row, payment_id, payment_permit)
+        if check_order is not None:
+            await check_order(db, row)
         if row['status']=='paid':
             if row['provider_payment_id']!=payment_id:raise ValueError('Другой платёж для оплаченного заказа.')
             return False
@@ -239,7 +254,7 @@ async def offer(event,*,admin=None):
             buttons.row(CallbackButton(text='Продолжить · '+row['id'][:8]+' · '+row['status'],payload='dm_open:'+row['id']))
     buttons.row(CallbackButton(text='🎬 Мои готовые поздравления',payload='dm_last'))
     buttons.row(CallbackButton(text='⬅️ Назад',payload='back_to_main'))
-    await tell(event,(DESCRIPTION.replace(PRICE_TEXT,f'🖤 До 29 ноября 23:59 МСК — {friday.discount(149000)//100} ₽ вместо 1490 ₽.\n30 ноября — 1490 ₽. В декабре — 1990 ₽.') if friday.active() else DESCRIPTION),attachments=[buttons.as_markup()])
+    await tell(event,(DESCRIPTION.replace(PRICE_TEXT,f'🖤 До 29 ноября 23:59 МСК — {friday.discount(149000)//100} ₽ вместо 1490 ₽.\n30 ноября — 1490 ₽.\n'+PRICE_TEXT) if friday.active() else DESCRIPTION),attachments=[buttons.as_markup()])
 
 
 async def start(event,context,admin,payments,*,new=False):

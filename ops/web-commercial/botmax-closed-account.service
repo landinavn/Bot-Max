@@ -1,0 +1,26 @@
+[Unit]
+Description=Bot-Max closed Web account
+After=network.target
+
+[Service]
+Type=exec
+User=botmax-web-closed
+Group=botmax-web-closed
+WorkingDirectory=/opt/botmax-web-closed/current
+EnvironmentFile=/etc/botmax-web-closed/account.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/botmax-web-closed/venv/bin/python -m uvicorn web_api.closed_runtime:closed_app --factory --host 127.0.0.1 --port 4190 --workers 1 --no-access-log --no-proxy-headers
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/botmax-web-closed
+LimitNOFILE=1024
+TasksMax=32
+MemoryMax=170M
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

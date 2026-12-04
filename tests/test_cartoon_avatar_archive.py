@@ -41,9 +41,9 @@ async def test_restore_keeps_reviewed_words_and_never_generates_picture_or_music
     image=AsyncMock();music=AsyncMock();writer=AsyncMock()
     upload=AsyncMock(return_value=AttachmentUpload(type='image',payload={'token':'restored'}))
     monkeypatch.setattr(handlers,'upload_image_for_max',upload)
-    music.return_value='restored-image-song-job'
+    music.side_effect = ['restored-warm-job', 'restored-cheerful-job']
     router=handlers.create_router(admin_user_id=456,avatar_generator=image,song_generator=music,lyric_writer=writer,
-        song_waiter=AsyncMock(return_value={'data':{'musics':[{'audioUrl':'https://cdn.example/song.mp3'}]}}))
+        song_waiter=AsyncMock(side_effect=lambda job: {'data': {'musics': [{'audioUrl': f'https://cdn.example/{job}.mp3'}]}}))
     ctx=await ready_context()
     await ctx.update_data(cartoon_flow='mother',cartoon_theme='theme_mother',
         song_review_approved=True,song_review_lyrics=WORDS,song_review_details='Ольга; спасибо',
@@ -67,9 +67,16 @@ async def test_restore_keeps_reviewed_words_and_never_generates_picture_or_music
     monkeypatch.setattr(handlers,'create_audio_preview',AsyncMock(return_value='https://cdn.example/preview.mp3'))
     monkeypatch.setattr(handlers,'upload_audio_for_max',AsyncMock(return_value=AttachmentUpload(type='audio',payload={'token':'audio'})))
     await dispatch_callback(router,callback_event('avatar_ok_1'),ctx)
-    image.assert_not_awaited();writer.assert_not_awaited();music.assert_awaited_once()
-    assert music.await_args.args[0]==WORDS
-    assert (await ctx.get_data())['chosen_avatar']==URL
+    image.assert_not_awaited()
+    writer.assert_not_awaited()
+    assert music.await_count == 2
+    warm, cheerful = [call.args for call in music.await_args_list]
+    assert warm[0] == cheerful[0] == WORDS
+    assert 'relaxed flowing' in warm[1] and 'slightly more cheerful' in cheerful[1]
+    await dispatch_callback(router, callback_event('avatar_ok_1'), ctx)
+    assert music.await_count == 2
+    saved = await ctx.get_data()
+    assert saved['song_1_url'] != saved['song_2_url'] and saved['chosen_avatar'] == URL
 
 
 async def test_public_user_cannot_restore_or_import_an_admin_image(credit_db,monkeypatch):

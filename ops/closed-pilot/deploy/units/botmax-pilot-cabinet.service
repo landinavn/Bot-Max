@@ -1,0 +1,25 @@
+[Unit]
+Description=Bot-Max synthetic pilot cabinet
+Requires=botmax-pilot-netns.service
+After=botmax-pilot-netns.service
+PartOf=botmax-pilot.target
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/botmax-pilot/app
+NetworkNamespacePath=/run/netns/botmax-pilot
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+Environment=MAX_BOT_TOKEN=synthetic-test-token AWS_EC2_METADATA_DISABLED=true
+User=botmax-pilot-web
+Group=botmax-pilot-ipc
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/srv/botmax-pilot /run/botmax-pilot
+ReadWritePaths=/var/lib/botmax-pilot-cabinet
+ExecStart=/bin/sh /opt/botmax-pilot/app/ops/closed-pilot/run-cabinet.sh /opt/botmax-pilot/venv/bin/python /var/lib/botmax-pilot-cabinet/data /var/lib/botmax-pilot-cabinet/witness

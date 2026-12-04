@@ -1,4 +1,7 @@
 """Durable prepaid photo-animation jobs. A saved Kling task is never recreated on retry."""
+from safe_logging import get_logger
+from private_media import download_button
+from private_media import order_scope
 import asyncio
 import logging
 import time
@@ -11,10 +14,11 @@ from audio_orders import SUPPORT_URL
 from database import (animation_work_items, get_animation_order, update_animation_order,
     get_animation_job, claim_animation_job, update_animation_job)
 from media_service import upload_video_for_max
+from media_retention import observe_delivery
 from video_service import (generate_video_from_avatar, PHOTO_ANIMATION_PROMPT,
                            VideoTaskFailed, _is_https_url, poll_video_task)
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class PaidAnimationWorker:
@@ -36,6 +40,7 @@ class PaidAnimationWorker:
         if sent is None: raise RuntimeError('MAX не подтвердил запрос фото.')
         await update_animation_order(order_id,notified=1)
 
+    @order_scope('get_animation_job')
     async def process(self,job_id):
         if not await claim_animation_job(job_id): return
         job=await get_animation_job(job_id)
@@ -57,12 +62,31 @@ class PaidAnimationWorker:
                 if not _is_https_url(result):
                     raise ValueError('Kling не вернул HTTPS-ссылку на видео.')
                 await asyncio.shield(update_animation_job(job_id,video_url=result,status='ready'))
+            from commercial_recovery import active
+            if active():
+                import httpx
+                from media_service import archive_video
+                try:
+                    saved = await archive_video(result)
+                except httpx.HTTPStatusError as error:
+                    current = await get_animation_job(job_id)
+                    if error.response.status_code not in (403, 404) or not current['task_id']:
+                        raise
+                    result = await self.poller(current['task_id'])
+                    if not _is_https_url(result):
+                        raise ValueError('Kling не вернул новую ссылку на готовый результат.')
+                    await asyncio.shield(update_animation_job(job_id,video_url=result,status='ready'))
+                    saved = await archive_video(result)
+                if saved != result:
+                    result = saved
+                    await asyncio.shield(update_animation_job(job_id,video_url=result,status='ready'))
             video=await self.uploader(self.bot,result)
-            keyboard=completed_keyboard(InlineKeyboardBuilder().row(LinkButton(text='⬇️ Скачать видео',url=result)).row(
+            keyboard=completed_keyboard(InlineKeyboardBuilder().row(download_button(text='⬇️ Скачать видео',url=result)).row(
                 CallbackButton(text='📷 Ещё фотография',payload='animation_resume:'+job['order_id'])))
             sent=await self.bot.send_message(user_id=job['user_id'],text='✨ Ваша оживлённая фотография готова! Видео — 5 секунд.',
                                              attachments=[video,keyboard])
             if sent is None: raise RuntimeError('MAX не подтвердил отправку видео.')
+            await observe_delivery('animation', job_id, job['user_id'], sent, video, inputs=(job['image_url'],), outputs=(result,))
             await update_animation_job(job_id,status='delivered',error=None)
         except asyncio.CancelledError:
             raise

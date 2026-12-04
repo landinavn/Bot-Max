@@ -1,4 +1,5 @@
 """New welcome, ad attribution, and campaign navigation without external requests."""
+from security_log_checks import assert_event
 from unittest.mock import AsyncMock
 import asyncio
 
@@ -16,6 +17,7 @@ EXPECTED_BUTTONS = [
     ('🔮 Карты желаний','cat_vision'), ('🎁 Открытки','cat_cards'),
     ('🎵 Музыкальная открытка','cat_video'), ('🎬 Мульт-открытка','cat_cartoon'),
     ('✨ Оживление фотографий','cat_animate'), ('🎅 Поздравление Деда Мороза','cat_ded_moroz'),
+    ('🎅 Поздравление для нескольких детей','cat_ded_moroz_family'),
     ('👑 Ручная работа','custom_order'), ('🎵 Аудиопесни','cat_audio'),
     ('📸 Нейрофотосессии','cat_photo'),
 ]
@@ -69,7 +71,7 @@ async def test_welcome_failure_keeps_menu_and_credit(credit_db,welcome_image,fai
     greetings=[c for c in e.message.answer.await_args_list if c.kwargs.get('text')==handlers.WELCOME_TEXT]
     assert len(greetings)==1 and len(greetings[0].kwargs['attachments'])==1
     assert (await credit_db.get_user(456))['balance']==1
-    assert 'NY_card.png' in caplog.text
+    assert_event(caplog,'handlers',stage='send_welcome_message')
 
 
 async def test_promo_click_count_and_legacy_navigation_do_not_duplicate_trial(credit_db,welcome_image):
@@ -157,8 +159,9 @@ async def test_stats_shows_eight_labels_and_clicks(credit_db):
     await credit_db.increment_counter('click_ded_moroz',user_id=101)
     e=message_event('/stats')
     await call_handler(create_router(admin_user_id=456),'stats',e)
-    text='\n'.join(c.args[0] for c in e.message.answer.await_args_list)
+    messages = [call.args[0] for call in e.message.answer.await_args_list]
+    assert all(0 < len(message) < 4000 for message in messages)
+    text = '\n'.join(messages)
     assert '🔥 Клики по кнопке акции 11.11: 1' in text
     assert '📍 Рекламные метки:' in text and '- Дед Мороз: 1' in text
     for label in handlers.AD_SOURCE_LABELS.values():assert '- '+label+': 1' in text
-    assert len(text)<4000

@@ -3,6 +3,9 @@
 Протокол: https://github.com/PRODAMUS/integration-expert/tree/main/
 prodamus-integration-expert/references (payform-protocol.md, hmac.md).
 """
+from safe_logging import get_logger
+from emergency_hold import require_operations_open
+from media_policy import invoice_guard,guard_invoice_order
 
 import hashlib
 import hmac
@@ -22,13 +25,9 @@ from config import Config
 from database import AUDIO_TARIFFS, valid_audio_tariff, photo_tariff_value, repeat_order_value, validate_repeat_invoice, get_photo_order, set_photo_payment_link, PHOTO_TARIFFS, get_cartoon_order, update_cartoon_order, CARTOON_TARIFFS, cartoon_tariff_value, get_musical_order, update_musical_order, MUSICAL_TARIFFS, create_payment_order, get_payment_order, create_audio_order, get_audio_order, update_audio_order, SONG_PROMO_PRODUCT
 from database import get_animation_order, update_animation_order, ANIMATION_TARIFFS
 
-PACKAGES = {
-    1: (9900, "1 генерация (Открытка)"),
-    3: (19900, "3 генерации"),
-    5: (29900, "5 генераций"),
-    15: (79900, "15 генераций"),
-}
-logger = logging.getLogger(__name__)
+from generation_packages import PACKAGES
+
+logger = get_logger(__name__)
 
 SIGN_FIELDS = {"signature", "sign", "_payform_sign"}
 
@@ -161,6 +160,132 @@ def _kopecks(value) -> int:
         raise ValueError("Некорректная сумма.") from exc
 
 
+def validate_saved_payment(data: dict, order: dict, form_host: str) -> None:
+    """Validate the payment against an already resolved MAX order."""
+    order_id = order["order_id"]
+    if str(data.get("currency", "rub")).lower() != "rub":
+        raise ValueError("Валюта не соответствует заказу.")
+    if _kopecks(data.get("sum", data.get("amount"))) != order["amount_kopecks"]:
+        raise ValueError("Сумма не соответствует заказу.")
+    if "domain" in data:
+        incoming_domain = str(data["domain"]).removeprefix("https://").rstrip("/").lower()
+        if incoming_domain != form_host:
+            raise ValueError("Платёжная форма не соответствует заказу.")
+    products = data.get("products")
+    if not isinstance(products, list) or len(products) != 1 or not isinstance(products[0], dict):
+        raise ValueError("Некорректный состав заказа.")
+    product = products[0]
+    if (
+        unescape(str(product.get("name", ""))) != order["product_name"]
+        or _kopecks(product.get("price")) != order["amount_kopecks"]
+        or str(product.get("quantity")) not in ("1", "1.0", "1.00")
+    ):
+        raise ValueError("Товар не соответствует заказу.")
+    if "_param_user_id" in data and str(data["_param_user_id"]) != str(order["user_id"]):
+        raise ValueError("Пользователь не соответствует заказу.")
+    if "_param_credits" in data and str(data["_param_credits"]) != str(order["credits"]):
+        raise ValueError("Пакет не соответствует заказу.")
+    package_id = order["package_id"] or f"package_{order['credits']}"
+    if "_param_package_id" in data and data["_param_package_id"] != package_id:
+        raise ValueError("Идентификатор пакета не соответствует заказу.")
+    if "customer_extra" in data:
+        _validate_customer_metadata(data, order, package_id)
+    # Сумма уже сверена с сохранённым заказом выше: смена прайса не должна
+    # блокировать оплату ссылки, выданной до изменения цены.
+    checked = friday.base_order(order)
+    checked.pop('sale_campaign', None)
+    if checked.get('order_type') == 'ded_moroz':
+        from ded_moroz_sales import validate_order
+        validate_order(checked)
+    elif checked.get('order_type') == 'animation':
+        if (checked['is_admin'] or ANIMATION_TARIFFS.get(checked['tariff']) !=
+                (checked['amount_kopecks'], checked['quantity'], checked['product_name'])):
+            raise ValueError('Неизвестный тариф оживления фото.')
+    elif checked.get('order_type') == 'audio':
+        expected_package = 'audio_gift_first' if checked['amount_kopecks']==39200 else 'audio_'+checked['audio_format']
+        if not valid_audio_tariff(checked) or checked['package_id']!=expected_package:
+            raise ValueError('Неизвестный аудиотариф.')
+    elif checked.get('order_type') == 'photo':
+        if repeat_order_value(checked,'photo',photo_tariff_value(checked)) != (checked['amount_kopecks'], checked['product_name']):
+            raise ValueError('Неизвестный фототариф.')
+    elif checked.get('order_type') == 'cartoon':
+        # Сумма уже сверена с сохранённым заказом: ранее выданные счета
+        # остаются действительными после изменения прайса.
+        tariff = cartoon_tariff_value(checked)
+        # Сохраняем совместимость с уже выданными счетами короткого формата.
+        names = {tariff[1]} if tariff else set()
+        if checked['tariff'] == 'short':
+            names.add('Мульт-открытка (10-15 сек)')
+        if checked.get('promo_token'):
+            if repeat_order_value(checked,'cartoon',tariff)!=(checked['amount_kopecks'],checked['product_name']):
+                raise ValueError('Некорректная скидка мульт-тарифа.')
+        elif checked['product_name'] not in names or order_id.startswith('promo_'):
+            raise ValueError('Неизвестный мульт-тариф.')
+    elif checked.get('order_type') == 'musical':
+        if repeat_order_value(checked,'music_card',MUSICAL_TARIFFS.get(checked['tariff'])) != (checked['amount_kopecks'], checked['product_name']):
+            raise ValueError('Неизвестный музыкальный тариф.')
+    elif (checked.get('package_id') or '').startswith('promo1111_'):
+        from promo1111 import validate_order
+        validate_order(checked)
+    elif (checked["credits"] not in PACKAGES or PACKAGES[checked["credits"]][1] != checked["product_name"]
+          or (order.get("sale_campaign") and checked["amount_kopecks"] != PACKAGES[checked["credits"]][0])):
+        raise ValueError("Неизвестный пакет.")
+
+
+def signed_link_fields(data: dict, secret: str) -> dict:
+    """Sign do=link fields for either channel using the existing Payform algorithm."""
+    return {**data, 'sign': sign_link_payload(data, secret)}
+
+
+async def request_payform_link(endpoint, data, transport, *, allowed_host=None) -> str:
+    """Encode a signed Payform link request and decode the transport response."""
+    query = urlencode(flatten_fields(data), quote_via=quote)
+    status, body = await transport(URL(endpoint + '?' + query, encoded=True))
+    if status != 200:
+        raise RuntimeError("Prodamus не подтвердил создание платёжной ссылки.")
+    if not isinstance(body, str) or (allowed_host is not None and len(body) > 4096):
+        raise ValueError("Prodamus не вернул платёжную ссылку.")
+    body = body.strip()
+    if body.startswith('{'):
+        result = json.loads(body, object_pairs_hook=_unique_link_fields if allowed_host else None)
+        if not isinstance(result, dict):
+            raise ValueError("Prodamus не вернул платёжную ссылку.")
+        if allowed_host and 'link' in result and 'payment_link' in result and result['link'] != result['payment_link']:
+            raise ValueError('Conflicting Payform response links')
+        body = result.get('payment_link') or result.get('link')
+    if not isinstance(body, str):
+        raise ValueError("Prodamus не вернул платёжную ссылку.")
+    link = body.strip()
+    return checked_payform_link(link, allowed_host) if allowed_host is not None else _https_url(link)
+
+
+def checked_payform_link(link: str, allowed_host: str) -> str:
+    if re.search(r'[\x00-\x20\x7f\\#]', link):
+        raise ValueError('Invalid Payform link characters')
+    parsed = urlsplit(_https_url(link))
+    if parsed.netloc != allowed_host or not parsed.path.startswith('/'):
+        raise ValueError('Unexpected Payform link origin')
+    return link
+
+
+def _unique_link_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate Payform response field')
+        result[key] = value
+    return result
+
+
+async def _max_link_transport(url):
+    # Keep the established MAX redirect policy and timeout. No second link request is sent on failure.
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=30), trust_env=True,
+    ) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            return response.status, await response.text() if response.status == 200 else None
+
+
 class ProdamusPayments:
     def __init__(self, config: Config):
         if not config.prodamus_domain or not config.prodamus_secret_key:
@@ -186,6 +311,7 @@ class ProdamusPayments:
         self.bot_link = config.bot_link
         self.config = config
 
+    @invoice_guard
     async def create_payment_link(self, user_id: int, credits: int | None = None, *, promo: bool = False,
                                   order_id: str | None = None, amount: int | None = None,
                                   description: str | None = None) -> str:
@@ -230,11 +356,18 @@ class ProdamusPayments:
             "urlReturn": self.return_url, "urlSuccess": self.return_url,
             "urlNotification": self.webhook_url, "payments_limit": "1",
         }
-        data["sign"] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         # Заказ должен существовать ДО передачи ссылки покупателю.
         return await self._request_payment_link(data)
 
     async def create_promo1111_payment_link(self,user_id,code):
+        require_operations_open()
+        from service_recovery import require_invoice
+        require_invoice('promo1111')
+        from commercial_recovery import require, require_credits
+        require_credits()
+        if code == '799':
+            require('animation')
         from promo1111 import create_order, save_link, open_now, EXPIRED
         order=await create_order(user_id,code)
         if order['payment_link']:
@@ -246,7 +379,7 @@ class ProdamusPayments:
             _param_user_id=str(user_id),_param_credits=str(order['credits']),_param_package_id=package,
             urlReturn=self.return_url,urlSuccess=self.return_url,urlNotification=self.webhook_url,
             payments_limit='1',link_expired='2026-11-12 00:00')
-        data['sign']=sign_link_payload(data,self.secret)
+        data = signed_link_fields(data, self.secret)
         link=await self._request_payment_link(data)
         if not open_now():
             raise ValueError(EXPIRED)
@@ -254,23 +387,14 @@ class ProdamusPayments:
         return link
 
     async def _request_payment_link(self, data: dict) -> str:
-        query = urlencode(flatten_fields(data), quote_via=quote)
-        # Не повторяем запрос автоматически: Prodamus мог создать ссылку до таймаута.
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=30), trust_env=True,
-        ) as session:
-            async with session.get(
-                URL(self.domain + "?" + query, encoded=True), allow_redirects=True,
-            ) as response:
-                if response.status != 200:
-                    raise RuntimeError("Prodamus не подтвердил создание платёжной ссылки.")
-                body = (await response.text()).strip()
-        if body.startswith("{"):
-            result = json.loads(body)
-            body = result.get("payment_link") or result.get("link")
-        if not isinstance(body, str):
-            raise ValueError("Prodamus не вернул платёжную ссылку.")
-        link = _https_url(body.strip())
+        require_operations_open()
+        from service_recovery import require_invoice
+        user = int(data['_param_user_id']) if data.get('_param_user_id') else None
+        require_invoice('credit_transport', data.get('order_id'), user)
+        from commercial_recovery import require_invoice as require_commercial_invoice
+        require_commercial_invoice(data.get('order_id'))
+        await guard_invoice_order(data.get('order_id'), user)
+        link = await request_payform_link(self.domain, data, _max_link_transport)
         product = data['products'][0]
         description = product['name']
         amount = format(Decimal(product['price']).normalize(), 'f')
@@ -278,6 +402,7 @@ class ProdamusPayments:
         logger.info(f"Создан счет: {description}, сумма: {amount} ₽, order_id: {order_id}")
         return link
 
+    @invoice_guard
     async def create_audio_payment_link(
         self, user_id: int, audio_format: str, scenario: str, details: str, style: str | None,
         prompt: str, tags: str, title: str, *, order_id: str,
@@ -306,7 +431,7 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_audio_order(order_id, payment_link=link)
         return link
@@ -326,7 +451,7 @@ class ProdamusPayments:
             '_param_user_id': str(user_id), '_param_credits': '0', '_param_package_id': order['package_id'],
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1'}
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_animation_order(order_id, payment_link=link)
         return link
@@ -352,7 +477,7 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await set_photo_payment_link(order_id, link)
         return link
@@ -377,11 +502,12 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_cartoon_order(order_id, payment_link=link)
         return link
 
+    @invoice_guard
     async def create_musical_payment_link(self, *, order_id: str, amount: int, description: str) -> str:
         order = await get_musical_order(order_id)
         if isinstance(amount,bool) or not isinstance(amount,int) or not order or order['status'] != 'pending' or order['amount_kopecks'] != amount * 100 or order['product_name'] != description:
@@ -399,7 +525,7 @@ class ProdamusPayments:
             'urlReturn': self.return_url, 'urlSuccess': self.return_url, 'urlNotification': self.webhook_url,
             'payments_limit': '1',
         }
-        data['sign'] = sign_link_payload(data, self.secret)
+        data = signed_link_fields(data, self.secret)
         link = await self._request_payment_link(data)
         await update_musical_order(order_id, payment_link=link)
         return link
@@ -417,7 +543,7 @@ class ProdamusPayments:
             '_param_user_id':str(user_id),'_param_credits':'0','_param_package_id':row['package_id'],
             'customer_extra':json.dumps({'user_id':user_id,'credits':0,'package_id':row['package_id']},ensure_ascii=False),
             'urlReturn':back,'urlSuccess':back,'urlNotification':self.webhook_url,'payments_limit':'1'}
-        data['sign']=sign_link_payload(data,self.secret)
+        data = signed_link_fields(data, self.secret)
         link=await self._request_payment_link(data)
         await set_link(order_id,link);return link
 
@@ -441,72 +567,6 @@ class ProdamusPayments:
         if len(orders) != 1:
             raise ValueError("Заказ не найден или его тип неоднозначен.")
         order = orders[0]
-        if str(data.get("currency", "rub")).lower() != "rub":
-            raise ValueError("Валюта не соответствует заказу.")
-        if _kopecks(data.get("sum", data.get("amount"))) != order["amount_kopecks"]:
-            raise ValueError("Сумма не соответствует заказу.")
-        if "domain" in data:
-            incoming_domain = str(data["domain"]).removeprefix("https://").rstrip("/").lower()
-            if incoming_domain != urlsplit(self.domain).hostname:
-                raise ValueError("Платёжная форма не соответствует заказу.")
-        products = data.get("products")
-        if not isinstance(products, list) or len(products) != 1 or not isinstance(products[0], dict):
-            raise ValueError("Некорректный состав заказа.")
-        product = products[0]
-        if (
-            unescape(str(product.get("name", ""))) != order["product_name"]
-            or _kopecks(product.get("price")) != order["amount_kopecks"]
-            or str(product.get("quantity")) not in ("1", "1.0", "1.00")
-        ):
-            raise ValueError("Товар не соответствует заказу.")
-        if "_param_user_id" in data and str(data["_param_user_id"]) != str(order["user_id"]):
-            raise ValueError("Пользователь не соответствует заказу.")
-        if "_param_credits" in data and str(data["_param_credits"]) != str(order["credits"]):
-            raise ValueError("Пакет не соответствует заказу.")
-        package_id = order["package_id"] or f"package_{order['credits']}"
-        if "_param_package_id" in data and data["_param_package_id"] != package_id:
-            raise ValueError("Идентификатор пакета не соответствует заказу.")
-        if "customer_extra" in data:
-            _validate_customer_metadata(data, order, package_id)
-        # Сумма уже сверена с сохранённым заказом выше: смена прайса не должна
-        # блокировать оплату ссылки, выданной до изменения цены.
-        checked = friday.base_order(order)
-        checked.pop('sale_campaign', None)
-        if checked.get('order_type') == 'ded_moroz':
-            from ded_moroz_sales import validate_order
-            validate_order(checked)
-        elif checked.get('order_type') == 'animation':
-            if (checked['is_admin'] or ANIMATION_TARIFFS.get(checked['tariff']) !=
-                    (checked['amount_kopecks'], checked['quantity'], checked['product_name'])):
-                raise ValueError('Неизвестный тариф оживления фото.')
-        elif checked.get('order_type') == 'audio':
-            expected_package = 'audio_gift_first' if checked['amount_kopecks']==39200 else 'audio_'+checked['audio_format']
-            if not valid_audio_tariff(checked) or checked['package_id']!=expected_package:
-                raise ValueError('Неизвестный аудиотариф.')
-        elif checked.get('order_type') == 'photo':
-            if repeat_order_value(checked,'photo',photo_tariff_value(checked)) != (checked['amount_kopecks'], checked['product_name']):
-                raise ValueError('Неизвестный фототариф.')
-        elif checked.get('order_type') == 'cartoon':
-            # Сумма уже сверена с сохранённым заказом: ранее выданные счета
-            # остаются действительными после изменения прайса.
-            tariff = cartoon_tariff_value(checked)
-            # Сохраняем совместимость с уже выданными счетами короткого формата.
-            names = {tariff[1]} if tariff else set()
-            if checked['tariff'] == 'short':
-                names.add('Мульт-открытка (10-15 сек)')
-            if checked.get('promo_token'):
-                if repeat_order_value(checked,'cartoon',tariff)!=(checked['amount_kopecks'],checked['product_name']):
-                    raise ValueError('Некорректная скидка мульт-тарифа.')
-            elif checked['product_name'] not in names or order_id.startswith('promo_'):
-                raise ValueError('Неизвестный мульт-тариф.')
-        elif checked.get('order_type') == 'musical':
-            if repeat_order_value(checked,'music_card',MUSICAL_TARIFFS.get(checked['tariff'])) != (checked['amount_kopecks'], checked['product_name']):
-                raise ValueError('Неизвестный музыкальный тариф.')
-        elif (checked.get('package_id') or '').startswith('promo1111_'):
-            from promo1111 import validate_order
-            validate_order(checked)
-        elif (checked["credits"] not in PACKAGES or PACKAGES[checked["credits"]][1] != checked["product_name"]
-              or (order.get("sale_campaign") and checked["amount_kopecks"] != PACKAGES[checked["credits"]][0])):
-            raise ValueError("Неизвестный пакет.")
+        validate_saved_payment(data, order, urlsplit(self.domain).hostname)
         return order, payment_id
 

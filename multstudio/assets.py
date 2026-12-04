@@ -1,4 +1,6 @@
 """Retained originals, immutable outputs and content hashes; no temporary-only results."""
+from media_policy import private_enabled
+from safe_logging import get_logger
 import asyncio
 import hashlib
 import ipaddress
@@ -14,7 +16,7 @@ from uuid import uuid4
 import httpx
 
 from . import repository as repo
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def https_url(value):
@@ -63,6 +65,10 @@ class Assets:
         return result.hexdigest()
 
     def commit_file(self, temporary, destination, checksum):
+        from media_lifecycle_runtime import configured, local_identity, register, require_readable
+
+        reference = 'studio-local:' + destination.relative_to(self.root).as_posix()
+        require_readable(reference)
         try:
             os.link(temporary,destination)  # Atomic create, never overwrite a previous version.
         except FileExistsError:
@@ -70,16 +76,29 @@ class Assets:
                 raise ValueError('Файл этого задания уже существует с другим содержимым. Перегенерация требует нового задания.')
         finally:
             temporary.unlink(missing_ok=True)
+        if configured():
+            from private_media import current_access, MediaAccessDenied
+
+            try:
+                actor = current_access()
+            except MediaAccessDenied:
+                return  # Offline/service assets without a trusted owner stay out of automatic cleanup.
+            if actor.owner:
+                register(reference, 'local', destination.relative_to(self.root).as_posix(),
+                         local_identity(destination.stat(), checksum), actor.owner.identifier)
 
     async def write(self, data, suffix, *, job_id=None, name=None):
         relative = self.filename(suffix,job_id,name)
         path = self.path(relative)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700 if private_enabled(self.config) else 0o777)
         temporary=path.with_name('.part-'+uuid4().hex)
         checksum=hashlib.sha256(data).hexdigest()
         def save():
             try:
-                temporary.write_bytes(data)
+                if private_enabled(self.config):
+                    fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                    with os.fdopen(fd,'wb') as output: output.write(data)
+                else: temporary.write_bytes(data)
                 self.commit_file(temporary,path,checksum)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -87,11 +106,35 @@ class Assets:
         return relative,checksum
 
     async def download(self, url, suffix, limit=200*1024*1024, *, job_id=None, name=None, accept=None):
+        from private_media import is_private, read_bytes
+        if is_private(url):
+            from private_media import stream_to_path
+            relative=self.filename(suffix,job_id,name)
+            path=self.path(relative)
+            path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+            temporary=path.with_name('.private-'+uuid4().hex)
+            await stream_to_path(url,temporary,limit=limit)
+            checksum=await asyncio.to_thread(self.checksum,temporary)
+            await asyncio.to_thread(self.commit_file,temporary,path,checksum)
+            return relative,checksum
+        from legacy_media import is_bucket_url, stream
+        if is_bucket_url(url):
+            relative = self.filename(suffix, job_id, name)
+            path = self.path(relative)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = path.with_name('.legacy-' + uuid4().hex)
+            try:
+                await stream(url, temporary, limit=limit, kind='image' if accept and accept.startswith('image/') else None)
+                checksum = await asyncio.to_thread(self.checksum, temporary)
+                await asyncio.to_thread(self.commit_file, temporary, path, checksum)
+                return relative, checksum
+            finally:
+                temporary.unlink(missing_ok=True)
         await public_url(url)
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700 if private_enabled(self.config) else 0o777)
         relative = self.filename(suffix,job_id,name)
         path = self.path(relative)
-        path.parent.mkdir(parents=True,exist_ok=True)
+        path.parent.mkdir(parents=True,exist_ok=True,mode=0o700 if private_enabled(self.config) else 0o777)
         temporary=path.with_name('.download-'+uuid4().hex)
         total, checksum = 0, hashlib.sha256()
         try:
@@ -103,6 +146,7 @@ class Assets:
                                     job_id,response.status_code,response.headers.get('content-type','')[:100],
                                     response.headers.get('content-length','')[:40])
                     with temporary.open('xb') as output:
+                        if private_enabled(self.config): os.fchmod(output.fileno(),0o600)
                         async for chunk in response.aiter_bytes():
                             total += len(chunk)
                             if total > limit:
@@ -124,15 +168,41 @@ class Assets:
         from urllib.parse import quote
         import mimetypes
         path = self.path(relative)
+        from media_lifecycle_runtime import configured, register, local_identity, require_readable
+
+        reference = 'studio-local:' + path.relative_to(self.root).as_posix()
+        require_readable(reference)
+        if configured():
+            from private_media import current_access
+
+            actor = current_access()
+            if actor.owner:
+                def register_file():
+                    register(reference, 'local', relative, local_identity(path.stat(), self.checksum(path)),
+                             actor.owner.identifier)
+                await asyncio.to_thread(register_file)
         config = self.config
-        if not config.storage_bucket or not config.storage_public_base_url:
+        from private_media import generation_policy
+        generation_policy(config)
+        if private_enabled(config):
+            from private_media import store_path,transfer_slot
+            mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+            async with transfer_slot():return await asyncio.to_thread(store_path,config,path,mime,purpose='studio-output')
+        from legacy_media import active, locator
+        if not config.storage_bucket or (not active() and not config.storage_public_base_url):
             raise ValueError('Настройте существующее Object Storage для файлов студии.')
         key = self.object_key(relative)
         image_url = self.canonical_image_url(key) if path.suffix.lower() in ('.png','.jpg','.jpeg','.webp') else None
         def upload():
-            client = _storage_client(config)
+            from contextlib import closing
+            from legacy_media import active, put_owned
             content_type=mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
-            if image_url:
+            client = _storage_client(config)
+            if active():
+                with closing(client), path.open('rb') as source:
+                    put_owned(client, config, key, body=source, mime=content_type, size=path.stat().st_size,
+                              checksum=self.checksum(path))
+            elif image_url:
                 client.put_object(Bucket=config.storage_bucket,Key=key,Body=path.read_bytes(),ContentType=content_type)
             else:
                 with path.open('rb') as source:
@@ -140,10 +210,15 @@ class Assets:
         await asyncio.to_thread(upload)
         if image_url:
             return image_url
+        if active():
+            return locator(config, key)
         return config.storage_public_base_url.rstrip('/') + '/' + quote(key, safe='/')
 
     def object_key(self, relative):
         relative=self.path(relative).relative_to(self.root).as_posix()
+        from legacy_media import active
+        if active():
+            return 'studio/recovery/' + relative
         if re.match(r'^[a-f0-9]{32}/',relative):
             return 'studio/'+relative
         return relative if relative.startswith('studio/') else 'multstudio/'+relative
@@ -157,6 +232,8 @@ class Assets:
         return 'https://storage.yandexcloud.net/'+quote(bucket,safe='')+'/'+quote(key,safe='/')
 
     def public_image_url(self, url):
+        from private_media import is_private
+        if is_private(url): return True  # Read still requires owner/order authorization.
         if not isinstance(url,str): return False
         parsed=urlsplit(url)
         prefix=self.canonical_image_url('')
@@ -270,15 +347,24 @@ class Assets:
             asset=await self.recover_image(asset)
         metadata=json.loads(asset.get('metadata') or '{}')
         key=self.object_key(asset['path'])
-        verified=not image or (metadata.get('published_key')==key and metadata.get('published_sha256')==asset['sha256']
-                              and asset.get('public_url')==self.canonical_image_url(key))
+        from private_media import is_private
+        private = is_private(asset.get('public_url'))
+        from legacy_media import active
+        if active() and not private:
+            verified = metadata.get('published_key') == key and metadata.get('published_sha256') == asset['sha256']
+        else:
+            verified=private or not image or (metadata.get('published_key')==key and metadata.get('published_sha256')==asset['sha256']
+                                  and asset.get('public_url')==self.canonical_image_url(key))
         if not force and asset.get('public_url') and verified:
             return asset['public_url']
         url = await self.publish(asset['path'])
-        if image and url!=self.canonical_image_url(key):
+        if image and not is_private(url) and url!=self.canonical_image_url(key):
             raise ValueError('Публикация не вернула публичную ссылку Yandex Cloud на изображение.')
         async with repo.connect() as db:
-            metadata['published_key']=key
+            if is_private(url):
+                metadata['storage_mode']='private'
+                metadata['private_reference']=url
+            else: metadata['published_key']=key
             metadata['published_sha256']=asset['sha256']
             await db.execute('UPDATE cartoon_assets SET public_url=?,metadata=? WHERE id=?', (url,repo.encoded(metadata),asset['id']))
             await db.commit()

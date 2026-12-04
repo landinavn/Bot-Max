@@ -1,0 +1,125 @@
+"""Use the MAX image generator with verified, local Web inputs."""
+
+import asyncio
+import hashlib
+from io import BytesIO
+
+from PIL import Image
+
+import image_service
+from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt as newyear_prompt, load_style_reference
+from postcard_design import EVENTS, STYLES, SUBJECTS, TEMPLATE_GROUPS, build_prompt
+from web_api.security import APIError
+from .provider_scope import generation_scope
+from .upload_storage import NORMAL_LIMIT, read_checked, thread_call
+
+OUTPUT_LIMIT = 2 * 1024**2
+
+
+def builder_catalog():
+    return dict(events=EVENTS, styles=STYLES, subjects=SUBJECTS, templates=TEMPLATE_GROUPS,
+                max_people=MAX_REFERENCES, max_photos=MAX_REFERENCES)
+
+
+def _template(event, template):
+    return template in {name for _, name in TEMPLATE_GROUPS.get(event, ())}
+
+
+def _bounded(value, limit):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or '\x00' in value:
+        raise APIError(422, 'invalid_card_design')
+    return value.strip()
+
+
+def card_design(event, *, has_photo, template=None, occasion=None, subject=None, style=None, details=None):
+    if not isinstance(event, str) or event not in EVENTS:
+        raise APIError(422, 'invalid_card_design')
+    if template is not None:
+        if not isinstance(template, str) or not _template(event, template):
+            raise APIError(422, 'invalid_card_design')
+        if template.startswith('ny_'):
+            return None
+        return build_prompt({'template': template, 'photo': has_photo})
+    if not isinstance(subject, str) or subject not in SUBJECTS or not isinstance(style, str) or style not in STYLES:
+        raise APIError(422, 'invalid_card_design')
+    return build_prompt(dict(event_name=_bounded(occasion, 100) if event == 'custom' else EVENTS[event],
+                             subject=subject, style=style, details=_bounded(details, 2000), photo=has_photo))
+
+
+def _verified_bytes(asset):
+    if asset.kind != 'image' or not 0 < asset.size <= NORMAL_LIMIT or not asset.sha256:
+        raise APIError(409, 'material_unavailable')
+    with read_checked(asset.path, asset.version) as file:
+        data = file.read(NORMAL_LIMIT + 1)
+    if len(data) != asset.size or hashlib.sha256(data).hexdigest() != asset.sha256:
+        raise APIError(409, 'material_unavailable')
+    return data
+
+
+def _finish(png, text, mode):
+    if len(png) > 8 * 1024**2:
+        raise ValueError('Provider image is too large')
+    with Image.open(BytesIO(png), formats=['PNG']) as source:
+        if source.size != (1024, 1536) or getattr(source, 'n_frames', 1) != 1:
+            raise ValueError('Unexpected provider image size')
+        source.verify()
+    if mode == 'newyear_card':
+        png = image_service._crop_newyear_card(png)
+    if text:
+        png = image_service.add_text_to_image(png, text, mode=mode)
+    for quality in (88, 78, 68):
+        result = BytesIO()
+        with Image.open(BytesIO(png), formats=['PNG']) as image:
+            image.save(result, format='WEBP', quality=quality, method=4)
+        if result.tell() <= OUTPUT_LIMIT:
+            return result.getvalue()
+    raise ValueError('Provider image cannot fit the result limit')
+
+
+class MaxImageProvider:
+    def __init__(self, config):
+        if not config.private_media_storage_verified or config.private_media_read_only:
+            raise ValueError('Web image generation requires reviewed writable PrivateMedia')
+        self.config = config
+        self.cpu = asyncio.Semaphore(1)
+
+    async def card(self, owner, order, operation, *, event, sources, people, age, greeting, authorize,
+                   template=None, occasion=None, subject=None, style=None, details=None):
+        group = CardGroup(people, age)
+        if len(sources) > MAX_REFERENCES or len(sources) > people:
+            raise APIError(422, 'invalid_card_design')
+        if greeting is not None:
+            image_service.validate_card_text(greeting)
+        prompt = card_design(event, has_photo=bool(sources), template=template, occasion=occasion,
+                             subject=subject, style=style, details=details)
+        mode, reference = 'postcard_builder', None
+        if prompt is None:
+            if not sources:
+                raise APIError(422, 'photo_required')
+            name = template[3:]
+            reference = await thread_call(load_style_reference, name)
+            if reference is not None:
+                await thread_call(image_service._validate_newyear_style_reference, reference)
+            prompt = newyear_prompt(name, group, len(sources), has_style_reference=reference is not None)
+            mode = 'newyear_card'
+        prompt = image_service.finish_builder_prompt(prompt, has_photo=bool(sources))
+        return await self._generate(owner, order, operation, 'postcards', sources, prompt, greeting, mode,
+                                    authorize, reference=reference)
+
+    async def vision(self, owner, order, operation, *, source, wish, authorize):
+        wish = _bounded(wish, 2000)
+        return await self._generate(owner, order, operation, 'vision_board', (source,),
+                                    image_service.vision_board_prompt(wish), None, None, authorize)
+
+    async def _generate(self, owner, order, operation, product, sources, prompt, text, mode, authorize,
+                        reference=None):
+        async with self.cpu:
+            if not await authorize():
+                raise APIError(409, 'generation_not_authorized')
+            source_bytes = tuple([await thread_call(_verified_bytes, item) for item in sources])
+            with generation_scope(self.config, owner, order, operation, product):
+                images = await image_service._generate_image_bytes(
+                    None, 'Открытка', self.config, prompt_override=prompt, identity_images=source_bytes or None,
+                    local_style_reference=reference, authorize=authorize,
+                )
+            return await thread_call(_finish, images[0], text, mode)

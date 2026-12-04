@@ -1,0 +1,157 @@
+"""Allowlisted commercial reporting over the existing payment and order ledgers."""
+
+import csv
+import asyncio
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from io import StringIO
+from typing import Annotated
+
+from fastapi import APIRouter, Query, Request
+from starlette.responses import Response
+
+from accounts.storage import connect
+from entitlements.repository import rows
+from payment_identity_store import MAX_TABLES
+from web_api.dependencies import current_account
+from web_api.security import APIError
+
+
+router = APIRouter(prefix='/api/v1/admin', tags=['Commercial reporting'])
+PERIODS = 31 * 86400
+
+
+async def administrator(request):
+    account = await current_account(request, query_keys={'start', 'end'})
+    if account.id not in request.app.state.settings.admin_accounts:
+        raise APIError(404, 'not_found')
+    return request.app.state.commerce.payment.scope, account.id
+
+
+@asynccontextmanager
+async def read(path):
+    async with connect(path, 3, readonly=True) as db:
+        await db.execute('BEGIN')
+        yield db
+
+
+async def snapshot(scope, start, end):
+    await scope._verify_scope()
+    amounts = defaultdict(lambda: {'sales': 0, 'amount_kopecks': 0, 'buyers': set()})
+    buyers = defaultdict(lambda: defaultdict(int))
+    paid_max = set()
+
+    def add(channel, product, owner, amount):
+        entry = amounts[channel, product]
+        entry['sales'] += 1
+        entry['amount_kopecks'] += amount
+        entry['buyers'].add(owner)
+        buyers[channel][owner] += 1
+
+    async with read(scope.max_path) as db:
+        for table, product in MAX_TABLES.items():
+            items = await rows(db, f"""SELECT provider_payment_id,amount_kopecks,user_id
+                FROM {table} WHERE status IN ('paid','manual','completed') AND provider_payment_id IS NOT NULL
+                  AND CAST(strftime('%s',paid_at) AS INTEGER)>=? AND CAST(strftime('%s',paid_at) AS INTEGER)<?
+                ORDER BY provider_payment_id LIMIT 50001""", (start,end))
+            if len(items) > 50000:
+                raise APIError(422, 'report_period_too_large')
+            for item in items:
+                receipt = item['provider_payment_id']
+                if receipt in paid_max or not isinstance(item['amount_kopecks'], int) or item['amount_kopecks'] <= 0:
+                    raise APIError(409, 'report_reconciliation_required')
+                paid_max.add(receipt)
+                add('max', product, item['user_id'], item['amount_kopecks'])
+        registered_max = (await rows(db, 'SELECT COUNT(*) AS count FROM users'))[0]['count']
+
+    settled = await scope.registry._run(lambda db, _: [tuple(item) for item in db.execute(
+        """SELECT order_num,receipt,product FROM receipts WHERE channel='web' AND state='settled'
+           AND received_at>=? AND received_at<? ORDER BY receipt LIMIT 50001""", (start, end),
+    )])
+    if len(settled) > 50000:
+        raise APIError(422, 'report_period_too_large')
+
+    async with read(scope.rights_path) as db:
+        registered_web = (await rows(db, 'SELECT COUNT(*) AS count FROM accounts'))[0]['count']
+        links = await rows(db, """SELECT i.account_id,i.provider_subject FROM account_identities i
+            WHERE i.provider='max' AND i.verified_at IS NOT NULL AND EXISTS (
+              SELECT 1 FROM account_link_operations o WHERE o.account_id=i.account_id
+              AND CAST(o.max_user_id AS TEXT)=i.provider_subject AND o.state='completed'
+              AND o.completed_at IS NOT NULL AND o.max_confirmed_at IS NOT NULL)
+            ORDER BY i.id LIMIT 50001""")
+        if len(links) > 50000:
+            raise APIError(422, 'report_period_too_large')
+        linked_max = {item['provider_subject']: item['account_id'] for item in links}
+        for order, receipt, product in settled:
+            saved = await rows(db, 'SELECT owner,amount_kopecks,product FROM web_payment_orders WHERE order_num=?',
+                               (order,))
+            if receipt in paid_max or len(saved) != 1 or saved[0]['product'] != product:
+                raise APIError(409, 'report_reconciliation_required')
+            add('web', product, saved[0]['owner'], saved[0]['amount_kopecks'])
+        jobs = await rows(db, '''SELECT product,stage,COUNT(*) AS count FROM web_service_drafts
+            GROUP BY product,stage ORDER BY product,stage''')
+        if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'"):
+            jobs.extend(await rows(db, '''SELECT product,stage,COUNT(*) AS count FROM web_fulfillment_orders
+                GROUP BY product,stage ORDER BY product,stage'''))
+    combined = defaultdict(int)
+    for channel, owners in buyers.items():
+        for owner, number in owners.items():
+            account = owner if channel == 'web' else linked_max.get(str(owner))
+            key = ('web', account) if account is not None else ('max', owner)
+            combined[key] += number
+    revenue = {channel: sum(entry['amount_kopecks'] for (source, _), entry in amounts.items()
+                            if source == channel) for channel in buyers}
+    return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
+            'web_accounts': registered_web, 'linked': len(links), 'service_jobs': jobs,
+            'totals': purchase_summary(combined, sum(revenue.values())),
+            'channels': [dict(channel=channel, **purchase_summary(owners, revenue[channel]))
+                         for channel, owners in sorted(buyers.items())],
+            'sales': [dict(channel=channel, product=product, sales=data['sales'],
+                           amount_kopecks=data['amount_kopecks'], buyers=len(data['buyers']))
+                      for (channel, product), data in sorted(amounts.items())]}
+
+
+def purchase_summary(owners, amount):
+    sales = sum(owners.values())
+    return dict(buyers=len(owners), repeat_buyers=sum(number > 1 for number in owners.values()),
+                sales=sales, amount_kopecks=amount,
+                average_kopecks=(amount + sales // 2) // sales if sales else None)
+
+
+def period(scope, start, end):
+    if start is None and end is None:
+        now = datetime.fromtimestamp(scope.clock(), ZoneInfo('Europe/Moscow'))
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return int(midnight.timestamp()), int((midnight + timedelta(days=1)).timestamp())
+    if start is None or end is None or not 0 < end - start <= PERIODS:
+        raise APIError(422, 'invalid_report_period')
+    return start, end
+
+
+Epoch = Annotated[int | None, Query(ge=0, le=4102444800)]
+
+
+@router.get('/commerce')
+async def overview(request: Request, start: Epoch = None, end: Epoch = None):
+    from media_lifecycle_runtime import operator_summary
+
+    scope, account = await administrator(request)
+    report = await snapshot(scope, *period(scope, start, end))
+    return {**report, 'media_lifecycle': await asyncio.to_thread(operator_summary),
+            'can_fulfill': account in request.app.state.settings.fulfillment_operators}
+
+
+@router.get('/commerce.csv')
+async def export(request: Request, start: Epoch = None, end: Epoch = None):
+    scope, _ = await administrator(request)
+    report = await snapshot(scope, *period(scope, start, end))
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=('channel', 'product', 'sales', 'amount_kopecks', 'buyers'))
+    writer.writeheader()
+    for entry in report['sales']:
+        # Product values come from the trusted catalog or fixed legacy table map.
+        writer.writerow(entry)
+    return Response(content=output.getvalue(), media_type='text/csv',
+                    headers={'Content-Disposition': 'attachment; filename="botmax-sales.csv"'})

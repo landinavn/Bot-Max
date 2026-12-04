@@ -1,0 +1,118 @@
+import { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { ApiError, createAccountApi, errorMessage } from "./api.ts";
+import type { Account, EmailChallenge } from "./api.ts";
+import { ArticleEditor } from "./articles.tsx";
+import type { ArticleCatalog } from "./articles.tsx";
+import { Linking } from "./linking.tsx";
+import { Permissions } from "./permissions.tsx";
+import "../styles.css";
+import "./account.css";
+
+function Cabinet() {
+  const [session, setSession] = useState<Account>();
+  const [booting, setBooting] = useState(true);
+  const [articleCatalog, setArticleCatalog] = useState<ArticleCatalog>();
+  const [linked, setLinked] = useState<boolean>();
+  const [email, setEmail] = useState("");
+  const [challenge, setChallenge] = useState<EmailChallenge>();
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  function reset() {
+    setSession(undefined);
+    setArticleCatalog(undefined);
+    setLinked(undefined);
+    setChallenge(undefined);
+    setCode("");
+  }
+  const [api] = useState(() => createAccountApi(reset, reset));
+
+  async function refreshIdentity() {
+    const { identities } = await api.identities();
+    setLinked(identities.some(item => item.provider === "max" && item.verified));
+  }
+  useEffect(() => {
+    let present = true;
+    api.me().then(account => { if (present) setSession(account); })
+      .catch(failure => {
+        if (present && (!(failure instanceof ApiError) || failure.status !== 401)) setError(errorMessage(failure));
+      }).finally(() => { if (present) setBooting(false); });
+    return () => { present = false; api.clear(); };
+  }, [api]);
+  useEffect(() => {
+    if (!session) return;
+    let present = true;
+    api.identities().then(({ identities }) => {
+      if (present) setLinked(identities.some(item => item.provider === "max" && item.verified));
+    }).catch(() => { if (present) setLinked(undefined); });
+    return () => { present = false; };
+  }, [api, session]);
+
+  useEffect(() => {
+    if (!session) return;
+    let present = true;
+    api.articleDashboard<ArticleCatalog>().then(value => {
+      if (present) setArticleCatalog(value);
+    }).catch(() => { /* An account without the editor role has no article controls. */ });
+    return () => { present = false; };
+  }, [api, session]);
+
+  async function perform(action: () => Promise<void>) {
+    if (busy) return;
+    setError("");
+    setBusy(true);
+    try { await action(); }
+    catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  }
+
+  return <main className="section container account-stack">
+    <a className="text-link" href="/">Нейрофото · Главная</a>
+    <h1>Личный кабинет</h1>
+    {error && <p className="account-error" role="alert">{error}</p>}
+    {booting ? <p role="status">Проверяем вход…</p> : session
+      ? <>
+        <button className="text-link" type="button" disabled={busy} onClick={() => void perform(async () => {
+          await api.logout();
+          api.clear();
+          reset();
+        })}>Выйти</button>
+        {articleCatalog && <ArticleEditor api={api} initial={articleCatalog} />}
+        <Permissions api={api} />
+        {linked !== undefined && <Linking api={api} linked={linked} refreshIdentity={refreshIdentity} />}
+      </>
+      : <section className="account-card account-login">
+        <form className="account-form" onSubmit={event => {
+          event.preventDefault();
+          void perform(async () => {
+            if (challenge) {
+              setSession(await api.verify(challenge.challenge_id, code));
+              setCode("");
+              setChallenge(undefined);
+            } else {
+              setChallenge(await api.requestCode(email.trim()));
+            }
+          });
+        }}>
+          {challenge
+            ? <>
+              <label className="account-field">Код из письма
+                <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required
+                  value={code} disabled={busy} onChange={event => setCode(event.target.value)} />
+              </label>
+              <button type="button" className="text-link" disabled={busy} onClick={() => {
+                setChallenge(undefined); setCode(""); setError("");
+              }}>Запросить новый код</button>
+            </>
+            : <label className="account-field">Электронная почта
+              <input autoComplete="email" type="email" maxLength={254} required
+                value={email} disabled={busy} onChange={event => setEmail(event.target.value)} />
+            </label>}
+          <button className="button" disabled={busy}>{challenge ? "Войти" : "Получить код"}</button>
+        </form>
+      </section>}
+  </main>;
+}
+
+createRoot(document.getElementById("root")!).render(<Cabinet />);

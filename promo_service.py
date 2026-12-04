@@ -1,4 +1,5 @@
 """Post-delivery repeat-gift offers with durable, idempotent notification retries."""
+from safe_logging import get_logger
 import asyncio
 import logging
 
@@ -6,13 +7,18 @@ from maxapi.types import CallbackButton
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from database import (grant_repeat_offer,pending_repeat_offers,mark_repeat_offer_sent,repeat_offers_due,claim_repeat_offer,release_repeat_offer)
 
-logger=logging.getLogger(__name__)
+logger=get_logger(__name__)
 REPEAT_TEXTS={
     'music_card':'🎵 Понравилась музыкальная открытка? Сделайте ещё одну для другого праздника со скидкой 20%! Цена 239 ₽ вместо 299 ₽. Скидка действует 24 часа.',
     'cartoon':'🎬 Понравилась мульт-открытка? Создайте ещё одну со скидкой 20%! Скидка действует 24 часа. Цена 312 ₽ вместо 390 ₽.',
     'photo':'📸 Вы использовали все фото из вашего пакета! Хотите сделать ещё одну фотосессию? Дарим скидку 20% на любой тариф! Скидка действует 24 часа.',
 }
 REPEAT_CALLBACKS={'music_card':'promo_music_card','cartoon':'promo_cartoon','photo':'promo_photo'}
+
+
+def product_available(category):
+    from commercial_recovery import allowed
+    return allowed({'music_card': 'musical_card', 'photo': 'photosession', 'cartoon': 'cartoon'}.get(category))
 
 
 async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=None):
@@ -33,7 +39,9 @@ async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=No
 
 
 async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
-    if offer['user_id']==admin_user_id:
+    from privacy.marketing_gate import send_marketing
+
+    if offer['user_id']==admin_user_id or not product_available(offer['category']):
         return False
     try:
         if not await claim_repeat_offer(offer['delivery_key']):
@@ -47,8 +55,12 @@ async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
             if order:
                 amount=CARTOON_TARIFFS[order['tariff']][0]
                 text=text.replace('312 ₽ вместо 390 ₽',f'{repeat_discount(amount)//100} ₽ вместо {amount//100} ₽')
-        sent=await bot.send_message(user_id=offer['user_id'],text=text,attachments=[keyboard])
-        if sent is None:
+        sent = await send_marketing(bot, user_id=offer['user_id'], campaign='repeat:' + offer['delivery_key'],
+                                    text=text, attachments=[keyboard])
+        if sent.deferred:
+            await release_repeat_offer(offer['delivery_key'])
+            return False
+        if not sent.confirmed:
             raise RuntimeError('MAX не подтвердил отправку промо.')
         await mark_repeat_offer_sent(offer['delivery_key'])
         return True
@@ -67,7 +79,7 @@ class PromoOfferWorker:
 
     async def process(self):
         for user,category,key in await repeat_offers_due(self.admin_user_id):
-            if user!=self.admin_user_id:
+            if user!=self.admin_user_id and product_available(category):
                 await grant_repeat_offer(user,category,key)
         for offer in await pending_repeat_offers():
             await deliver_repeat_offer(self.bot,offer,admin_user_id=self.admin_user_id)

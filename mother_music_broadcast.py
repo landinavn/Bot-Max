@@ -52,4 +52,4 @@ async def preview(event, *, confirm=False):
 
 async def send(event, lock):
     await black_friday_broadcast.send(event, lock, campaign=CAMPAIGN, title=TITLE,
-                                      available=available, message=message)
+                                      available=available, message=message, media_paths=(EXAMPLE,))

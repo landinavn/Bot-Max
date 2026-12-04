@@ -36,8 +36,9 @@ def buttons(event):
 async def test_custom_order_menu_position_and_retired_button(credit_db):
     entries = [(b.text,b.payload) for row in handlers.main_keyboard().payload.buttons for b in row]
     assert entries[3] == ('🎬 Мульт-открытка','cat_cartoon')
-    assert entries[6] == ('👑 Ручная работа','custom_order')
-    assert entries[8] == ('📸 Нейрофотосессии','cat_photo')
+    assert entries[6:8] == [('🎅 Поздравление для нескольких детей','cat_ded_moroz_family'),
+                            ('👑 Ручная работа','custom_order')]
+    assert entries[9] == ('📸 Нейрофотосессии','cat_photo')
     assert 'cat_cartoon_long' not in [payload for _,payload in entries]
     context = await ready_context()
     event = callback_event('custom_order')
@@ -218,4 +219,20 @@ async def test_unpaid_legacy_long_state_cannot_create_a_new_invoice(credit_db):
     event=callback_event('theme_ny')
     await dispatch_callback(router,event,context)
     assert event.send.await_args.args[0]==handlers.CUSTOM_ORDER_TEXT
+    payments.create_payment_link.assert_not_awaited()
+
+
+async def test_paid_legacy_long_callback_keeps_the_saved_order(credit_db):
+    order = await credit_db.create_cartoon_order('cartoon_paid_legacy_long', 456, 'theme_ny', 'long')
+    await credit_db.mark_cartoon_paid(order, 'legacy-paid-receipt')
+    payments = SimpleNamespace(create_payment_link=AsyncMock())
+    router = create_router(admin_user_id=999, payments=payments)
+    context = await ready_context()
+    await context.update_data(cartoon_flow='long', cartoon_order_id=order)
+    await context.set_state(PosterStates.waiting_for_cartoon_style)
+    event = callback_event('theme_ny')
+    await dispatch_callback(router, event, context)
+    assert buttons(event) == [('Проверить оплату / продолжить', 'cartoon_resume:' + order)]
+    assert (await context.get_data())['cartoon_order_id'] == order
+    assert (await credit_db.get_cartoon_order(order))['status'] == 'paid'
     payments.create_payment_link.assert_not_awaited()

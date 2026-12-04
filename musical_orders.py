@@ -1,4 +1,7 @@
 """Постоянная очередь создания и отправки оплаченных музыкальных открыток."""
+from safe_logging import get_logger
+from private_media import download_button
+from private_media import order_scope
 from mothers_day import mother_suffix
 import asyncio
 import json
@@ -11,6 +14,7 @@ from result_navigation import result_keyboard as completed_keyboard
 
 from database import (get_musical_order, update_musical_order, claim_musical_order,
                       pending_musical_orders, reset_musical_workers, save_musical_draft, set_musical_inputs)
+from media_retention import observe_delivery
 from media_service import create_musical_video, upload_video_for_max, MUSICAL_VIDEO_WAIT_MESSAGE
 from audio_orders import SUPPORT_URL
 from config import DEFAULT_BOT_LINK, validate_bot_link
@@ -19,7 +23,7 @@ from promo_service import send_repeat_offer
 
 from audio_service import generate_song, wait_for_song, song_audio_url, validate_song_arguments
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SongSubmissionUnknown(RuntimeError):
@@ -79,6 +83,7 @@ class PaidMusicalWorker:
             await asyncio.shield(checkpoint())
         await set_musical_inputs(order['order_id'], order['user_id'], order['image_url'], draft['audio_url'])
 
+    @order_scope('get_musical_order')
     async def process(self, order_id):
         waiting=await get_musical_order(order_id)
         if waiting and waiting['status']=='paid' and waiting['prepaid'] and waiting['tariff'] != 'upsell' and not waiting['input_ready']:
@@ -119,11 +124,12 @@ class PaidMusicalWorker:
                     except Exception:
                         logger.warning('Не удалось отправить уведомление о сборке заказа %s.', order_id)
                 result = await self.renderer(order['image_url'], order['audio_url'])
-                if not isinstance(result, str) or not result.startswith('https://'):
+                from private_media import is_private
+                if not isinstance(result, str) or not (result.startswith('https://') or is_private(result)):
                     raise ValueError('Не получена HTTPS-ссылка на музыкальную открытку.')
                 await asyncio.shield(update_musical_order(order_id, result_url=result))
             video = await self.uploader(self.bot, result)
-            keyboard = completed_keyboard(InlineKeyboardBuilder().row(LinkButton(text='⬇️ Скачать MP4', url=result)))
+            keyboard = completed_keyboard(InlineKeyboardBuilder().row(download_button(text='⬇️ Скачать MP4', url=result)))
             sent = await self.bot.send_message(user_id=order['user_id'],
                 text='🎵 Ваша музыкальная открытка готова!', attachments=[video, keyboard])
             if sent is None:
@@ -131,6 +137,7 @@ class PaidMusicalWorker:
             if order.get('mode') in ('mode_mother','mode_mother_bday'):
                 from mother_stats import record
                 await record(order['user_id'],mother_suffix(order.get('mode'))+'_music_ready',order_id)
+            await observe_delivery('musical_card', order_id, order['user_id'], sent, video, inputs=(order['image_url'], order['audio_url']), outputs=(result,))
             await update_musical_order(order_id, delivered=1, error=None,promo_due=1)
             await send_repeat_offer(self.bot,order['user_id'],'music_card','music:'+order_id,admin_user_id=self.admin_user_id)
             await send_video_share(self.bot, order['user_id'], bot_link=self.bot_link)

@@ -1,4 +1,6 @@
 """Notify users and the admin about durable, paid photoshoots awaiting fulfillment."""
+from safe_logging import get_logger
+from private_media import order_scope
 import asyncio
 import logging
 import time
@@ -8,13 +10,14 @@ from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from result_navigation import result_keyboard as completed_keyboard
 
 from audio_orders import SUPPORT_URL
+from media_retention import observe_delivery
 from database import (get_pending_photo_jobs,update_photo_order,get_photo_order,get_photo_results,
                       save_photo_result,mark_photo_result_delivered,PHOTO_PACKAGE_SIZES)
 from promo_service import send_repeat_offer
 from image_service import upload_image_for_max, NY_PHOTOSESSION_PROMPTS_BY_TARIFF
 from studio_photosessions import is_studio_birthday_order
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class PaidPhotoWorker:
@@ -68,6 +71,7 @@ class PaidPhotoWorker:
             await asyncio.sleep(self.poll_interval)
 
 
+@order_scope('get_photo_order')
 async def deliver_photo_result(bot,order_id,slot,image_url,*,admin_user_id=None,uploader=None):
     """A slot is charged once on generation; promo waits for every slot's delivery."""
     order=await get_photo_order(order_id)
@@ -82,6 +86,9 @@ async def deliver_photo_result(bot,order_id,slot,image_url,*,admin_user_id=None,
             text=f"Фотография {slot} из {PHOTO_PACKAGE_SIZES[order['tariff']]}",attachments=[attachment,completed_keyboard()])
         if sent is None:
             raise RuntimeError('MAX не подтвердил отправку фотографии.')
+        await observe_delivery('photosession', order_id, order['user_id'], sent, attachment, slot=slot - 1,
+                               slots=PHOTO_PACKAGE_SIZES[order['tariff']], inputs=(order.get('reference_url'),),
+                               outputs=(image_url,))
     complete=await mark_photo_result_delivered(order_id,slot)
     if complete:
         await send_repeat_offer(bot,order['user_id'],'photo','photo:'+order_id,admin_user_id=admin_user_id)

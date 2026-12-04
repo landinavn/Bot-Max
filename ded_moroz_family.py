@@ -1,4 +1,5 @@
 """Paid family greetings; deterministic tagged text, no extra model calls."""
+from safe_logging import get_logger
 import json
 import re
 import logging
@@ -11,7 +12,7 @@ from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
 VARIANT='family'
 STUB='🎅 Поздравление Деда Мороза для нескольких детей уже в разработке! Скоро можно будет заказать одно персональное видео для всей семьи.'
-logger=logging.getLogger(__name__)
+logger=get_logger(__name__)
 EXAMPLE=BASE_DIR/'examples/ded_moroz_kids.mp4'
 MAX_CHILDREN=6
 MAX_WORDS=130
@@ -158,6 +159,9 @@ async def check_example():
 
 
 async def example_attachment(bot):
+    from commercial_recovery import real_demo_allowed
+    if not real_demo_allowed('ded_moroz_family'):
+        raise ValueError('Family demo does not have confirmed publication rights')
     await check_example()
     result=await bot.upload_media(InputMedia(path=str(EXAMPLE),type=UploadType.VIDEO))
     if getattr(result,'type',None)!='video':raise ValueError('MAX не вернул видео-пример.')

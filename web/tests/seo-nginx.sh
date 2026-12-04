@@ -18,6 +18,7 @@ find "$tmp" -type f -exec chmod 0644 {} +
 printf 'owner:%s\n' "$(openssl passwd -apr1 -salt seo313 synthetic-only)" > "$tmp/owners.htpasswd"
 chmod 0644 "$tmp/owners.htpasswd"
 sed 's@/var/www/wish-app/current@/qa/site@' "$root/web/deploy/nginx/wish-app-indexed.inc" > "$tmp/site.inc"
+cp "$root/web/deploy/nginx/wish-app-storefront-only.inc" "$tmp/storefront-only.inc"
 sed -e 's@/etc/nginx/botmax-web-closed/@/qa/@g' -e 's@/srv/botmax-web-closed/current/@/qa/closed/@g' \
     "$root/ops/web-commercial/nginx-account.inc" > "$tmp/account.inc"
 sed 's@/etc/nginx/botmax-web-closed/@/qa/@g' "$root/ops/web-commercial/nginx-headers.inc" > "$tmp/headers.inc"
@@ -34,6 +35,14 @@ http {
         include /qa/site.inc;
         include /qa/account.inc;
         location = /prodamus/webhook { return 200 webhook-fixture; }
+    }
+    server {
+        listen 127.0.0.1:8081;
+        server_name app.wish-bot.ru;
+        include /qa/site.inc;
+        include /qa/storefront-only.inc;
+        location ^~ /.well-known/acme-challenge/ { return 200 challenge-fixture; }
+        location = /api/existing-callback { return 200 webhook-fixture; }
     }
 }
 NGINX
@@ -61,6 +70,14 @@ public_headers=$(request -D - -o /dev/null "$base/postcards/")
 asset=$(find /qa/site/assets -type f -name '*.js' | head -1)
 request -D - -o /dev/null "$base/assets/${asset##*/}" | grep -iq 'Cache-Control:.*immutable'
 [ "$(status -H 'Range: bytes=0-63' "$base/media/works/santa-family.mp4")" = 206 ]
+base=http://127.0.0.1:8081
+for route in /account /login/ /orders/ /admin/ /api/v1/me /media/private/synthetic-probe; do
+    [ "$(status "$base$route")" = 404 ]
+    request -D - -o /dev/null "$base$route" | grep -iq 'x-robots-tag:.*noindex'
+done
+[ "$(status "$base/ded-moroz/")" = 200 ]
+[ "$(request "$base/.well-known/acme-challenge/test")" = challenge-fixture ]
+[ "$(request "$base/api/existing-callback")" = webhook-fixture ]
 echo 'PASS indexed storefront redirects and cache, protected editor and original webhook path'
 SH
 docker run --rm --pull=never --network none --pids-limit 32 --memory 96m \

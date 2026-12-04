@@ -129,6 +129,13 @@ try {
   await clickToMax(accepted.context, mainLink(page), 'ded_moroz');
   assert.deepEqual(await commands(page), []);
   assert.equal(accepted.tagRequests.length, requestsBeforeWithdrawal);
+  const familyVisit = await isolatedContext();
+  const family = await familyVisit.context.newPage();
+  await family.goto(base + '/ded-moroz/#family');
+  await family.getByRole('button', { name: 'Разрешить аналитику', exact: true }).click();
+  await waitForMetrika(family);
+  assert.equal(new URL(family.url()).hash, '#family');
+  await familyVisit.context.close();
   const organic = await isolatedContext();
   const landing = await organic.context.newPage();
   await landing.goto(base + '/vision-board', { referer: 'https://www.google.com/search?q=synthetic' });

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { applyAnalyticsChoice, savedAnalyticsChoice } from "./analytics.ts";
 import { imageExamplesNotice } from "./config.ts";
 import { OrderAction } from "./components.tsx";
-import { legalPages, release } from "./release.ts";
+import { legalPages, publicHref, release } from "./release.ts";
 
 export function AnalyticsControls({ settings }: { settings: boolean }) {
   const [choice, setChoice] = useState<ReturnType<typeof savedAnalyticsChoice>>();
@@ -22,7 +22,7 @@ export function AnalyticsControls({ settings }: { settings: boolean }) {
   return <section className={settings ? "analytics-settings" : "analytics-notice"} aria-label="Настройки аналитики">
     <p>{settings
       ? (choice === "allowed" ? "Аналитика разрешена." : "Аналитика выключена.")
-      : <>С вашего разрешения Яндекс Метрика учитывает переходы в MAX. <a href="/legal/cookies">Подробнее</a></>}</p>
+      : <>С вашего разрешения Яндекс Метрика учитывает переходы в MAX. <a href={publicHref("/legal/cookies")}>Подробнее</a></>}</p>
     <div>
       <button className="button button-outline" type="button" onClick={() => choose("denied")}>Отключить</button>
       <button className="button" type="button" onClick={() => choose("allowed")}>Разрешить аналитику</button>
@@ -41,7 +41,12 @@ export function LegalPage({ path }: { path: keyof typeof legalPages }) {
     {document && ("url" in document
       ? <p><a className="text-link" href={document.url}>Открыть утверждённый документ</a></p>
       : <div className="legal-text">{document.text}</div>)}
-    {path !== "/contacts" && !document &&
+    {path === "/legal/consent" && !document && <>
+      <p>Информационная витрина работает без регистрации. Заказы оформляются в личном диалоге MAX.</p>
+      <p>Управление согласием на веб-аналитику доступно в <a className="text-link" href={publicHref("/legal/cookies")}>настройках аналитики</a>.</p>
+      <OrderAction label="Открыть MAX-бота" />
+    </>}
+    {path !== "/contacts" && path !== "/legal/consent" && !document &&
       <p>Утверждённый документ появится здесь перед публичным запуском.</p>}
     {path === "/contacts" && <>
       {release.operator && <p>{release.operator}</p>}
@@ -51,17 +56,17 @@ export function LegalPage({ path }: { path: keyof typeof legalPages }) {
       <p>По вопросам о заказах обращайтесь в действующий MAX-бот.</p>
       <OrderAction label="Открыть MAX-бота" />
     </>}
-    {path === "/legal/photo-rules" && <>
+    {path === "/legal/photo-rules" && !document && <>
       <p><strong>Примеры с отметкой «ИИ»</strong><br />{imageExamplesNotice}. В видеопримерах с этой отметкой показаны вымышленные персонажи, созданные с использованием искусственного интеллекта.</p>
       <p>Для заказа отправляйте фотографии в MAX. Выбирайте чёткое изображение, на котором хорошо видно лицо.</p>
       <p>Используйте фотографии, которыми вы вправе делиться. Перед отправкой фото других людей проверьте право на использование изображения и получите требуемое согласие на обработку. Для фото ребёнка учитываются возраст и полномочия законного представителя.</p>
       <p>Размещение реальных фото клиентов или результатов с их узнаваемыми изображениями требует отдельного разрешения на использование изображения и согласия на распространение, когда это предусмотрено законом.</p>
-      <p>Условия обработки данных приведены в <a className="text-link" href="/legal/privacy">политике конфиденциальности</a>.</p>
+      <p>Условия обработки данных приведены в <a className="text-link" href={publicHref("/legal/privacy")}>политике конфиденциальности</a>.</p>
     </>}
     {path === "/legal/cookies" && release.metrikaCounterId && <>
       <p>Когда вы разрешаете аналитику, сайт загружает Яндекс Метрику и передаёт событие при переходе в MAX. Метрика может использовать cookie. В браузере сохраняется ваш выбор, а рекламная метка хранится в рамках вкладки.</p>
       <p>Управление аналитикой доступно на этой странице. Ссылки на бота работают при любом выборе.</p>
-      <p><a className="text-link" href="/legal/privacy">Политика конфиденциальности</a></p>
+      <p><a className="text-link" href={publicHref("/legal/privacy")}>Политика конфиденциальности</a></p>
     </>}
   </section>;
 }

@@ -101,8 +101,9 @@ function startMetrika() {
   if (!release.metrikaCounterId || metrikaActive) return;
   const clean = new URL(location.href);
   clean.search = new URLSearchParams(attribution(clean.search)).toString();
-  const anchors = clean.pathname === "/ded-moroz" ? ["#family"] :
-    clean.pathname === "/" ? ["#catalog", "#how"] : [];
+  const route = clean.pathname.replace(/\/+$/, "") || "/";
+  const anchors = route === "/ded-moroz" ? ["#family"] :
+    route === "/" ? ["#catalog", "#how"] : [];
   if (!anchors.includes(clean.hash)) clean.hash = "";
   // The tag can inspect the address bar. Keep only the public route and validated attribution.
   if (clean.href !== location.href) history.replaceState(history.state, "", clean.href);

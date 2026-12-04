@@ -170,7 +170,8 @@ export function Footer() {
       <div className="container footer-bottom">
         <span>{site.name}</span>
         <div>
-          {Object.entries(legalPages).map(([path, label]) => <a key={path} href={publicHref(path)}>{label}</a>)}
+          {Object.entries(legalPages).filter(([path]) => path !== "/legal/consent" || release.consent)
+            .map(([path, label]) => <a key={path} href={publicHref(path)}>{label}</a>)}
         </div>
       </div>
     </footer>

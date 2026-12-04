@@ -23,13 +23,17 @@ git -C "$source_repo" merge-base --is-ancestor "$previous_policy" "$reviewed"
 git -C "$production" merge-base --is-ancestor "$installed_lifecycle" "$expected" || fail 'Installed history does not prove PR 312 ancestry.'
 paths=(bot.py handlers.py postcard_builder.py media_archive_snapshot.py media_cleanup_alerts.py
        media_destruction_evidence.py media_legacy_executor.py media_legacy_plan.py media_lifecycle_graph.py
-       media_lifecycle_jobs.py media_lifecycle_manual.py media_lifecycle_runtime.py media_retention.py
+       media_lifecycle_manual.py media_lifecycle_runtime.py media_retention.py
        media_retention_policy.py media_retention_storage.py media_safe_backup.py
        ops/media-lifecycle/botmax-media-scratch.service ops/media-lifecycle/run-lifecycle.sh)
 patch=$(mktemp /tmp/botmax-max-only.XXXXXX)
 trap 'rm -f -- "$patch"' EXIT
 # Paths in the allowlist exclude Web, payment infrastructure, configuration and databases.
 git -C "$source_repo" diff --binary --full-index "$previous_policy" "$reviewed" -- "${paths[@]}" > "$patch"
+# The scheduler also contains the optional Web dependency reader. Its protocol
+# came after PR 312. Without Web paths configured it only checks MAX.
+git -C "$source_repo" diff --binary --full-index "$installed_lifecycle" "$reviewed" -- \
+    media_lifecycle_jobs.py media_lifecycle_web.py >> "$patch"
 [[ -s "$patch" ]] || fail 'The reviewed MAX patch is empty.'
 git -c core.hooksPath=/dev/null clone --quiet --no-hardlinks --no-checkout -- "$production" "$stage"
 git -C "$stage" -c core.hooksPath=/dev/null checkout --quiet --detach "$expected"

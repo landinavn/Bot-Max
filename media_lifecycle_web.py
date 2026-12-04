@@ -127,12 +127,20 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
     return held, ready
 
 
-def minimize_unpaid_drafts(database, *, now, products):
+def minimize_unpaid_drafts(database, registry, *, now, products, held):
     """Clear only data of v2 drafts with no financial or provider dependency."""
     approved = tuple(sorted(set(products) & {'postcards', 'vision_board', 'song', 'musical_card'}))
     if not approved:
         return 0
     product_filter = ' AND n.product IN (' + ','.join('?' for _ in approved) + ')'
+    protected = set()
+    if held:
+        with closing(_reader(registry)) as db:
+            protected = {(row['owner_id'], row['order_id']) for row in db.execute('''
+                SELECT id,owner_id,order_id FROM media_objects WHERE owner_namespace='account' ''')
+                         if digest(PREFIX + row['id']) in held}
+    product_filter += ''' AND NOT EXISTS(SELECT 1 FROM web_held_orders h
+                         WHERE (h.owner,h.order_id)=(n.owner,n.order_id))'''
     resolved = Path(database).resolve(strict=True)
     with closing(sqlite3.connect(resolved.as_uri() + '?mode=rw', uri=True, timeout=3)) as db, db:
         db.execute('PRAGMA secure_delete=ON')
@@ -141,6 +149,8 @@ def minimize_unpaid_drafts(database, *, now, products):
         service_fields = {row[1] for row in db.execute('PRAGMA table_info(web_service_drafts)')}
         if not {'web_media_delivery', 'web_checkout_drafts'} <= tables or 'discarded_at' not in service_fields:
             return 0
+        db.execute('CREATE TEMP TABLE web_held_orders(owner TEXT, order_id TEXT, PRIMARY KEY(owner,order_id)) WITHOUT ROWID')
+        db.executemany('INSERT INTO web_held_orders VALUES(?,?)', protected)
         expired_services = db.execute('''UPDATE web_service_drafts SET discarded_at=?, details='',occasion='',style='',
                 lyrics=NULL,tags=NULL,title=NULL,source_work=NULL,source_draft=NULL,audio_work=NULL,
                 source_bound_at=NULL,audio_bound_at=NULL WHERE discarded_at IS NULL AND (owner,id) IN ('''

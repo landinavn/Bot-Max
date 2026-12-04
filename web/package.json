@@ -16,7 +16,8 @@
     "check:dist": "node scripts/check-dist.mjs",
     "package:preview": "node scripts/package-preview.mjs",
     "test:commerce": "node tests/commerce.browser.mjs",
-    "test:upload": "node tests/postcard-upload.browser.mjs"
+    "test:upload": "node tests/postcard-upload.browser.mjs",
+    "package:production": "node scripts/package-production.mjs"
   },
   "dependencies": {
     "react": "^19.2.0",

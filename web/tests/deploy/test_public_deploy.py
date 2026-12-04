@@ -1,0 +1,103 @@
+"""Synthetic filesystem rehearsal; no real Nginx, services, hosts or customer data."""
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+
+spec=importlib.util.spec_from_file_location('public_deploy',Path(__file__).parents[2]/'deploy/deploy-public.py')
+d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d)
+
+
+def bundle(tmp,*,unsafe=None):
+    archive=tmp/'site.tar.gz'
+    data=b'SYNTHETIC PUBLIC FILE'
+    names=['index.html']+[f'page-{i}/index.html' for i in range(17)]
+    rows=[dict(file=n,bytes=len(data),sha256=d.digest(data)) for n in names]
+    with tarfile.open(archive,'w:gz') as tar:
+        for name in names:
+            info=tarfile.TarInfo(name);info.size=len(data)
+            if unsafe=='link' and name=='index.html':
+                info.type=tarfile.SYMTYPE;info.linkname='/etc/passwd';info.size=0
+                tar.addfile(info)
+            else:tar.addfile(info,io.BytesIO(data))
+        if unsafe=='extra':
+            info=tarfile.TarInfo('../outside.txt');info.size=3;tar.addfile(info,io.BytesIO(b'bad'))
+    meta=dict(schema=1,mode='production',origin='https://app.wish-bot.ru',webOrdering=False,
+        sourceCommit='a'*40,archiveSha256=d.digest(archive.read_bytes()),archiveBytes=archive.stat().st_size,
+        publicRoutes=['/']+[f'/page-{i}/' for i in range(17)],privateRoutes=['/account'],
+        unpackedBytes=sum(r['bytes'] for r in rows),files=rows)
+    return archive,meta
+
+
+@pytest.mark.parametrize('unsafe',['link','extra'])
+def test_unsafe_tar_never_writes_outside_release(tmp_path,unsafe):
+    archive,meta=bundle(tmp_path,unsafe=unsafe)
+    target=tmp_path/'new';target.mkdir()
+    with pytest.raises(ValueError):d.extract_checked(archive,target,meta)
+    assert not (tmp_path/'outside.txt').exists()
+
+
+def test_file_hash_mismatch_is_rejected(tmp_path):
+    archive,meta=bundle(tmp_path);meta['files'][0]['sha256']='b'*64
+    target=tmp_path/'new';target.mkdir()
+    with pytest.raises(ValueError,match='checksum'):d.extract_checked(archive,target,meta)
+
+
+@pytest.mark.parametrize('failure',[None,'http','config','reload','disk','hashinput','candidate'])
+def test_switch_and_rollback_preserve_old_release_without_copying(tmp_path,monkeypatch,failure):
+    archive,meta=bundle(tmp_path)
+    current=tmp_path/'www/current';current.parent.mkdir()
+    old=tmp_path/'old';old.mkdir();(old/'kept.txt').write_text('OLD SYNTHETIC RELEASE')
+    current.symlink_to(old)
+    vhost=tmp_path/'wish-app'
+    original=b'server {\nserver_name app.wish-bot.ru;\n# original protected routes\n}\n'
+    vhost.write_bytes(original)
+    candidate=tmp_path/'candidate'
+    candidate.write_text('server {\nserver_name app.wish-bot.ru;\nroot '+str(current)+';\n}\n')
+    state=tmp_path/'state';releases=tmp_path/'releases'
+    for k,v in dict(VHOST=vhost,CURRENT=current,STATE=state,RELEASES=releases).items():monkeypatch.setattr(d,k,v)
+    monkeypatch.setattr(d.os,'geteuid',lambda:0)
+    # Directories are intentionally owned by the real test user; emulate root ownership check only.
+    real_stat=Path.stat
+    def root_stat(self,*args,**kwargs):
+        value=real_stat(self,*args,**kwargs)
+        if self in (state,releases):
+            return SimpleNamespace(st_uid=0,st_mode=value.st_mode)
+        return value
+    monkeypatch.setattr(Path,'stat',root_stat)
+    monkeypatch.setattr(d.shutil,'which',lambda name:'/synthetic/'+name)
+    calls=[]
+    def run(command):
+        calls.append(command)
+        if failure=='config' and command==['nginx','-t'] and len(calls)==2:raise RuntimeError('synthetic config failure')
+        if failure=='reload' and command==['systemctl','reload','nginx'] and calls.count(command)==1:raise RuntimeError('synthetic reload failure')
+        return SimpleNamespace(stdout=b'',returncode=0)
+    monkeypatch.setattr(d,'run',run)
+    monkeypatch.setattr(d,'verify_http',lambda *_: (_ for _ in ()).throw(RuntimeError('synthetic HTTP failure')) if failure=='http' else None)
+    metadata=tmp_path/'metadata.json';metadata.write_text(json.dumps(meta))
+    plan=tmp_path/'plan.json';plan.write_text(json.dumps(dict(schema=1,host=d.HOST,reviewed_private_and_acme=True,
+        current_vhost_sha256=d.digest(original),candidate_vhost_sha256=d.digest(candidate.read_bytes()),current_link_target=str(old))))
+    args=SimpleNamespace(archive=str(archive),metadata=str(metadata),metadata_sha256=d.digest(metadata.read_bytes()),
+        plan=str(plan),plan_sha256=d.digest(plan.read_bytes()),candidate_vhost=str(candidate))
+    if failure=='disk':
+        monkeypatch.setattr(d.shutil,'disk_usage',lambda _:SimpleNamespace(free=meta['unpackedBytes']+d.MARGIN-1))
+    if failure=='hashinput':
+        archive.write_bytes(archive.read_bytes()+b'CHANGED')
+    if failure=='candidate':
+        candidate.write_text('CHANGED')
+    if failure:
+        expected_error=ValueError if failure in ('disk','hashinput','candidate') else RuntimeError
+        with pytest.raises(expected_error):d.deploy(args)
+        assert current.resolve()==old and vhost.read_bytes()==original
+        assert not releases.exists() or list(releases.iterdir())==[]
+    else:
+        d.deploy(args)
+        assert current.resolve().parent==releases and vhost.read_bytes()==candidate.read_bytes()
+    assert (old/'kept.txt').read_text()=='OLD SYNTHETIC RELEASE'
+    assert not any('botmax' in ' '.join(c) for c in calls)
+    assert all(c in (['nginx','-t'],['systemctl','reload','nginx']) for c in calls)

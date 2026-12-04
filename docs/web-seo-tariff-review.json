@@ -1,0 +1,49 @@
+{
+  "referenceCommit": "1b082475c83ee1203895fe73de648447d230fbae",
+  "ownerReportedProductionCommit": "a8df27b1fdb9313efca5c2eddfb6bf200b5d4361",
+  "providedPatchSha256": "85c2778832eecfd149acb9e74d3428be9700ceaeedde7cd72847422e460918bf",
+  "patchChangesTariffTables": false,
+  "publicTariffs": {
+    "image": [
+      99,
+      199,
+      299,
+      799
+    ],
+    "photos": [
+      490,
+      690
+    ],
+    "songs": [
+      159,
+      290
+    ],
+    "music": [
+      299,
+      149
+    ],
+    "animation": [
+      249,
+      599,
+      899
+    ],
+    "cartoons": [
+      390,
+      590,
+      1290
+    ]
+  },
+  "santaRubles": [
+    790,
+    990
+  ],
+  "productionCommitAvailableInGit": false,
+  "limitation": "The supplied diff has no tariff-table changes; full production tariff source/patch base was not independently available.",
+  "sourceFileSha256": {
+    "database.py": "62559b7b1eabb6ce883a91829dff82a2cd2c63b55a3075353649cb85def86b0b",
+    "generation_packages.py": "6714d3af858505c72deddd91c2179cc97c2468ba84ab3c23b4a28805bbdc046e",
+    "ded_moroz_sales.py": "9586d940161106d72280cf12fb9af558a29caac10265601c868fa37b0c5260d6",
+    "web/src/tariffs.ts": "4b3e4924765274fc46403b1fc8cbc8e949d17e0984b7cec9b465d1808698cd6c"
+  },
+  "productionTariffsVerified": false
+}

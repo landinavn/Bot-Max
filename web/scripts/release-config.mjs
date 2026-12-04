@@ -23,7 +23,11 @@ function document(value) {
 
 export function readReleaseConfig(file, mode, enableAnalytics = false) {
   if (mode !== 'preview' && mode !== 'production') throw Error('Invalid WEB_BUILD_MODE');
-  const input = file ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  const provided = file ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  const profile = mode === 'production'
+    ? JSON.parse(readFileSync(new URL('../release/public-profile.json', import.meta.url), 'utf8')) : {};
+  if (!provided || typeof provided !== 'object' || Array.isArray(provided)) throw Error('Invalid WISH_RELEASE_CONFIG');
+  const input = { ...profile, ...provided };
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Invalid WISH_RELEASE_CONFIG');
   const checks = {
     operator: value => literal(value, 300),

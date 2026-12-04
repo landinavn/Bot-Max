@@ -1,4 +1,4 @@
-"""Authenticated fixture routes for the future account Privacy screen."""
+"""Authenticated access to consent documents, decisions and withdrawal history."""
 
 import asyncio
 from datetime import datetime

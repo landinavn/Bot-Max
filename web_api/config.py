@@ -34,6 +34,7 @@ class APISettings:
     payment_receipt_enforcement: bool = False
     admin_accounts: tuple[str, ...] = ()
     fulfillment_operators: tuple[str, ...] = ()
+    web_privacy_registry: Path | None = None
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
@@ -52,6 +53,11 @@ class APISettings:
             raise ValueError('Linking flag must be boolean')
         if type(self.web_privacy_enabled) is not bool:
             raise ValueError('Web Privacy flag must be boolean')
+        registry = self.web_privacy_registry
+        if registry is not None and (
+                self.environment != 'production' or not self.web_privacy_enabled or not registry.is_absolute()
+                or registry != registry.resolve() or registry == self.database):
+            raise ValueError('Use a separate absolute working consent registry')
         if type(self.web_account_data_enabled) is not bool:
             raise ValueError('Account data flag must be boolean')
         if type(self.web_commerce_enabled) is not bool or type(self.web_postcard_generation_enabled) is not bool:
@@ -123,6 +129,7 @@ class APISettings:
             max_linking_enabled=os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true',
             linking_secret=os.environ['ACCOUNT_LINKING_SECRET'].encode() if os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true' else None,
             web_privacy_enabled=os.getenv('WEB_PRIVACY_ENABLED', 'false') == 'true',
+            web_privacy_registry=Path(os.environ['WEB_PRIVACY_REGISTRY']) if os.getenv('WEB_PRIVACY_REGISTRY') else None,
             web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true',
             web_commerce_enabled=os.getenv('WEB_COMMERCE_ENABLED', 'false') == 'true',
             web_postcard_generation_enabled=os.getenv('WEB_POSTCARD_GENERATION_ENABLED', 'false') == 'true',

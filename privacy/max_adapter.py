@@ -19,6 +19,7 @@ from .errors import (
 )
 from .models import Action, Actor, Permission, Product, Purpose, Scope, ScopeKind
 from .pilot_repository import PilotRepository
+from .repository import WorkingPrivacyRepository
 from .requirements import Input, Stage
 from .service import PrivacyService
 from .settings import PrivacySettings
@@ -434,6 +435,55 @@ class MaxPrivacyAdapter:
         except Exception:
             pass
         await cls._safe_send(event, peer, text, (ui.BACK,))
+
+
+class WorkingMaxPrivacyAdapter(MaxPrivacyAdapter):
+    """Present exact working documents in verified private MAX dialogs."""
+
+    _permissions = frozenset({Permission.TERMS, Permission.PERSONAL_DATA})
+    _home = (
+        ('Документы сервиса', 'pv:docs:0'), ('Мои согласия', 'pv:history'),
+        ('Отозвать согласие на обработку данных', 'pv:withdraw:0'),
+    )
+
+    def __init__(self, path, *, web_roots=()):
+        super().__init__(PrivacySettings(enabled=True, registry=path), web_roots=web_roots)
+
+    def peer(self, event):
+        return verified_peer(event)
+
+    def _service(self):
+        return PrivacyService(WorkingPrivacyRepository(self.settings.registry, web_roots=self._web_roots))
+
+    async def open(self, event):
+        if peer := self.peer(event):
+            await self._safe_send(event, peer, ui.TITLE, self._home)
+
+    async def _route(self, event, peer, payload, photo_start_allowed):
+        if payload == 'pv:menu':
+            await self._send(event, peer, ui.TITLE, self._home)
+        elif payload in ('pv:docs:0', 'pv:docs:1', 'pv:history') or payload.startswith('pv:h:'):
+            await super()._route(event, peer, payload, False)
+        elif re.fullmatch(r'pv:doc:[0-7]', payload):
+            permission = ui.DOCUMENTS[int(payload[-1])]
+            service = await run_synthetic(self._service)
+            await self._document(event, peer, service, permission, _GLOBAL,
+                                 interactive=permission in self._permissions)
+        elif payload == 'pv:withdraw:0':
+            service = await run_synthetic(self._service)
+            await self._withdraw(event, peer, service, Permission.PERSONAL_DATA)
+
+    async def _consume(self, event, peer, token):
+        service = await run_synthetic(self._service)
+        await self._ack(event)
+        result = await run_synthetic(
+            service.consume_challenge_token, peer.actor, token, priority=True,
+            permits=lambda permission, scope, action: permission in self._permissions and scope == _GLOBAL
+            and (permission is not Permission.TERMS or action in (Action.ACCEPT, Action.DECLINE)),
+        )
+        decision = result.event
+        status = await run_synthetic(_status, service, peer.actor, decision.permission, decision.scope)
+        await self._update(event, peer, f'{ui.LABELS[decision.permission]}\n{status}')
 
 
 def _status(service, actor, permission, scope):

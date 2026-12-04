@@ -76,7 +76,13 @@ async def main() -> None:
         dispatcher.register_outer_middleware(ServiceRecoveryMiddleware(config))
         dispatcher.register_outer_middleware(MediaScopeMiddleware())
         dispatcher.register_outer_middleware(recovery.CommercialMiddleware())
-        if os.environ.get('PRIVACY_ENABLED', '').strip().lower() == 'true':
+        working_documents = os.environ.get('PRIVACY_MAX_WORKING_UI_REGISTRY', '').strip()
+        if working_documents:
+            from privacy.max_handlers import register_working_max_privacy
+            from pathlib import Path
+
+            register_working_max_privacy(dispatcher, Path(working_documents))
+        elif os.environ.get('PRIVACY_ENABLED', '').strip().lower() == 'true':
             from privacy.max_handlers import register_max_privacy
             register_max_privacy(dispatcher)
         if config.max_linking_enabled:

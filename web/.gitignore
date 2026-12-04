@@ -1,5 +1,6 @@
 node_modules
 dist/
+dist-account-closed/
 .ssr/
 test-results/
 .env

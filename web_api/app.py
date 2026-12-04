@@ -205,12 +205,21 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
     from .routes import auth, account, health, linking
     for router in (health.router,auth.router,account.router,linking.router):app.include_router(router)
     if settings.web_privacy_enabled:
-        from .privacy_backend import SyntheticWebPrivacy
+        from .privacy_backend import SyntheticWebPrivacy, WorkingWebPrivacy
         from .routes import privacy
 
-        if privacy_backend is not None and (settings.environment != 'test'
-                                            or type(privacy_backend) is not SyntheticWebPrivacy):
-            raise ValueError('Only a test Web Privacy backend may be injected.')
+        if settings.environment == 'production':
+            from privacy.repository import WorkingPrivacyRepository
+
+            if privacy_backend is None:
+                if settings.web_privacy_registry is None:
+                    raise ValueError('Production consent requires a private registry.')
+                privacy_backend = WorkingWebPrivacy(WorkingPrivacyRepository(settings.web_privacy_registry))
+            if type(privacy_backend) is not WorkingWebPrivacy:
+                raise ValueError('Production consent requires a working authority.')
+        elif privacy_backend is not None and (settings.environment != 'test'
+                                              or type(privacy_backend) is not SyntheticWebPrivacy):
+            raise ValueError('Expected the Web Privacy fixture.')
         install_safe_logging()
         app.state.privacy = privacy_backend
         app.include_router(privacy.router)

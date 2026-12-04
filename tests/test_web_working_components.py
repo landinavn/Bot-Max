@@ -1,0 +1,254 @@
+"""Rehearse working adapters with private, synthetic data and fake wire responses."""
+
+from contextlib import asynccontextmanager
+from hashlib import sha256
+from io import BytesIO
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from PIL import Image
+
+import image_service
+from privacy.approved_bundle import read_bundle
+from privacy.documents import DocumentRegistry, DocumentStatus
+from privacy.errors import DocumentConflict
+from privacy.models import Permission
+from privacy.repository import WorkingPrivacyRepository
+from web_api.app import create_app
+from web_api.commerce.max_images import MaxImageProvider, builder_catalog, card_design
+from web_api.commerce.max_songs import MaxSongProvider
+from web_api.config import APISettings
+from web_api.privacy_backend import WorkingWebPrivacy
+from web_api.security import APIError
+from test_account_linking import link_env
+
+
+def test_private_manifest_exact_bytes_and_atomic_replay(tmp_path):
+    tmp_path.chmod(0o700)
+    texts = []
+    for kind in Permission:
+        body = f'Синтетический текст {kind.value}\n\n'
+        path = tmp_path / f'{kind.value}.txt'
+        path.write_text(body)
+        path.chmod(0o600)
+        texts.append(dict(kind=kind, version='2026.12.04', language='ru', sha256=sha256(body.encode()).hexdigest()))
+    raw = json.dumps(texts).encode()
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_bytes(raw)
+    manifest.chmod(0o600)
+    entries = read_bundle(tmp_path, sha256(raw).hexdigest())
+    repo = WorkingPrivacyRepository.initialize(tmp_path / 'consents.sqlite3')
+    registry = DocumentRegistry(repo)
+    docs = registry.install_approved(entries)
+    assert all(doc.status is DocumentStatus.APPROVED for doc in docs)
+    assert registry.current(Permission.MARKETING) is None
+    active = registry.install_approved(entries, activate=True)
+    assert tuple(doc.reference for doc in active) == tuple(doc.reference for doc in docs)
+    assert registry.install_approved(entries, activate=True) == active
+    registry.retire(active[-1].reference.document_id)
+    with pytest.raises(DocumentConflict):
+        registry.install_approved([(*entries[0][:1], '2026.12.05', *entries[0][2:]), entries[-1]], activate=True)
+    assert registry.current(entries[0][0]) == active[0]
+    with pytest.raises(ValueError):
+        read_bundle(tmp_path, '0' * 64)
+    manifest.chmod(0o644)
+    with pytest.raises(ValueError):
+        read_bundle(tmp_path, sha256(raw).hexdigest())
+
+
+def approved_env(tmp_path):
+    tmp_path.chmod(0o700)
+    repo = WorkingPrivacyRepository.initialize(tmp_path / 'consents.sqlite3')
+    return APISettings(tmp_path / 'accounts.sqlite3', b'k' * 32,
+                       web_privacy_enabled=True, web_privacy_registry=repo.path)
+
+
+def test_production_privacy_uses_working_registry_without_enabling_commerce(tmp_path):
+    app = create_app(approved_env(tmp_path), sender=SimpleNamespace(send=AsyncMock()))
+    assert type(app.state.privacy) is WorkingWebPrivacy
+    assert not hasattr(app.state, 'commerce')
+
+
+def test_shared_card_design_uses_actual_max_prompts():
+    from postcard_builder import build_prompt
+
+    assert builder_catalog()['max_photos'] == 6
+    for event, group in builder_catalog()['templates'].items():
+        for _, name in group:
+            data = {'template': name, 'photo': True}
+            actual = card_design(event, template=name, has_photo=True)
+            assert actual is None if name.startswith('ny_') else actual == build_prompt(data)
+    with pytest.raises(APIError):
+        card_design('mother', template='mode_ny', has_photo=True)
+
+
+def png(size, color):
+    data = BytesIO()
+    Image.new('RGB', size, color).save(data, format='PNG')
+    return data.getvalue()
+
+
+async def test_real_card_adapter_uses_max_sdk_for_several_faces(monkeypatch, tmp_path):
+    from media_policy import Policy
+    from web_api.account_data.media import Asset, version
+
+    sources = []
+    for number in range(2):
+        data = png((160, 240), 'skyblue')
+        path = tmp_path / f'{number}.png'
+        path.write_bytes(data)
+        sources.append(Asset(path, 'image', len(data), version(path.stat()), sha256(data).hexdigest()))
+    monkeypatch.setattr('private_media.generation_policy', lambda *args: None)
+    monkeypatch.setattr('web_api.commerce.provider_scope.select_policy',
+                        lambda config, user, product, op, **options: Policy(product, 'private', user.namespace, user.identifier, op))
+    monkeypatch.setattr('media_policy.PolicyStore.bind', lambda self, selected: selected)
+    monkeypatch.setattr('web_api.commerce.max_images.load_style_reference', lambda scene: None)
+    import base64
+
+    encoded = base64.b64encode(png((1024, 1536), 'black')).decode()
+    response = SimpleNamespace(status_code=200, json=lambda: {'data': [{'b64_json': encoded}]})
+    edit = AsyncMock(return_value=SimpleNamespace(http_response=response))
+
+    @asynccontextmanager
+    async def client(config):
+        yield SimpleNamespace(images=SimpleNamespace(with_raw_response=SimpleNamespace(edit=edit)))
+
+    monkeypatch.setattr(image_service, '_image_api_client', client)
+    config = SimpleNamespace(private_media_storage_verified=True, private_media_read_only=False,
+                             image_api_key='synthetic-key', image_model='gpt-image-1', image_quality='high')
+    adapter = MaxImageProvider(config)
+    owner, order = str(uuid4()), str(uuid4())
+    opts = dict(event='newyear', template='ny_stage_stars', sources=sources, people=2,
+                age='adult_or_mixed', greeting='С Новым годом! ✨')
+    result = await adapter.card(owner, order, 'job-1', authorize=AsyncMock(return_value=True), **opts)
+    with Image.open(BytesIO(result)) as image:
+        assert image.width * 4 == image.height * 3 and image.width >= 1020
+    request = edit.await_args.kwargs
+    assert 'exactly 2 distinct people' in request['prompt']
+    assert [item[0] for item in request['image']] == ['identity-1.jpg', 'identity-2.jpg']
+    permission = AsyncMock(side_effect=(True, False))
+    with pytest.raises(image_service.ImageGenerationError):
+        await adapter.card(owner, order, 'job-2', authorize=permission, **opts)
+    assert edit.await_count == 1
+
+
+async def test_song_provider_does_not_download_unverified_cdn(monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr('web_api.commerce.max_songs.generation_scope', lambda *args: nullcontext())
+    submit = AsyncMock(return_value='task-1')
+    fetch = AsyncMock(return_value={'status': 'SUCCESS', 'data': [{'audioUrl': 'https://other.invalid/track.mp3'}]})
+    monkeypatch.setattr('audio_service.generate_song', submit)
+    monkeypatch.setattr('audio_service.fetch_song', fetch)
+    config = SimpleNamespace(private_media_storage_verified=True, private_media_read_only=False)
+    adapter = MaxSongProvider(config, ('audio.example.test',))
+    row = dict(product='song_full', owner=str(uuid4()), id=str(uuid4()), provider_job='task-1',
+               tags='style', title='song', lyrics='text')
+    permission = AsyncMock(return_value=True)
+    assert await adapter.submit(row, permission) == 'task-1'
+    submit.assert_awaited_once_with('text', 'style', 'song')
+    with pytest.raises(APIError, match='unverified_provider_host'):
+        await adapter.poll(row, permission)
+    fetch.assert_awaited_once_with('task-1')
+    permission.return_value = False
+    assert await adapter.poll(row, permission) is None
+    assert fetch.await_count == 1
+
+
+async def test_closed_account_login_and_consent_cannot_activate_commerce(tmp_path, link_env, monkeypatch):
+    from dataclasses import replace
+    import asyncio
+
+    import httpx
+
+    from test_max_link_api import ORIGIN, logged
+    from test_web_privacy import challenge, decide
+    from web_api import closed_runtime
+    prefs = tmp_path / 'approved'
+    prefs.mkdir(mode=0o700)
+    settings = replace(approved_env(prefs), database=link_env.path)
+    repo = WorkingPrivacyRepository(settings.web_privacy_registry)
+    text = 'Синтетическое согласие.\n'
+    [doc] = DocumentRegistry(repo).install_approved([
+        (Permission.PERSONAL_DATA, '2026.12.04', 'ru', sha256(text.encode()).hexdigest(), text),
+    ], activate=True)
+    monkeypatch.setattr(APISettings, 'from_env', lambda: settings)
+    monkeypatch.setattr('web_api.closed_runtime.SMTPSettings.from_env', lambda: object())
+    monkeypatch.setattr('web_api.closed_runtime.SMTPEmailSender', lambda _: link_env.sender)
+    monkeypatch.setenv('BOTMAX_CLOSED_SMTP_APPROVED', 'true')
+    monkeypatch.setenv('BOTMAX_CLOSED_SMTP_RECIPIENTS', 'alice@example.test')
+    app = closed_runtime.closed_app()
+    transport = httpx.ASGITransport(app=app, client=('203.0.113.1', 17))
+    async with httpx.AsyncClient(transport=transport, base_url=ORIGIN) as client:
+        unauthenticated = await client.get('/api/v1/account/privacy/documents')
+        assert unauthenticated.status_code == 401
+        headers = await logged(client, link_env)
+        cookies = client.cookies
+        assert cookies.get('__Host-wish_session')
+        item = await client.get(f'/api/v1/account/privacy/documents/{doc.reference.document_id}')
+        assert item.json()['text'] == text and item.headers['cache-control'] == 'no-store'
+        token = await challenge(client, headers, doc)
+        assert (await decide(client, headers, token)).json()['receipt']['document']['version'] == '2026.12.04'
+        replies = await asyncio.gather(*(client.get('/api/v1/me') for _ in range(24)))
+        assert all(reply.status_code == 200 and reply.json() == replies[0].json() for reply in replies)
+        assert (await client.get('/api/v1/commerce/offers')).status_code == 404
+        assert (await client.get('/docs')).status_code == 404
+
+
+async def test_max_working_ui_records_exact_terms_in_verified_dialog(tmp_path):
+    from test_privacy_max import max_event, sdk_bot, payloads, ACTOR
+    from privacy.max_adapter import WorkingMaxPrivacyAdapter
+    from privacy.models import Scope
+    from privacy.service import PrivacyService
+
+    tmp_path.chmod(0o700)
+    repo = WorkingPrivacyRepository.initialize(tmp_path / 'max-consents.sqlite3')
+    body = 'Синтетическая оферта\n\n'
+    [doc] = DocumentRegistry(repo).install_approved([
+        (Permission.TERMS, '2026.12.04', 'ru', sha256(body.encode()).hexdigest(), body),
+    ], activate=True)
+    bot = sdk_bot()
+    adapter = WorkingMaxPrivacyAdapter(repo.path)
+    other = max_event(bot, 'pv:doc:1', kind='chat')
+    await adapter.callback(other, photo_start_allowed=False)
+    bot.send_message.assert_not_called()
+    await adapter.callback(max_event(bot, 'pv:doc:1'), photo_start_allowed=False)
+    assert any(call.kwargs['text'] == body for call in bot.send_message.await_args_list)
+    await adapter.callback(max_event(bot, payloads(bot)['Принять оферту']), photo_start_allowed=False)
+    latest, active, allowed = PrivacyService(repo).consent_status(ACTOR, Permission.TERMS, Scope())
+    assert active and allowed and latest.document == doc.reference
+
+
+def test_preflight_sees_local_only_production_commits(tmp_path):
+    import runpy
+    import subprocess
+    from pathlib import Path
+
+    def git(path, *args):
+        return subprocess.check_output(['git', '-C', str(path), *args], stderr=subprocess.DEVNULL).decode().strip()
+
+    production = tmp_path / 'max'
+    candidate = tmp_path / 'web'
+    production.mkdir()
+    git(production, 'init')
+    for key, value in (('user.email', 'synthetic@example.test'), ('user.name', 'Synthetic')):
+        git(production, 'config', key, value)
+    (production / 'price.py').write_text('PRICE = 1\n')
+    git(production, 'add', '.')
+    git(production, 'commit', '-m', 'base')
+    git(tmp_path, 'clone', str(production), str(candidate))
+    for key, value in (('user.email', 'synthetic@example.test'), ('user.name', 'Synthetic')):
+        git(candidate, 'config', key, value)
+    (production / 'price.py').write_text('PRICE = 2\n')
+    git(production, 'commit', '-am', 'local price')
+    (candidate / 'release.py').write_text('RELEASE = True\n')
+    git(candidate, 'add', '.')
+    git(candidate, 'commit', '-m', 'candidate')
+    compare = runpy.run_path(str(Path(__file__).parents[1] / 'ops/web-commercial/release-review.py'))['compare']
+    result = compare(candidate, production, git(candidate, 'rev-parse', 'HEAD'), git(production, 'rev-parse', 'HEAD'))
+    assert not result['exact_production_ancestor']
+    assert result['changed_on_max'] == result['max_paths_differ'] == 1
+    assert result['both_edited_and_different'] == 0

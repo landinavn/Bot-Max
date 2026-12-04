@@ -3,6 +3,7 @@ import type { Entitlements, Order, Overview, Page, Product, Work } from "./data.
 const prefix = "/api/v1";
 const privacy = "/account/privacy";
 const linking = "/account/max-link";
+const fixture = import.meta.env.DEV && import.meta.env.MODE === "account-test";
 
 export interface Account { id: string; created_at: string }
 export interface Identity { provider: string; verified: boolean }
@@ -80,6 +81,10 @@ const messages: Record<string, string> = {
   quote_changed: "Стоимость изменилась или ещё не согласована. Обновите заказ перед оплатой.",
   invalid_service_options: "Проверьте выбранный сюжет и данные заказа.",
   invalid_service_result: "Не удалось принять готовый файл. Проверьте формат и размер.",
+  studio_review_out_of_sequence: "Дождитесь согласования текущего этапа.",
+  studio_revision_changed: "Редакция изменилась. Обновите список версий.",
+  studio_final_approval_required: "Для выдачи нужен согласованный файл итоговой версии.",
+  invalid_studio_stage: "Проверьте описание и контрольную сумму файла.",
   photo_permission_required: "Откройте документы заказа и подтвердите необходимые согласия.",
   invalid_cursor: "Эта страница больше недоступна. Откройте список снова.",
   not_found: "Объект не найден.",
@@ -158,7 +163,8 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       const result = await sameOrigin<T>(path, signal, body, token);
       if (protectedRequest && path !== prefix + "/me" &&
           (body === undefined || path.startsWith(prefix + "/commerce/") || path.startsWith(prefix + "/admin/") ||
-            path.startsWith("/__account-test/payments/"))) {
+            ((import.meta.env.DEV && import.meta.env.MODE === "account-test")
+              && path.startsWith("/__account-test/payments/")))) {
         await ensureAccount(signal, expectedAccount);
       }
       if (signal.aborted) throw new ApiError("unavailable");
@@ -245,12 +251,17 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       privateMedia<T>(prefix + "/admin/fulfillment/" + encodeURIComponent(id) + "/results/" + slot,
         signal, { file, progress }) as Promise<T>,
     fulfillmentAdminGet: <T,>(id?: string) => get<T>("/admin/fulfillment" + (id ? "/" + encodeURIComponent(id) : "")),
+    studioGet: <T,>(id: string, operator: boolean) =>
+      get<T>((operator ? "/admin" : "/commerce") + "/fulfillment/" + encodeURIComponent(id) + "/studio"),
+    studioPost: <T,>(id: string, operator: boolean, value: object) =>
+      post<T>((operator ? "/admin" : "/commerce") + "/fulfillment/" + encodeURIComponent(id) + "/studio", value),
     fulfillmentQuote: <T,>(id: string, amount: number) => post<T>("/admin/fulfillment/" + encodeURIComponent(id) + "/quote", { amount_kopecks: amount }),
     adminGet: <T,>(query: string) => get<T>("/admin/commerce" + (query ? "?" + query : "")),
     commerceGet: <T,>(path: string) => get<T>("/commerce" + path),
     commercePost: <T,>(path: string, body: object) => post<T>("/commerce" + path, body),
-    fixturePayment: <T,>(id: string, token: string, scenario: string) =>
-      request<T>("/__account-test/payments/" + encodeURIComponent(id), { token, scenario }),
+    fixturePayment: <T,>(id: string, token: string, scenario: string) => fixture
+      ? request<T>("/__account-test/payments/" + encodeURIComponent(id), { token, scenario })
+      : Promise.reject(new ApiError("not_found")),
     requestCode: (email: string) => request<EmailChallenge>(prefix + "/auth/email/request", { email }, false),
     async verify(challenge_id: string, code: string) {
       const signal = session.signal;
@@ -280,7 +291,9 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       post<Decision>(privacy + (action === "revoke" ? "/withdraw" : "/decision"), { challenge }),
     history: (before?: string) => get<History>(privacy + "/history?" + new URLSearchParams({ limit: "5", ...(before && { before }) })),
     deletionInfo: () => get<DeletionInfo>(privacy + "/deletion-info"),
-    fixtureInbox: (challenge_id: string) => request<{ code: string }>("/__account-test/inbox", { challenge_id }, false),
+    fixtureInbox: (challenge_id: string) => fixture
+      ? request<{ code: string }>("/__account-test/inbox", { challenge_id }, false)
+      : Promise.reject(new ApiError("not_found")),
     overview: () => get<Overview>("/account/overview"),
     entitlements: () => get<Entitlements>("/account/entitlements"),
     orders: (cursor?: string) => get<Page<Order>>("/account/orders" + (cursor ? "?" + new URLSearchParams({ cursor }) : "")),
@@ -290,7 +303,9 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       return get<Page<Work>>("/account/works" + (query.size ? "?" + query : ""));
     },
     work: (id: string) => get<Work>("/account/works/" + encodeURIComponent(id)),
-    fixtureMax: (code: string, operation_id: string) => request<{ status: "ok" }>("/__account-test/max", { code, operation_id }),
+    fixtureMax: (code: string, operation_id: string) => fixture
+      ? request<{ status: "ok" }>("/__account-test/max", { code, operation_id })
+      : Promise.reject(new ApiError("not_found")),
   };
 }
 export type AccountApi = ReturnType<typeof createAccountApi>;

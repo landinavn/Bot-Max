@@ -1,3 +1,4 @@
+import asyncio
 import subprocess
 from types import SimpleNamespace
 from uuid import uuid4
@@ -11,6 +12,7 @@ from accounts.migrations import migrate
 from payment_receipts.ed25519 import public_pin
 from payment_receipts.guard import install_target_guard
 from payment_receipts.live import LiveSettlement
+from payment_receipts.live_links import SplitWebCheckout, link_action
 from payment_receipts.split import Endpoint, SplitPayment, Writer, signer_action, writer_action
 from payment_receipts.witness import IndependentWitness
 from prodamus import ProdamusPayments, sign_payload
@@ -49,7 +51,8 @@ class LocalPayformReply:
         return Session()
 
 
-async def test_production_shape_uses_common_form_signature_receipt_and_distinct_grants(tmp_path, monkeypatch):
+@pytest.mark.parametrize('broker', [False, True])
+async def test_production_shape_uses_common_form_signature_receipt_and_distinct_grants(tmp_path, monkeypatch, broker):
     cfg = SimpleNamespace(prodamus_domain='fixture.payform.ru', prodamus_secret_key='synthetic-form-key',
                           prodamus_return_url='https://max.ru/example_bot',
                           prodamus_webhook_url='https://app.wish-bot.ru/prodamus/webhook', bot_link='https://max.ru/example_bot')
@@ -97,8 +100,23 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     monkeypatch.setattr(SplitPayment, 'apply', apply)
 
     cmd = str(uuid4())
-    checkout = await scope.web.create(owner, package='three', command=cmd)
-    assert checkout == await scope.web.create(owner, package='three', command=cmd)
+    if broker:
+        dispatch = link_action(scope, issue_enabled=True)
+
+        async def ipc(endpoint, data, *, timeout):
+            assert endpoint == profile.signer and timeout >= 30
+            return await dispatch(data)
+
+        monkeypatch.setattr('payment_receipts.live_links.request_role', ipc)
+        checkout_service = SplitWebCheckout(scope.web.store, profile.signer, issue_enabled=True)
+        await asyncio.gather(*(checkout_service.create(owner, package='three', command=cmd) for _ in range(8)))
+    else:
+        checkout_service = scope.web
+    checkout = await checkout_service.create(owner, package='three', command=cmd)
+    assert checkout == await checkout_service.create(owner, package='three', command=cmd)
+    if broker:
+        with pytest.raises(ValueError):
+            await dispatch({'owner': str(uuid4()), 'order_num': checkout.intent.order.order_num})
     assert len(payform.requests) == 1
     outgoing = payform.requests[0]
     assert outgoing.host == 'fixture.payform.ru'
@@ -121,3 +139,19 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     async with aiosqlite.connect(web_db) as db:
         assert await (await db.execute('SELECT source FROM entitlement_events')).fetchall() == [('payment.prodamus',)]
     assert await scope.ledger.get_available(owner, 'image_credit', 'postcard') == 3
+
+    if broker:
+        original = LocalPayformReply.content
+
+        async def lost(self, size):
+            async for _ in original(self, size):
+                yield b"partial"
+                raise TimeoutError
+
+        monkeypatch.setattr(LocalPayformReply, 'content', lost)
+        command = str(uuid4())
+        failed = await checkout_service.create(owner, package='one', command=command)
+        assert failed.state == 'link_unknown'
+        restarted = SplitWebCheckout(scope.web.store, profile.signer, issue_enabled=True)
+        assert failed == await restarted.create(owner, package='one', command=command)
+        assert len(payform.requests) == 2

@@ -210,6 +210,8 @@ class IndependentWitness:
 
 def _registry_hash(db):
     protected = ('receipts', 'order_claims', 'reconciliation_required', 'operator_decisions', 'manual_recoveries')
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='live_link_requests'").fetchone():
+        protected += ('live_link_requests',)
     return digest([sorted([tuple(row) for row in db.execute(f'SELECT * FROM {table}')], key=repr)
                    for table in protected])
 
@@ -227,6 +229,10 @@ class MandatoryRegistry(ReceiptRegistry):
         identity = super().provision()
         with closing(_open(self.path)) as db, db:
             db.execute('CREATE TABLE witnessed_registry(sequence INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL) STRICT')
+            if self.grant_source == 'payment.prodamus':
+                db.execute("""CREATE TABLE live_link_requests(
+                    order_num TEXT PRIMARY KEY NOT NULL, binding TEXT NOT NULL, link TEXT
+                ) STRICT""")
             snapshot = _registry_hash(db)
             db.execute('INSERT INTO witnessed_registry VALUES (0,?)', (snapshot,))
         self.witness.bind(self.root, identity, snapshot)

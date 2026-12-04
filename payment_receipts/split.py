@@ -119,9 +119,9 @@ def _wire(payload):
     return data
 
 
-async def request(endpoint, payload):
+async def request(endpoint, payload, *, timeout=TIMEOUT):
     try:
-        async with asyncio.timeout(TIMEOUT):
+        async with asyncio.timeout(timeout):
             reader, writer = await asyncio.open_unix_connection(endpoint.path, limit=LIMIT)
             try:
                 if _peer(writer) != endpoint.uid:
@@ -142,12 +142,12 @@ async def request(endpoint, payload):
     raise RegistryUnavailable('Split payment operation incomplete')
 
 
-async def listen(path, allowed_uid, action):
+async def listen(path, allowed_uid, action, *, timeout=TIMEOUT):
     async def handle(reader, writer):
         try:
             if _peer(writer) != allowed_uid:
                 return
-            async with asyncio.timeout(TIMEOUT):
+            async with asyncio.timeout(timeout):
                 try:
                     request = json.loads(await reader.readline())
                     if not isinstance(request, dict):

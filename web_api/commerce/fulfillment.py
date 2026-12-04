@@ -19,6 +19,7 @@ from web_api.security import APIError
 from web_payment_checkout import CheckoutConflict
 
 from .store import index_order, one, timestamp
+from .studio_review import SCHEMA as STUDIO_SCHEMA, StudioReview
 from .upload_storage import read_checked, save_private, thread_call
 
 SCHEMA = (
@@ -108,6 +109,7 @@ class Fulfillment:
         self.store, self.ledger = commerce.store, commerce.data.ledger
         self.privacy = commerce.consent
         self.media = commerce.data.media
+        self.studio = StudioReview(self)
 
     async def install(self):
         async with self.store.write() as db:
@@ -116,6 +118,10 @@ class Fulfillment:
             fields = await db.execute('PRAGMA table_info(web_fulfillment_slots)')
             if not any(row['name'] == 'attempt' for row in await fields.fetchall()):
                 await db.execute('ALTER TABLE web_fulfillment_slots ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt BETWEEN 1 AND 3)')
+            fields = await db.execute('PRAGMA table_info(web_fulfillment_orders)')
+            if not any(row['name'] == 'studio_review' for row in await fields.fetchall()):
+                await db.execute('ALTER TABLE web_fulfillment_orders ADD COLUMN studio_review INTEGER NOT NULL DEFAULT 0 CHECK(studio_review IN (0,1))')
+            await db.execute(STUDIO_SCHEMA)
 
     def offers(self):
         return service_offers(self.store.now(), prefix=self.commerce.payment.scope.web.offer_prefix)
@@ -221,8 +227,9 @@ class Fulfillment:
                     raise APIError(409, 'idempotency_conflict')
                 return previous['id']
             await db.execute('''INSERT INTO web_fulfillment_orders
-                (id,owner,command,product,offer,subject,theme,second_theme,created,expires) VALUES (?,?,?,?,?,?,?,?,?,?)''',
-                             (identifier, owner, command, *values, now, now + UNPAID_SERVICE_WINDOW))
+                (id,owner,command,product,offer,subject,theme,second_theme,created,expires,studio_review)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                             (identifier, owner, command, *values, now, now + UNPAID_SERVICE_WINDOW, int(product == 'multstudio')))
             await index_order(db, owner, identifier, 'web_fulfillment_orders',
                               fixed.name if fixed else QUOTED_PRODUCTS[product], now, product=category(product))
             await self.store.admit_media_retention(db, identifier, owner, now, FULFILLMENT_PRODUCTS[product])
@@ -251,6 +258,7 @@ class Fulfillment:
         stage = 'expired' if row['stage'] == 'draft' and not order and self.store.now() >= row['expires'] else row['stage']
         return dict(id=identifier, product=row['product'], offer=row['offer'], subject=row['subject'], theme=row['theme'],
                     stage=stage, submitted=bool(row['submitted']), amount_kopecks=amount,
+                    studio_review=bool(row['studio_review']),
                     quote_revision=row['quote_revision'], quantity=quantity, photos=photos,
                     photo_limit=(0 if row['subject'] == 'none' else quantity if row['product'] == 'animation'
                                  else 6 if row['product'] in PHOTOS_OPTIONAL else required_photos(row, quantity)),
@@ -565,6 +573,8 @@ class Fulfillment:
             if sha256(data).hexdigest() != job['checksum']:
                 raise APIError(409, 'draft_locked')
             return
+        async with connect(self.store.path, 3, readonly=True) as db:
+            await self.studio.allow_publish(db, row, sha256(data).hexdigest())
         await self._publish(row, job, data, operator=operator)
 
     async def _publish(self, row, job, data, *, operator=None):
@@ -582,6 +592,7 @@ class Fulfillment:
                 return
             if current['state'] not in states:
                 raise APIError(409, 'reconciliation_required')
+            await self.studio.allow_publish(db, row, checksum)
             await self._transition(db, job, 'committed', 'commit', VerifiedOutcome('success', checksum))
             await db.execute("""UPDATE web_fulfillment_slots SET state='ready',checksum=?,size=?,ready_at=?,provider_job=NULL
                 WHERE order_id=? AND slot=?""", (checksum, size, now, row['id'], job['slot']))
@@ -595,6 +606,8 @@ class Fulfillment:
             if finished and finished['ready'] == finished['credits']:
                 await db.execute("UPDATE web_fulfillment_orders SET stage='ready',ready_at=?,details='' WHERE id=?", (now, row['id']))
                 await db.execute(PUBLISH_NOTICE, notice_values(now, row['id'], row['owner']))
+                if row['studio_review']:
+                    await self.studio.minimize(db, row['id'])
             if operator:
                 await self._audit(db, operator, row['id'], 'publish', job['slot'])
 

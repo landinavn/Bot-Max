@@ -11,6 +11,7 @@ const statusText: Record<LinkOperation["status"], string> = {
 };
 
 export function Linking({ api, linked, refreshIdentity }: { api: AccountApi; linked: boolean; refreshIdentity: () => Promise<void> }) {
+  const fixture = import.meta.env.DEV && import.meta.env.MODE === "account-test";
   const [operation, setOperation] = useState<LinkOperation | null>();
   const [started, setStarted] = useState<LinkStart>();
   const [error, setError] = useState("");
@@ -34,28 +35,30 @@ export function Linking({ api, linked, refreshIdentity }: { api: AccountApi; lin
   const pending = operation?.status === "pending" || operation?.status === "max_confirmed";
   const shownCode = operation?.status === "pending" && started?.operation?.operation_id === operation.operation_id ? started : undefined;
   return <div className="account-stack">
-    <Notice>Тестовая привязка проходит в два шага. Согласия, работы и права остаются раздельными. Сообщения в MAX не отправляются.</Notice>
+    <Notice>{fixture
+      ? "Тестовая привязка проходит в два шага. Согласия, работы и права остаются раздельными. Сообщения в MAX не отправляются."
+      : "Подтвердите привязку сначала в личном диалоге с ботом, затем в кабинете."}</Notice>
     <section className="account-card account-stack">
       <h2>{linked ? "Профиль MAX связан" : "Привязать MAX"}</h2>
       {operation && <div aria-live="polite"><Status>{statusText[operation.status]}</Status></div>}
       {error && <p role="alert" className="account-error">{error}</p>}
       {!operation && !linked && <p>Запросите код после входа по email.</p>}
       {shownCode && <div className="account-confirm">
-        <p>В обычном сценарии откройте бота и введите команду <code>{shownCode.command}</code>, затем код отдельным сообщением.</p>
+        <p>Откройте бота и введите команду <code>{shownCode.command}</code>, затем код отдельным сообщением.</p>
         <output className="account-link-code">{shownCode.code}</output>
         <p>Действует до {new Date(operation!.expires_at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}.</p>
         <div className="account-actions">
           <a className="button secondary" href={site.maxUrl} rel="noopener noreferrer" target="_blank">Открыть бота MAX</a>
-          <button className="button" disabled={busy} onClick={() => run(async () => {
+          {fixture && <button className="button" disabled={busy} onClick={() => run(async () => {
             await api.fixtureMax(shownCode.code, operation!.operation_id);
             setStarted(undefined);
             await load();
-          })}>Подтвердить в TEST MAX</button>
+          })}>Подтвердить в TEST MAX</button>}
         </div>
       </div>}
       {operation?.status === "pending" && !shownCode && <p>Код можно посмотреть только при выдаче. Отмените операцию, чтобы получить новый код.</p>}
       {operation?.status === "max_confirmed" && <div className="account-confirm">
-        <p>MAX подтвердил профиль {operation.max_hint ?? "тестового пользователя"}. Подтвердите привязку в кабинете.</p>
+        <p>MAX подтвердил профиль{operation.max_hint ? " " + operation.max_hint : ""}. Подтвердите привязку в кабинете.</p>
         <button className="button" disabled={busy} onClick={() => run(async () => {
           setOperation((await api.confirmLink(operation.operation_id)).operation);
           await refreshIdentity();

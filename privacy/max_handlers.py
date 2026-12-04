@@ -9,7 +9,7 @@ from maxapi.filters.filter import BaseFilter
 from maxapi.types import MessageCallback
 
 from .errors import InvalidPrivacyInput
-from .max_adapter import MaxPrivacyAdapter
+from .max_adapter import MaxPrivacyAdapter, WorkingMaxPrivacyAdapter
 from .models import Namespace
 from .settings import PrivacySettings
 
@@ -99,3 +99,10 @@ def register_max_privacy(dispatcher, *, settings=None, web_roots: tuple[Path, ..
     dispatcher.register_outer_middleware(PhotoLifecycle(adapter, PosterStates.waiting_for_mode))
     dispatcher.include_routers(create_max_router(adapter, idle_state=PosterStates.waiting_for_mode))
     return True
+
+
+def register_working_max_privacy(dispatcher, path: Path) -> None:
+    if not path.is_absolute() or path != path.resolve():
+        logger.warning('Working MAX consent configuration is incompatible.')
+        return
+    dispatcher.include_routers(create_max_router(WorkingMaxPrivacyAdapter(path)))

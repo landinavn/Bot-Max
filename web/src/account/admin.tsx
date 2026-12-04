@@ -4,12 +4,21 @@ import { errorMessage } from "./api.ts";
 import { Notice } from "./panels.tsx";
 import { OperatorFulfillment, productLabels } from "./fulfillment.tsx";
 
+type PurchaseSummary = {
+  buyers: number;
+  repeat_buyers: number;
+  sales: number;
+  amount_kopecks: number;
+  average_kopecks: number | null;
+};
+
 type Report = {
   max_users: number;
   web_accounts: number;
   linked: number;
   can_fulfill: boolean;
-  channels: { channel: string; buyers: number; repeat_buyers: number; sales: number }[];
+  totals: PurchaseSummary;
+  channels: ({ channel: string } & PurchaseSummary)[];
   sales: { channel: string; product: string; sales: number; buyers: number; amount_kopecks: number }[];
   service_jobs: { product: string; stage: string; count: number }[];
   media_lifecycle?: { files: number; deleted: number; manual_holds: number; errors: number; confirmed_freed_bytes: number;
@@ -63,11 +72,12 @@ export function AdminReport({ api }: { api: AccountApi }) {
           {row.channel === "max" ? "MAX" : "Web"} · {labels[row.product] ?? row.product} · {row.sales} продаж · {money.format(row.amount_kopecks / 100)}
         </li>)}
       </ul> : <Notice>За этот период подтверждённых продаж нет.</Notice>}
-      {data.channels.map(channel => {
-        const total = data.sales.filter(row => row.channel === channel.channel).reduce((sum, row) => sum + row.amount_kopecks, 0);
-        return <p key={channel.channel}>{channel.channel === "max" ? "MAX" : "Web"} · Покупателей — {channel.buyers},
-          повторно купили за период — {channel.repeat_buyers}. Средний чек — {money.format(total / channel.sales / 100)}.</p>;
-      })}
+      {data.totals.sales > 0 && <p>Всего — {data.totals.sales} продаж на {money.format(data.totals.amount_kopecks / 100)}.
+        Покупателей — {data.totals.buyers}, повторно купили за период — {data.totals.repeat_buyers}.
+        Средний чек — {money.format((data.totals.average_kopecks ?? 0) / 100)}.</p>}
+      {data.channels.map(channel => <p key={channel.channel}>{channel.channel === "max" ? "MAX" : "Web"} ·
+        Покупателей — {channel.buyers}, повторно купили за период — {channel.repeat_buyers}.
+        Средний чек — {money.format((channel.average_kopecks ?? 0) / 100)}.</p>)}
       <a className="text-link" href={"/api/v1/admin/commerce.csv" + (query ? "?" + query : "")} download>Скачать CSV</a>
       {data.media_lifecycle && <>
         <h3>Хранение медиа</h3>

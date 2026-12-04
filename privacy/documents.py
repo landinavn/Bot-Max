@@ -71,6 +71,49 @@ class DocumentRegistry:
             )
             return self._require(db, document_id)
 
+    def install_approved(self, entries, *, activate=False) -> tuple[Document, ...]:
+        """Install pinned texts together. Replaying a bundle cannot revive old terms."""
+        prepared = []
+        seen = set()
+        for kind, version, language, digest, body in entries:
+            _validate_lookup(kind, language)
+            reference = DocumentRef(str(uuid4()), version, digest)
+            if not isinstance(body, str) or not body.strip() or '\x00' in body:
+                raise InvalidPrivacyInput('Expected nonempty document text.')
+            if sha256(body.encode('utf-8')).hexdigest() != digest:
+                raise InvalidPrivacyInput('Unexpected approved document digest.')
+            if (kind, language) in seen:
+                raise InvalidPrivacyInput('Duplicate document kind and language.')
+            seen.add((kind, language))
+            prepared.append((kind, language, body, reference))
+        if not prepared:
+            raise InvalidPrivacyInput('An empty document bundle cannot be installed.')
+        documents = []
+        with self._repository._transaction(write=True) as db:
+            now = _now()
+            for kind, language, body, ref in prepared:
+                row = db.execute('SELECT * FROM documents WHERE kind=? AND language=? AND version=?',
+                                 (kind, language, ref.version)).fetchone()
+                if row is not None:
+                    doc = _document(row)
+                    if doc.reference.sha256 != ref.sha256 or doc.status in (DocumentStatus.DRAFT, DocumentStatus.RETIRED):
+                        raise DocumentConflict('The stored document cannot be replaced or reactivated.')
+                    identifier = doc.reference.document_id
+                else:
+                    identifier = ref.document_id
+                    db.execute('''INSERT INTO documents (id,kind,version,language,body,sha256,status,created_at,approved_at)
+                                  VALUES (?,?,?,?,?,?,'approved',?,?)''',
+                               (identifier, kind, ref.version, language, body, ref.sha256, now, now))
+                if activate and (row is None or doc.status is DocumentStatus.APPROVED):
+                    current = self._current(db, kind, language)
+                    if row is not None and current is not None and current.approved_at >= doc.approved_at:
+                        raise DocumentConflict('An older approved revision cannot replace the active document.')
+                    db.execute("""UPDATE documents SET status='retired', retired_at=?
+                                  WHERE kind=? AND language=? AND status='active'""", (now, kind, language))
+                    db.execute("UPDATE documents SET status='active',effective_at=? WHERE id=?", (now, identifier))
+                documents.append(self._require(db, identifier))
+        return tuple(documents)
+
     def activate(self, document_id: str) -> Document:
         """Activate now and retire the preceding version in one transaction."""
         validate_uuid(document_id)

@@ -75,8 +75,15 @@ async def snapshot(scope, start, end):
 
     async with read(scope.rights_path) as db:
         registered_web = (await rows(db, 'SELECT COUNT(*) AS count FROM accounts'))[0]['count']
-        linked = (await rows(db, """SELECT COUNT(*) AS count FROM account_identities
-            WHERE provider='max' AND verified_at IS NOT NULL"""))[0]['count']
+        links = await rows(db, """SELECT i.account_id,i.provider_subject FROM account_identities i
+            WHERE i.provider='max' AND i.verified_at IS NOT NULL AND EXISTS (
+              SELECT 1 FROM account_link_operations o WHERE o.account_id=i.account_id
+              AND CAST(o.max_user_id AS TEXT)=i.provider_subject AND o.state='completed'
+              AND o.completed_at IS NOT NULL AND o.max_confirmed_at IS NOT NULL)
+            ORDER BY i.id LIMIT 50001""")
+        if len(links) > 50000:
+            raise APIError(422, 'report_period_too_large')
+        linked_max = {item['provider_subject']: item['account_id'] for item in links}
         for order, receipt, product in settled:
             saved = await rows(db, 'SELECT owner,amount_kopecks,product FROM web_payment_orders WHERE order_num=?',
                                (order,))
@@ -88,14 +95,29 @@ async def snapshot(scope, start, end):
         if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'"):
             jobs.extend(await rows(db, '''SELECT product,stage,COUNT(*) AS count FROM web_fulfillment_orders
                 GROUP BY product,stage ORDER BY product,stage'''))
+    combined = defaultdict(int)
+    for channel, owners in buyers.items():
+        for owner, number in owners.items():
+            account = owner if channel == 'web' else linked_max.get(str(owner))
+            key = ('web', account) if account is not None else ('max', owner)
+            combined[key] += number
+    revenue = {channel: sum(entry['amount_kopecks'] for (source, _), entry in amounts.items()
+                            if source == channel) for channel in buyers}
     return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
-            'web_accounts': registered_web, 'linked': linked, 'service_jobs': jobs,
-            'channels': [dict(channel=channel, buyers=len(owners),
-                              repeat_buyers=sum(number > 1 for number in owners.values()),
-                              sales=sum(owners.values())) for channel, owners in sorted(buyers.items())],
+            'web_accounts': registered_web, 'linked': len(links), 'service_jobs': jobs,
+            'totals': purchase_summary(combined, sum(revenue.values())),
+            'channels': [dict(channel=channel, **purchase_summary(owners, revenue[channel]))
+                         for channel, owners in sorted(buyers.items())],
             'sales': [dict(channel=channel, product=product, sales=data['sales'],
                            amount_kopecks=data['amount_kopecks'], buyers=len(data['buyers']))
                       for (channel, product), data in sorted(amounts.items())]}
+
+
+def purchase_summary(owners, amount):
+    sales = sum(owners.values())
+    return dict(buyers=len(owners), repeat_buyers=sum(number > 1 for number in owners.values()),
+                sales=sales, amount_kopecks=amount,
+                average_kopecks=(amount + sales // 2) // sales if sales else None)
 
 
 def period(scope, start, end):

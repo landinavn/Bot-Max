@@ -680,10 +680,12 @@ def vision_board_prompt(sphere: str) -> str:
 
 
 async def _generate_image_bytes(
-    photo_url: str, sphere: str, config: Config, count: int = 1, *, prompt_override: str | None = None,
+    photo_url: str | None, sphere: str, config: Config, count: int = 1, *, prompt_override: str | None = None,
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
     image_size: str = '1024x1536', identity_reference_urls: tuple[str, ...] | None = None,
     local_style_reference: bytes | None = None,
+    identity_images: tuple[bytes, ...] | None = None,
+    authorize=None,
 ) -> list[bytes]:
     from private_media import generation_policy
     generation_policy(config, photo_url, style_reference_url, *(style_reference_urls or ()),
@@ -696,29 +698,44 @@ async def _generate_image_bytes(
     if prompt_override is not None:
         prompt = prompt_override
     references = _photosession_style_references(style_reference_url, style_reference_urls)
+    if identity_images is not None and (
+        photo_url is not None or identity_reference_urls is not None or references
+        or not 1 <= len(identity_images) <= MAX_REFERENCES
+    ):
+        raise ValueError('Укажите от 1 до 6 фотографий из одного источника.')
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            if identity_reference_urls is not None:
-                image_input = []
-                for index, url in enumerate((photo_url, *identity_reference_urls), start=1):
-                    data = await _download_photo(session, url)
-                    prepared = await asyncio.to_thread(_prepare_newyear_reference, data)
-                    image_input.append((f"identity-{index}.jpg", prepared, "image/jpeg"))
-                if local_style_reference is not None:
-                    filename, mime = _photo_format(local_style_reference)
-                    extension = filename.rsplit(".", 1)[1]
-                    image_input.append((f"christmas-style.{extension}", local_style_reference, mime))
-            elif photo_url is not None:
-                photo_bytes = await _download_photo(session, photo_url)
-                filename, mime_type = _photo_format(photo_bytes)
-                image_input = (filename, photo_bytes, mime_type)
-                if references:
-                    style_files = []
-                    for index, url in enumerate(references):
-                        style_bytes = await _download_photo(session, url)
-                        style_name, style_mime = _photo_format(style_bytes)
-                        style_files.append((f'style-{index}-' + style_name, style_bytes, style_mime))
-                    image_input = [image_input, *style_files]
+        image_input = None
+        if identity_images is not None:
+            image_input = []
+            for index, data in enumerate(identity_images, start=1):
+                prepared = await asyncio.to_thread(_prepare_newyear_reference, data)
+                image_input.append((f'identity-{index}.jpg', prepared, 'image/jpeg'))
+            if local_style_reference is not None:
+                filename, mime = _photo_format(local_style_reference)
+                image_input.append(('christmas-style-' + filename, local_style_reference, mime))
+        elif photo_url is not None:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+                if identity_reference_urls is not None:
+                    image_input = []
+                    for index, url in enumerate((photo_url, *identity_reference_urls), start=1):
+                        data = await _download_photo(session, url)
+                        prepared = await asyncio.to_thread(_prepare_newyear_reference, data)
+                        image_input.append((f"identity-{index}.jpg", prepared, "image/jpeg"))
+                    if local_style_reference is not None:
+                        filename, mime = _photo_format(local_style_reference)
+                        extension = filename.rsplit(".", 1)[1]
+                        image_input.append((f"christmas-style.{extension}", local_style_reference, mime))
+                else:
+                    photo_bytes = await _download_photo(session, photo_url)
+                    filename, mime_type = _photo_format(photo_bytes)
+                    image_input = (filename, photo_bytes, mime_type)
+                    if references:
+                        style_files = []
+                        for index, url in enumerate(references):
+                            style_bytes = await _download_photo(session, url)
+                            style_name, style_mime = _photo_format(style_bytes)
+                            style_files.append((f'style-{index}-' + style_name, style_bytes, style_mime))
+                        image_input = [image_input, *style_files]
         logger.info("HTTP POST OpenAI Images API: генерация %d изображений.", count)
         logger.info(
             "Отправляю запрос с моделью: %s, качество: %s",
@@ -726,7 +743,9 @@ async def _generate_image_bytes(
         )
         logger.info("Эндпоинт API: %s/images/edits, quality: %s", OPENAI_BASE_URL, config.image_quality)
         async with _image_api_client(config) as client:
-            if photo_url is None:
+            if authorize is not None and not await authorize():
+                raise ImageGenerationError('Разрешение на генерацию больше не действует.')
+            if image_input is None:
                 raw = await client.images.with_raw_response.generate(
                     model=config.image_model, quality=config.image_quality,
                     prompt=prompt, size=image_size,
@@ -774,7 +793,7 @@ async def _generate_image_bytes(
                 image_bytes = base64.b64decode(encoded, validate=True)
             else:
                 from service_recovery import generation_approved
-                if generation_approved():
+                if authorize is not None or generation_approved():
                     raise ValueError("Reviewed postcard route requires inline image bytes")
                 image_url = item["url"]
                 if not isinstance(image_url, str):
@@ -1794,9 +1813,14 @@ async def generate_builder_postcard(photo_url, prompt, card_text, *, newyear_tem
         kwargs = dict(crop_newyear=True)
         if photo_url:
             kwargs.update(identity_reference_urls=(), local_style_reference=reference)
-    if not prompt.endswith(POSTCARD_REFERENCE_RULES):
-        prompt += "\n\n" + POSTCARD_REFERENCE_RULES
-    if not photo_url:
-        prompt += " No personal reference image was supplied: invent a natural, fictional subject matching the occasion."
+    prompt = finish_builder_prompt(prompt, has_photo=bool(photo_url))
     return await _generate_and_store(photo_url, "Открытка", prompt_override=prompt,
                                     postcard_text=card_text, postcard_mode="postcard_builder", **kwargs)
+
+
+def finish_builder_prompt(prompt, *, has_photo):
+    if not prompt.endswith(POSTCARD_REFERENCE_RULES):
+        prompt += "\n\n" + POSTCARD_REFERENCE_RULES
+    if not has_photo:
+        prompt += " No personal reference image was supplied: invent a natural, fictional subject matching the occasion."
+    return prompt

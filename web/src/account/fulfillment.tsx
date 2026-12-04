@@ -13,6 +13,7 @@ export type FulfillmentOrder = {
   theme: string;
   stage: "draft" | "processing" | "manual" | "ready" | "expired";
   submitted: boolean;
+  studio_review: boolean;
   amount_kopecks: number | null;
   quote_revision: string | null;
   quantity: number;
@@ -286,6 +287,7 @@ export function MediaServices({ api, initial }: { api: AccountApi; initial?: Ful
           Повторить без оплаты</button>}
       </li>)}</ul>}
       {(order.stage === "ready" || continuing) && order.slots.some(slot => slot.work) && <FulfillmentWorks api={api} order={order} />}
+      {order.studio_review && (order.stage === "manual" || order.stage === "ready") && <StudioReviews api={api} order={order} />}
       <div className="account-actions">
         <button className="text-link" disabled={request.busy} onClick={() => void request.run(async () => setOrder(
           await api.commerceGet<FulfillmentOrder>(path)))}>Обновить статус</button>
@@ -327,6 +329,7 @@ export function OperatorFulfillment({ api }: { api: AccountApi }) {
     {order && <>
       <h3>{productLabels[order.product]}</h3>
       <p>{stageLabels[order.stage]} · {formatPrice(order.amount_kopecks)}</p>
+      {order.studio_review && (order.stage === "manual" || order.stage === "ready") && <StudioReviews api={api} order={order} operator />}
       {order.details?.note && <p>{order.details.note}</p>}
       {order.details?.caption && <p>{order.details.caption}</p>}
       {(order.stage === "manual" || order.stage === "draft" || order.slots.some(slot => slot.state === "held")) &&
@@ -350,5 +353,71 @@ export function OperatorFulfillment({ api }: { api: AccountApi }) {
           }} />
       </label>)}
     </>}
+  </section>;
+}
+
+const studioSteps = {
+  script: "Сценарий", characters: "Персонажи", scenes: "Сцены",
+  preview: "Описание промежуточного результата", final: "Итоговая версия",
+} as const;
+type StudioStage = keyof typeof studioSteps;
+type Review = {
+  stage: StudioStage; revision: number; digest: string;
+  body: { description?: string; scenes?: { title?: string; visual?: string }[]; checksum?: string } | null;
+  decision: "approve" | "changes" | null;
+};
+type ReviewList = { items: Review[] };
+
+function StudioReviews({ api, order, operator = false }: { api: AccountApi; order: FulfillmentOrder; operator?: boolean }) {
+  const request = useRequest();
+  const [items, setItems] = useState<Review[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [proposal, setProposal] = useState("");
+  const [checksum, setChecksum] = useState("");
+  const latest = new Map(items.map(item => [item.stage, item]));
+  const activeStage = (Object.keys(studioSteps) as StudioStage[]).find(stage => latest.get(stage)?.decision !== "approve");
+  const pending = activeStage && latest.get(activeStage);
+  function received(result: ReviewList) {
+    setItems(result.items);
+    setLoaded(true);
+  }
+
+  return <section className="account-card account-stack">
+    <h3>Согласование Мультстудии</h3>
+    {request.error && <p role="alert" className="account-error">{request.error}</p>}
+    <button className="text-link" type="button" disabled={request.busy} onClick={() =>
+      void request.run(async () => received(await api.studioGet<ReviewList>(order.id, operator)))}>Обновить версии</button>
+    {loaded && items.length === 0 && <p>Оператор ещё не предложил первую версию.</p>}
+    {items.map(item => <article key={item.stage + "-" + item.revision}>
+      <h4>{studioSteps[item.stage]} · версия {item.revision}</h4>
+      {item.body?.description && <p>{item.body.description}</p>}
+      {item.body?.scenes && <ol>{item.body.scenes.map((scene, index) => <li key={index}>{scene.title} {scene.visual}</li>)}</ol>}
+      {item.decision && <Status>{item.decision === "approve" ? "Согласовано" : "Запрошены правки"}</Status>}
+      {!operator && order.stage === "manual" && item === pending && item.decision === null && <div className="account-actions">
+        {(["approve", "changes"] as const).map(action => <button key={action} type="button" className="button secondary"
+          disabled={request.busy} onClick={() => void request.run(async () => received(await api.studioPost<ReviewList>(order.id, false, {
+            stage: item.stage, revision: item.revision, digest: item.digest, action,
+          })))}>{action === "approve" ? "Согласовать" : "Запросить правки"}</button>)}
+      </div>}
+    </article>)}
+    {loaded && operator && order.stage === "manual" && activeStage && (!pending || pending.decision === "changes") &&
+      <form className="account-form" onSubmit={event => {
+        event.preventDefault();
+        void request.run(async () => {
+          let content: object;
+          if (activeStage === "scenes") content = { scenes: JSON.parse(proposal) };
+          else content = { description: proposal, ...(activeStage === "final" && { checksum }) };
+          received(await api.studioPost<ReviewList>(order.id, true, { stage: activeStage, content }));
+          setProposal(""); setChecksum("");
+        });
+      }}>
+        <label className="account-field">{activeStage === "scenes" ? "Сцены в формате JSON" : studioSteps[activeStage]}
+          <textarea required maxLength={2800} value={proposal} onChange={event => setProposal(event.target.value)} />
+        </label>
+        {activeStage === "final" && <label className="account-field">SHA-256 итогового MP4
+          <input required pattern="[a-f0-9]{64}" maxLength={64} value={checksum} onChange={event => setChecksum(event.target.value)} />
+        </label>}
+        <button className="button" disabled={request.busy}>Предложить редакцию</button>
+      </form>}
   </section>;
 }

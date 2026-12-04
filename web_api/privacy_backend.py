@@ -1,11 +1,11 @@
-"""Explicit fixture authority for the Web consent adapter."""
+"""Web consent adapter with distinct working and fixture authorities."""
 
 from contextlib import contextmanager
 
 from privacy.errors import DocumentUnavailable, PrivacyAccessDenied, RegistryUnavailable
 from privacy.models import Action, DocumentRef, Permission, Purpose, Scope
 from privacy.registry_executor import run_synthetic
-from privacy.repository import PostcardPilotRepository
+from privacy.repository import PostcardPilotRepository, WorkingPrivacyRepository
 from privacy.service import PrivacyService
 from privacy.working_owner import shared_anchor
 
@@ -71,10 +71,8 @@ def _scope(permission):
     return Scope(purpose=purpose)
 
 
-class SyntheticWebPrivacy:
-    def __init__(self, repository: WebPilotRepository):
-        if type(repository) is not WebPilotRepository:
-            raise ValueError('Expected the dedicated Web fixture authority.')
+class WebPrivacy:
+    def __init__(self, repository):
         self.service = PrivacyService(repository)
 
     async def run(self, function, *, priority=False):
@@ -140,3 +138,17 @@ class SyntheticWebPrivacy:
         rows = self.service.history(actor, limit=limit + 1, before_receipt=before)
         return {'events': [receipt(event) for event in rows[:limit]],
                 'next_before': rows[limit - 1].request_id if len(rows) > limit else None}
+
+
+class SyntheticWebPrivacy(WebPrivacy):
+    def __init__(self, repository: WebPilotRepository):
+        if type(repository) is not WebPilotRepository:
+            raise ValueError('Expected the dedicated Web fixture authority.')
+        super().__init__(repository)
+
+
+class WorkingWebPrivacy(WebPrivacy):
+    def __init__(self, repository: WorkingPrivacyRepository):
+        if type(repository) is not WorkingPrivacyRepository:
+            raise ValueError('Expected the dedicated working authority.')
+        super().__init__(repository)

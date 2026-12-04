@@ -42,6 +42,9 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS web_service_drafts (
     UNIQUE(owner,command)
 ) STRICT"""
 READY_FOR_DOWNLOAD = LEGACY_WEB_AUDIO_WINDOW
+LYRIC_REQUESTS = """CREATE TABLE IF NOT EXISTS web_service_lyric_requests (
+    draft_id TEXT PRIMARY KEY NOT NULL REFERENCES web_service_drafts(id) ON DELETE CASCADE
+) STRICT"""
 
 
 class SongRejected(RuntimeError):
@@ -60,6 +63,7 @@ class ServiceOrders:
     async def install(self):
         async with self.store.write() as db:
             await db.execute(SCHEMA)
+            await db.execute(LYRIC_REQUESTS)
             columns = {row['name'] for row in await (await db.execute("PRAGMA table_info(web_service_drafts)")).fetchall()}
             for field in ('source_work', 'source_draft', 'audio_work'):
                 if field not in columns:
@@ -168,6 +172,7 @@ class ServiceOrders:
                               product='musical-postcards' if mode else 'songs')
         return identifier
 
+    @fenced
     async def draft_lyrics(self, owner, identifier):
         await self._require(owner)
         async with self.store.write() as db:
@@ -182,8 +187,18 @@ class ServiceOrders:
         ):
             raise APIError(409, 'payment_required')
         async with self.store.write() as db:
-            lyrics = self.provider.review_text(SONGS.get(row['product'], 'gift'))
-            validate_lyrics(lyrics, SONGS.get(row['product'], 'gift'))
+            row = await self._mutable(db, owner, identifier)
+            if row['stage'] != 'review' or row['lyrics']:
+                return
+            claim = await db.execute('INSERT OR IGNORE INTO web_service_lyric_requests VALUES (?)', (identifier,))
+            if claim.rowcount != 1:
+                raise APIError(409, 'lyrics_reconciliation_required')
+        lyrics = await self.provider.review(row, lambda: self.allowed(owner))
+        validate_lyrics(lyrics, SONGS.get(row['product'], 'gift'))
+        if not await self.allowed(owner):
+            raise APIError(409, 'consent_required')
+        async with self.store.write() as db:
+            row = await self._mutable(db, owner, identifier)
             await db.execute("UPDATE web_service_drafts SET lyrics=?,updated=? WHERE id=? AND stage='review' AND lyrics IS NULL",
                              (lyrics, self.store.now(), identifier))
 
@@ -367,7 +382,7 @@ class ServiceOrders:
             return True
         if row['stage'] == 'queued':
             try:
-                job = await self.provider.submit(row['lyrics'], row['tags'], row['title'])
+                job = await self.provider.submit(row, lambda: self.allowed(owner))
                 if not isinstance(job, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,150}', job):
                     raise ValueError('Invalid provider job')
             except Exception:
@@ -382,7 +397,7 @@ class ServiceOrders:
                 async with self._paid_input(row, 'audio_work') as (asset, _):
                     data = await thread_call(self._read_bytes, asset)
             else:
-                data = await self.provider.poll(row['provider_job'])
+                data = await self.provider.poll(row, lambda: self.allowed(owner))
         except SongRejected:
             async with self.store.write() as db:
                 current = await self._read(db, owner, identifier)
@@ -534,8 +549,10 @@ class SyntheticSongProvider:
     def __init__(self, fixture):
         self.fixture = fixture
 
-    @staticmethod
-    def review_text(format):
+    async def review(self, row, authorize):
+        if not await authorize():
+            raise APIError(409, 'consent_required')
+        format = SONGS.get(row['product'], 'gift')
         verse = "Сегодня свет\nИ ветер тих"
         chorus = "Звучит напев\nДля тёплых слов\nИ каждый день\nХранит тепло"
         if format == 'fun':
@@ -546,8 +563,12 @@ class SyntheticSongProvider:
         return (f"[Verse 1]\n{verse}\n[Chorus]\n{chorus}\n[Verse 2]\n{verse}\n"
                 f"[Chorus]\n{chorus}\n[Bridge]\n{bridge}\n[Chorus]\n{chorus}")
 
-    async def submit(self, lyrics, tags, title):
-        return sha256((lyrics + '\0' + tags + '\0' + title).encode()).hexdigest()
+    async def submit(self, row, authorize):
+        if not await authorize():
+            raise APIError(409, 'consent_required')
+        return sha256('\0'.join(row[field] for field in ('lyrics', 'tags', 'title')).encode()).hexdigest()
 
-    async def poll(self, job):
+    async def poll(self, row, authorize):
+        if not await authorize():
+            return None
         return await thread_call(self.fixture.read_bytes)

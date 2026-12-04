@@ -62,6 +62,21 @@ class Quote(StrictSchema):
     amount_kopecks: Annotated[int, Field(ge=100,le=100000000)]
 
 
+StudioStage = Literal['script', 'characters', 'scenes', 'preview', 'final']
+
+
+class StudioProposal(StrictSchema):
+    stage: StudioStage
+    content: dict
+
+
+class StudioDecision(StrictSchema):
+    stage: StudioStage
+    revision: Annotated[int, Field(ge=1, le=10)]
+    digest: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
+    action: Literal['approve', 'changes']
+
+
 def fulfillment(request):
     return request.app.state.commerce.fulfillment
 
@@ -223,6 +238,33 @@ async def queue(request: Request):
 @operator_router.get('/{identifier}')
 async def detail(request: Request, identifier: UUIDText):
     return await fulfillment(request).operator_order(await operator(request), identifier)
+
+
+@router.get('/{identifier}/studio')
+async def studio_history(request: Request, identifier: UUIDText):
+    return await fulfillment(request).studio.items(await owner(request), identifier)
+
+
+@router.post('/{identifier}/studio')
+async def studio_decision(request: Request, identifier: UUIDText, body: StudioDecision):
+    actor = await owner(request, change=True)
+    review = fulfillment(request).studio
+    await review.decide(actor, identifier, body.stage, body.revision, body.digest, body.action)
+    return await review.items(actor, identifier)
+
+
+@operator_router.get('/{identifier}/studio')
+async def studio_operator_history(request: Request, identifier: UUIDText):
+    await operator(request)
+    return await fulfillment(request).studio.items(None, identifier)
+
+
+@operator_router.post('/{identifier}/studio')
+async def studio_proposal(request: Request, identifier: UUIDText, body: StudioProposal):
+    actor = await operator(request, change=True)
+    review = fulfillment(request).studio
+    await review.propose(actor, identifier, body.stage, body.content)
+    return await review.items(None, identifier)
 
 
 @operator_router.get('/{identifier}/photo/{slot}')

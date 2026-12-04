@@ -494,13 +494,16 @@ class WebCheckoutService:
         intent = await self.store.claim(owner, order_num, int(self.clock()))
         if intent is not None:
             # The claim and the purchase survived a commit before we can call the transport.
-            fields = self._fields(intent)
             try:
-                link = await request_payform_link(self.endpoint, fields, self.transport.send, allowed_host=self.hostname)
+                link = await self.send_claimed_link(intent)
             except (ClientError, OSError, RuntimeError, ValueError, TypeError, TimeoutError):
                 return await self.return_status(owner, order_num)
             await self.store.complete(intent, link)
         return await self.return_status(owner, order_num)
+
+    async def send_claimed_link(self, intent):
+        return await request_payform_link(self.endpoint, self._fields(intent), self.transport.send,
+                                          allowed_host=self.hostname)
 
     async def return_status(self, owner: str, order_num: str) -> CheckoutView | None:
         """Only read the authenticated owner's checkout after a browser redirect."""

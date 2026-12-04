@@ -137,12 +137,33 @@ async def test_assisted_role_quote_and_manual_delivery(tmp_path, product, filena
         await pay(customer, headers, path, revision=quote.json()['quote_revision'])
         assert not await app.state.commerce.fulfillment.tick()
         data = (FIXTURE / filename).read_bytes()
+        if product == 'multstudio':
+            from hashlib import sha256
+
+            error(await staff.post(before, headers={**ops,'Content-Type':mime}, content=data),
+                  409, 'studio_final_approval_required')
+            for stage in ('script', 'characters', 'scenes', 'preview', 'final'):
+                content = {'description': 'Синтетическое согласование'}
+                if stage == 'scenes':
+                    content = {'scenes': [{'title': 'Двор', 'visual': 'Снег'}]}
+                if stage == 'final':
+                    content['checksum'] = sha256(data).hexdigest()
+                proposal = await staff.post(ADMIN + '/' + identifier + '/studio', headers=ops,
+                                            json={'stage':stage, 'content':content})
+                assert proposal.status_code == 200, proposal.text
+                version = proposal.json()['items'][-1]
+                review = {key: version[key] for key in ('stage','revision','digest')}
+                reply = await customer.post(path + '/studio', headers=headers, json={**review, 'action':'approve'})
+                assert reply.status_code == 200, reply.text
         reply = await staff.post(before, headers={**ops,'Content-Type':mime}, content=data)
         assert reply.status_code == 200 and reply.json()['stage'] == 'ready', reply.text
         assert (await staff.post(before, headers={**ops,'Content-Type':mime}, content=data)).status_code == 200
         assert reply.json()['details'] is None
         work = reply.json()['slots'][0]['work']
         assert (await customer.get('/api/v1/account/works/' + work + '/download')).status_code == 200
+        if product == 'multstudio':
+            reviews = (await customer.get(path + '/studio')).json()['items']
+            assert all(item['body'] is None and item['decision'] == 'approve' for item in reviews)
 
 
 async def test_animation_package_keeps_unspent_slots_and_expires_each_delivery(tmp_path, monkeypatch):

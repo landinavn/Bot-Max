@@ -110,7 +110,10 @@ async def test_start_keeps_webhook_and_skips_workers(emergency, monkeypatch, sal
         monkeypatch.setattr(entrypoint, name, Mock(return_value=SimpleNamespace(run=AsyncMock())))
     await entrypoint.main()
     dispatcher.start_polling.assert_awaited_once_with(max_bot)
-    assert isinstance(dispatcher.register_outer_middleware.call_args_list[0].args[0], hold.EmergencyHoldMiddleware)
+    middleware = [call.args[0] for call in dispatcher.register_outer_middleware.call_args_list]
+    assert isinstance(middleware[0], entrypoint.LifecycleFenceMiddleware)
+    assert isinstance(middleware[1], hold.EmergencyHoldMiddleware)
+    assert sum(isinstance(item, hold.EmergencyHoldMiddleware) for item in middleware) == 1
     assert start_webhook.await_args.kwargs == {'audio_worker': None, 'musical_worker': None}
     entrypoint.configure_studio.assert_not_called()
     for name in worker_names:

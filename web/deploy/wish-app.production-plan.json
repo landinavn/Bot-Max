@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "host": "app.wish-bot.ru",
+  "reviewed_private_and_acme": true,
+  "current_vhost_sha256": "1b1c2ad0129ece2227c6b1d0703be0e7b7d915a44521b4f3b4c1bf6cfc47319e",
+  "candidate_vhost_sha256": "7c93d539729b606206908e7f7a1b3fcf6d89297e1d8a05e1c064edf830ce703b",
+  "current_link_resolved_target": "/var/www/wish-app/releases/public-preview-20261201-231850"
+}

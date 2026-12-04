@@ -48,12 +48,29 @@ def test_file_hash_mismatch_is_rejected(tmp_path):
     with pytest.raises(ValueError,match='checksum'):d.extract_checked(archive,target,meta)
 
 
-@pytest.mark.parametrize('failure',[None,'http','config','reload','disk','hashinput','candidate'])
+def test_http_check_requires_exact_public_legal_texts(tmp_path, monkeypatch):
+    routes = ('/legal/offer/', '/legal/privacy/', '/legal/cookies/', '/legal/photo-rules/', '/contacts/')
+    body = b'Approved synthetic legal text'
+    files = [dict(file=route.strip('/')+'/index.html',sha256=d.digest(body)) for route in routes]
+    calls = []
+
+    def request(route, _):
+        calls.append(route)
+        return (403 if route == '/legal/photo-rules/' else 200), '', body
+
+    monkeypatch.setattr(d, 'http_probe', request)
+    with pytest.raises(RuntimeError, match='/legal/photo-rules/'):
+        d.verify_http(dict(files=files, publicRoutes=[]), tmp_path)
+    assert calls == list(routes[:4])
+
+
+@pytest.mark.parametrize('failure',[None,'http','config','reload','disk','hashinput','candidate','current'])
 def test_switch_and_rollback_preserve_old_release_without_copying(tmp_path,monkeypatch,failure):
     archive,meta=bundle(tmp_path)
     current=tmp_path/'www/current';current.parent.mkdir()
     old=tmp_path/'old';old.mkdir();(old/'kept.txt').write_text('OLD SYNTHETIC RELEASE')
-    current.symlink_to(old)
+    raw_target = '../old'
+    current.symlink_to(raw_target)
     vhost=tmp_path/'wish-app'
     original=b'server {\nserver_name app.wish-bot.ru;\n# original protected routes\n}\n'
     vhost.write_bytes(original)
@@ -80,8 +97,10 @@ def test_switch_and_rollback_preserve_old_release_without_copying(tmp_path,monke
     monkeypatch.setattr(d,'run',run)
     monkeypatch.setattr(d,'verify_http',lambda *_: (_ for _ in ()).throw(RuntimeError('synthetic HTTP failure')) if failure=='http' else None)
     metadata=tmp_path/'metadata.json';metadata.write_text(json.dumps(meta))
+    expected_release = tmp_path/'foreign' if failure == 'current' else old
     plan=tmp_path/'plan.json';plan.write_text(json.dumps(dict(schema=1,host=d.HOST,reviewed_private_and_acme=True,
-        current_vhost_sha256=d.digest(original),candidate_vhost_sha256=d.digest(candidate.read_bytes()),current_link_target=str(old))))
+        current_vhost_sha256=d.digest(original),candidate_vhost_sha256=d.digest(candidate.read_bytes()),
+        current_link_resolved_target=str(expected_release))))
     args=SimpleNamespace(archive=str(archive),metadata=str(metadata),metadata_sha256=d.digest(metadata.read_bytes()),
         plan=str(plan),plan_sha256=d.digest(plan.read_bytes()),candidate_vhost=str(candidate))
     if failure=='disk':
@@ -91,9 +110,10 @@ def test_switch_and_rollback_preserve_old_release_without_copying(tmp_path,monke
     if failure=='candidate':
         candidate.write_text('CHANGED')
     if failure:
-        expected_error=ValueError if failure in ('disk','hashinput','candidate') else RuntimeError
+        expected_error=ValueError if failure in ('disk','hashinput','candidate','current') else RuntimeError
         with pytest.raises(expected_error):d.deploy(args)
         assert current.resolve()==old and vhost.read_bytes()==original
+        assert str(current.readlink()) == raw_target
         assert not releases.exists() or list(releases.iterdir())==[]
     else:
         d.deploy(args)

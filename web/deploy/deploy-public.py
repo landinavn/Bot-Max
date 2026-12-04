@@ -146,6 +146,11 @@ def verify_http(meta, directory):
         status_code, headers, body = http_probe(route, directory)
         if status_code != 200 or 'noindex' in headers or digest(body) != expected[filename]['sha256']:
             raise RuntimeError('Public route validation failed: ' + route)
+    for route in ('/legal/offer/', '/legal/privacy/', '/legal/cookies/', '/legal/photo-rules/', '/contacts/'):
+        filename = route.strip('/') + '/index.html'
+        status_code, _, body = http_probe(route, directory)
+        if status_code != 200 or filename not in expected or digest(body) != expected[filename]['sha256']:
+            raise RuntimeError('Legal or contact route validation failed: ' + route)
     for route, filename in [('/robots.txt','robots.txt'),('/sitemap.xml','sitemap.xml')]:
         code, headers, body = http_probe(route, directory)
         if code != 200 or digest(body) != expected[filename]['sha256']:
@@ -177,7 +182,12 @@ def deploy(args):
     if CURRENT.exists() and not CURRENT.is_symlink():
         raise ValueError('Refuse to replace an existing current directory')
     old_target = os.readlink(CURRENT) if CURRENT.is_symlink() else None
-    if old_target != plan.get('current_link_target'):
+    expected_release = plan.get('current_link_resolved_target')
+    if expected_release is not None:
+        if (not old_target or not Path(expected_release).is_absolute()
+                or CURRENT.resolve(strict=True) != Path(expected_release)):
+            raise ValueError('Current release does not resolve to the reviewed target')
+    elif old_target != plan.get('current_link_target'):
         raise ValueError('Current release pointer differs from the reviewed plan')
     # The reviewed candidate is the complete app-only vhost, not a generic replacement for nginx.conf.
     if HOST.encode() not in candidate or str(CURRENT).encode() not in candidate:
@@ -212,7 +222,8 @@ def deploy(args):
         # Repeat mutable preconditions after acquiring the exclusive operator lock.
         read_pinned(VHOST, plan['current_vhost_sha256'])
         actual_target = os.readlink(CURRENT) if CURRENT.is_symlink() else None
-        if actual_target != old_target:
+        if (actual_target != old_target or expected_release is not None
+                and CURRENT.resolve(strict=True) != Path(expected_release)):
             raise ValueError('Release pointer changed while waiting')
         if shutil.disk_usage(RELEASES).free < meta['unpackedBytes'] + MARGIN:
             raise ValueError('Insufficient free space for one new release and 16 MiB reserve')

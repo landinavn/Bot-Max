@@ -27,7 +27,7 @@ async def administrator(request):
     account = await current_account(request, query_keys={'start', 'end'})
     if account.id not in request.app.state.settings.admin_accounts:
         raise APIError(404, 'not_found')
-    return request.app.state.commerce.payment.scope
+    return request.app.state.commerce.payment.scope, account.id
 
 
 @asynccontextmanager
@@ -40,6 +40,7 @@ async def read(path):
 async def snapshot(scope, start, end):
     await scope._verify_scope()
     amounts = defaultdict(lambda: {'sales': 0, 'amount_kopecks': 0, 'buyers': set()})
+    buyers = defaultdict(lambda: defaultdict(int))
     paid_max = set()
 
     def add(channel, product, owner, amount):
@@ -47,6 +48,7 @@ async def snapshot(scope, start, end):
         entry['sales'] += 1
         entry['amount_kopecks'] += amount
         entry['buyers'].add(owner)
+        buyers[channel][owner] += 1
 
     async with read(scope.max_path) as db:
         for table, product in MAX_TABLES.items():
@@ -83,8 +85,14 @@ async def snapshot(scope, start, end):
             add('web', product, saved[0]['owner'], saved[0]['amount_kopecks'])
         jobs = await rows(db, '''SELECT product,stage,COUNT(*) AS count FROM web_service_drafts
             GROUP BY product,stage ORDER BY product,stage''')
+        if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'"):
+            jobs.extend(await rows(db, '''SELECT product,stage,COUNT(*) AS count FROM web_fulfillment_orders
+                GROUP BY product,stage ORDER BY product,stage'''))
     return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
             'web_accounts': registered_web, 'linked': linked, 'service_jobs': jobs,
+            'channels': [dict(channel=channel, buyers=len(owners),
+                              repeat_buyers=sum(number > 1 for number in owners.values()),
+                              sales=sum(owners.values())) for channel, owners in sorted(buyers.items())],
             'sales': [dict(channel=channel, product=product, sales=data['sales'],
                            amount_kopecks=data['amount_kopecks'], buyers=len(data['buyers']))
                       for (channel, product), data in sorted(amounts.items())]}
@@ -107,14 +115,15 @@ Epoch = Annotated[int | None, Query(ge=0, le=4102444800)]
 async def overview(request: Request, start: Epoch = None, end: Epoch = None):
     from media_lifecycle_runtime import operator_summary
 
-    scope = await administrator(request)
+    scope, account = await administrator(request)
     report = await snapshot(scope, *period(scope, start, end))
-    return {**report, 'media_lifecycle': await asyncio.to_thread(operator_summary)}
+    return {**report, 'media_lifecycle': await asyncio.to_thread(operator_summary),
+            'can_fulfill': account in request.app.state.settings.fulfillment_operators}
 
 
 @router.get('/commerce.csv')
 async def export(request: Request, start: Epoch = None, end: Epoch = None):
-    scope = await administrator(request)
+    scope, _ = await administrator(request)
     report = await snapshot(scope, *period(scope, start, end))
     output = StringIO()
     writer = csv.DictWriter(output, fieldnames=('channel', 'product', 'sales', 'amount_kopecks', 'buyers'))

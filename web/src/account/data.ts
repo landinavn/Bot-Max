@@ -2,6 +2,7 @@ export const workTypes = {
   postcards: "Открытки", "vision-board": "Карты желаний", photosessions: "Нейрофотосессии",
   songs: "Песни", "musical-postcards": "Музыкальные открытки", animation: "Анимации",
   cartoons: "Мультфильмы", "ded-moroz": "Поздравления Деда Мороза", custom: "Ручная работа",
+  multstudio: "Мультстудия", "custom-order": "Индивидуальные заказы",
 } as const;
 
 export const workStates = {
@@ -23,6 +24,7 @@ export interface Order {
   state: keyof typeof orderStates;
   created_at: string | null;
   resume_service?: boolean;
+  resume_fulfillment?: boolean;
 }
 export interface Work {
   id: string;
@@ -38,7 +40,7 @@ export interface Work {
 export const unitLabels = {
   image_credit: "Общие генерации изображений", photo_frame: "Кадры нейрофотосессии",
   animation: "Слоты оживления", audio_order: "Песня", musical_order: "Музыкальная открытка",
-  cartoon_order: "Мультфильм", ded_moroz_order: "Поздравление Деда Мороза",
+  cartoon_order: "Мультфильм", ded_moroz_order: "Поздравление Деда Мороза", assisted_order: "Индивидуальное исполнение",
 } as const;
 export const rightSources = {
   paid: "Купленные", trial: "Бесплатные", promo: "Промоправа", bonus: "Подарочные",

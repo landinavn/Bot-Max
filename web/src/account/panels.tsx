@@ -176,6 +176,8 @@ function OrderItem({ api, order }: { api: AccountApi; order: Order }) {
       <p>{workTypes[details.product]} · {orderDetails[details.state]}</p>
       {details.resume_service && <a className="text-link"
         href={`/account?test=postcard&service=order&draft=${encodeURIComponent(details.id)}`}>Открыть заказ</a>}
+      {details.resume_fulfillment && <a className="text-link"
+        href={`/account?test=postcard&fulfillment=${encodeURIComponent(details.id)}`}>Продолжить заказ</a>}
     </>}</DataQuery></div>}
   </details>;
 }

@@ -6,14 +6,15 @@ import re
 import sqlite3
 
 from media_lifecycle_runtime import digest, local_identity, register
-from media_retention import RetentionError
+from media_retention import PRODUCTS, RetentionError
 from media_retention_policy import LEGACY_WEB_AUDIO_WINDOW, RESULT_WINDOW
 from private_media import PREFIX
 
 
-DELIVERY_SCHEMA = '''CREATE TABLE IF NOT EXISTS web_media_delivery (
+DELIVERY_PRODUCTS = ','.join(repr(p) for p in sorted(PRODUCTS))
+DELIVERY_SCHEMA = f'''CREATE TABLE IF NOT EXISTS web_media_delivery (
     order_id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES accounts(id),
-    product TEXT NOT NULL CHECK(product IN ('postcards','vision_board','song','musical_card')),
+    product TEXT NOT NULL CHECK(product IN ({DELIVERY_PRODUCTS})),
     processed_at INTEGER, notice_available_at INTEGER, available_until INTEGER,
     CHECK((processed_at IS NULL AND notice_available_at IS NULL AND available_until IS NULL)
        OR (processed_at IS NOT NULL AND notice_available_at IS NOT NULL AND available_until IS NOT NULL
@@ -34,6 +35,11 @@ EXPIRED_UNPAID_SERVICE = '''SELECT d.owner,d.id FROM web_service_drafts d
     WHERE d.stage IN ('review','checkout') AND d.reservation IS NULL AND d.provider_job IS NULL
       AND n.processed_at IS NULL AND (d.discarded_at IS NOT NULL OR d.updated<=?)
       AND NOT EXISTS(SELECT 1 FROM web_checkout_drafts p WHERE p.draft_id=d.id)'''
+EXPIRED_UNPAID_FULFILLMENT = '''SELECT f.owner,f.id FROM web_fulfillment_orders f
+    JOIN web_media_delivery n ON (n.owner,n.order_id)=(f.owner,f.id)
+    WHERE f.stage IN ('draft','expired') AND f.expires<=? AND n.processed_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM web_checkout_drafts p WHERE p.draft_id=f.id)
+      AND NOT EXISTS(SELECT 1 FROM web_fulfillment_slots s WHERE s.order_id=f.id)'''
 
 
 def notice_values(now, order, owner):
@@ -67,6 +73,7 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
     if type(now) is not int or min(image_seconds, audiovisual_seconds) <= 0:
         raise ValueError('Invalid Web retention clock')
     open_orders, source_drafts, source_works, outputs, known_orders = set(), set(), set(), set(), set()
+    finished_animation = {}
     with closing(_reader(database)) as db:
         notices = {}
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
@@ -104,6 +111,30 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
                         source_works.add((row['owner'], linked))
             elif now < deadlines.get(relation, row['ready_at'] + audiovisual_seconds):
                 outputs.add((*relation, row['asset']))
+        if {'web_fulfillment_orders','web_fulfillment_slots','web_media_delivery','web_checkout_drafts'} <= tables:
+            abandoned.update(tuple(row) for row in db.execute(EXPIRED_UNPAID_FULFILLMENT, (now,)))
+            for row in db.execute('SELECT owner,id,stage,ready_at,product FROM web_fulfillment_orders'):
+                relation = (row['owner'], row['id'])
+                known_orders.add(relation)
+                if relation in abandoned:
+                    continue
+                if row['product'] == 'animation' and relation in notices:
+                    slots = db.execute('''SELECT s.asset AS output,s.ready_at,i.asset AS input FROM web_fulfillment_slots s
+                        JOIN web_fulfillment_inputs i ON (i.order_id,i.slot)=(s.order_id,s.slot)
+                        WHERE s.order_id=? AND s.state='ready' ''', (row['id'],))
+                    for slot in slots:
+                        for asset, due in ((slot['input'],slot['ready_at']), (slot['output'],slot['ready_at']+RESULT_WINDOW)):
+                            if now >= due:
+                                finished_animation[(*relation,asset)] = due
+                            else:
+                                outputs.add((*relation,asset))
+                if row['stage'] != 'ready' or row['ready_at'] is None or relation in notices and deadlines[relation] is None:
+                    open_orders.add(relation)
+                else:
+                    legacy_seconds = image_seconds if row['product'] in ('photosession','custom_order') else audiovisual_seconds
+                    if now < deadlines.get(relation, row['ready_at'] + legacy_seconds):
+                        for item in db.execute('SELECT asset FROM web_fulfillment_slots WHERE order_id=? AND state=\'ready\'', (row['id'],)):
+                            outputs.add((*relation, item['asset']))
         if source_works:
             for row in db.execute('SELECT public_id,account_id,order_id,asset_id FROM account_data_works'):
                 if (row['account_id'], row['public_id']) in source_works:
@@ -120,7 +151,10 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
             # Keep all material for incomplete orders and attached photo drafts. A
             # published result from a completed order is kept until its access window closes.
             ref = digest(PREFIX + row['id'])
-            if relation not in known_orders or relation in active or (*relation, row['id']) in outputs:
+            due = finished_animation.get((*relation,row['id']))
+            if due is not None:
+                ready[ref] = (digest(row['owner_id']), 'animation', due)
+            elif relation not in known_orders or relation in active or (*relation, row['id']) in outputs:
                 held.add(ref)
             elif relation in abandoned or relation in notices and deadlines[relation] is not None:
                 ready[ref] = (digest(row['owner_id']), notices[relation][1], deadlines[relation])
@@ -129,7 +163,7 @@ def web_retention_snapshot(database, registry, *, now, image_seconds=RESULT_WIND
 
 def minimize_unpaid_drafts(database, registry, *, now, products, held):
     """Clear only data of v2 drafts with no financial or provider dependency."""
-    approved = tuple(sorted(set(products) & {'postcards', 'vision_board', 'song', 'musical_card'}))
+    approved = tuple(sorted(set(products) & PRODUCTS))
     if not approved:
         return 0
     product_filter = ' AND n.product IN (' + ','.join('?' for _ in approved) + ')'
@@ -163,7 +197,12 @@ def minimize_unpaid_drafts(database, registry, *, now, products, held):
                 AND (c.owner,c.id) IN (''' + EXPIRED_UNPAID_EDITOR + product_filter + ''')
                 AND NOT EXISTS(SELECT 1 FROM web_service_drafts d
                     WHERE d.owner=c.owner AND d.source_draft=c.id AND d.stage!='ready')''', (now, *approved)).rowcount
-        return expired_editors + expired_services
+        expired_fulfillment = 0
+        if {'web_fulfillment_orders','web_fulfillment_slots'} <= tables:
+            expired_fulfillment = db.execute('''UPDATE web_fulfillment_orders SET stage='expired',details=''
+                WHERE stage='draft' AND (owner,id) IN (''' + EXPIRED_UNPAID_FULFILLMENT + product_filter + ')',
+                                             (now, *approved)).rowcount
+        return expired_editors + expired_services + expired_fulfillment
 
 
 def pending_web_refs(database, registry, *, now, image_seconds=RESULT_WINDOW, audiovisual_seconds=LEGACY_WEB_AUDIO_WINDOW):

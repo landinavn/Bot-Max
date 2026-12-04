@@ -77,6 +77,10 @@ const messages: Record<string, string> = {
   account_data_unavailable: "Данные кабинета недоступны. Попробуйте загрузить их снова.",
   ownership_unverified: "Принадлежность материала не подтверждена.",
   material_unavailable: "Материал сейчас недоступен.",
+  quote_changed: "Стоимость изменилась или ещё не согласована. Обновите заказ перед оплатой.",
+  invalid_service_options: "Проверьте выбранный сюжет и данные заказа.",
+  invalid_service_result: "Не удалось принять готовый файл. Проверьте формат и размер.",
+  photo_permission_required: "Откройте документы заказа и подтвердите необходимые согласия.",
   invalid_cursor: "Эта страница больше недоступна. Откройте список снова.",
   not_found: "Объект не найден.",
 };
@@ -153,7 +157,8 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       }
       const result = await sameOrigin<T>(path, signal, body, token);
       if (protectedRequest && path !== prefix + "/me" &&
-          (body === undefined || path.startsWith(prefix + "/commerce/") || path.startsWith("/__account-test/payments/"))) {
+          (body === undefined || path.startsWith(prefix + "/commerce/") || path.startsWith(prefix + "/admin/") ||
+            path.startsWith("/__account-test/payments/"))) {
         await ensureAccount(signal, expectedAccount);
       }
       if (signal.aborted) throw new ApiError("unavailable");
@@ -166,13 +171,12 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       throw error;
     }
   }
-  async function privatePhoto<T>(
-    id: string, slot: string, local: AbortSignal,
+  async function privateMedia<T>(
+    path: string, local: AbortSignal,
     upload?: { file: File; progress: (percent: number) => void },
   ): Promise<T | Blob> {
     const signal = AbortSignal.any([session.signal, local]);
     const expectedAccount = accountId;
-    const path = prefix + "/commerce/editor/" + encodeURIComponent(id) + "/photo/" + encodeURIComponent(slot);
     try {
       await ensureAccount(signal, expectedAccount);
       let result: T | Blob;
@@ -220,6 +224,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
   }
   const get = <T,>(path: string) => request<T>(prefix + path);
   const post = <T,>(path: string, body: object) => request<T>(prefix + path, body);
+  const photoPath = (id: string, slot: string) => prefix + "/commerce/editor/" + encodeURIComponent(id) + "/photo/" + encodeURIComponent(slot);
   async function me() {
     const signal = session.signal;
     const account = await sameOrigin<Account>(prefix + "/me", signal);
@@ -230,9 +235,17 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
   return {
     clear, me,
     editorUpload: <T,>(id: string, slot: string, file: File, signal: AbortSignal, progress: (percent: number) => void) =>
-      privatePhoto<T>(id, slot, signal, { file, progress }) as Promise<T>,
+      privateMedia<T>(photoPath(id, slot), signal, { file, progress }) as Promise<T>,
     editorPreview: (id: string, slot: string, signal: AbortSignal) =>
-      privatePhoto<never>(id, slot, signal) as Promise<Blob>,
+      privateMedia<never>(photoPath(id, slot), signal) as Promise<Blob>,
+    fulfillmentUpload: <T,>(id: string, slot: number, file: File, signal: AbortSignal, progress: (percent: number) => void) =>
+      privateMedia<T>(prefix + "/commerce/fulfillment/" + encodeURIComponent(id) + "/photo/" + slot,
+        signal, { file, progress }) as Promise<T>,
+    operatorResult: <T,>(id: string, slot: number, file: File, signal: AbortSignal, progress: (percent: number) => void) =>
+      privateMedia<T>(prefix + "/admin/fulfillment/" + encodeURIComponent(id) + "/results/" + slot,
+        signal, { file, progress }) as Promise<T>,
+    fulfillmentAdminGet: <T,>(id?: string) => get<T>("/admin/fulfillment" + (id ? "/" + encodeURIComponent(id) : "")),
+    fulfillmentQuote: <T,>(id: string, amount: number) => post<T>("/admin/fulfillment/" + encodeURIComponent(id) + "/quote", { amount_kopecks: amount }),
     adminGet: <T,>(query: string) => get<T>("/admin/commerce" + (query ? "?" + query : "")),
     commerceGet: <T,>(path: string) => get<T>("/commerce" + path),
     commercePost: <T,>(path: string, body: object) => post<T>("/commerce" + path, body),

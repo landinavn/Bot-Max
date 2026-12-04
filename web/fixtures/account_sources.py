@@ -8,7 +8,7 @@ from pathlib import Path
 from secrets import token_bytes
 import shutil
 import sqlite3
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from accounts.models import VerifiedIdentity
 from accounts.repository import AccountRepository
@@ -208,6 +208,12 @@ def inventory(path):
                 columns = {column[1] for column in db.execute('PRAGMA table_info(web_postcards)')}
                 category = "CASE editor WHEN 1 THEN 'source_photo' ELSE 'image' END" if 'editor' in columns else "'image'"
                 inputs = db.execute(f"SELECT material_id,owner,{category} FROM web_postcards LIMIT 129").fetchall()
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'").fetchone():
+                inputs.extend(db.execute("SELECT id,owner,'order' FROM web_fulfillment_orders LIMIT 129"))
+                inputs.extend((str(UUID(asset)), owner, category) for asset, owner, category in db.execute('''
+                    SELECT i.asset,o.owner,CASE o.subject WHEN 'child' THEN 'child_photo'
+                        WHEN 'third_party' THEN 'third_party_photo' ELSE 'source_photo' END
+                    FROM web_fulfillment_inputs i JOIN web_fulfillment_orders o ON o.id=i.order_id LIMIT 129'''))
     except sqlite3.Error:
         raise RegistryUnavailable('TEST inventory store is unavailable.') from None
     return TestInventory(tuple(

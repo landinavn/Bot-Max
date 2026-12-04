@@ -6,13 +6,13 @@ from web_api.schemas import StrictSchema
 
 
 Product = Literal['postcards', 'vision-board', 'photosessions', 'songs', 'musical-postcards',
-                  'animation', 'cartoons', 'ded-moroz', 'custom']
+                  'animation', 'cartoons', 'ded-moroz', 'custom', 'multstudio', 'custom-order']
 OrderState = Literal['awaiting_payment', 'paid', 'queued', 'running', 'ready', 'delivered',
                      'needs_review', 'cancelled']
 WorkState = Literal['processing', 'ready', 'error', 'recovery', 'unavailable']
 WorkKind = Literal['image', 'audio', 'video']
 Unit = Literal['image_credit', 'photo_frame', 'animation', 'audio_order', 'musical_order',
-               'cartoon_order', 'ded_moroz_order']
+               'cartoon_order', 'ded_moroz_order', 'assisted_order']
 Bucket = Literal['paid', 'trial', 'promo', 'bonus', 'compensation', 'mixed']
 RightState = Literal['available', 'held', 'expired', 'exhausted', 'needs_review', 'reference_only']
 
@@ -24,6 +24,7 @@ class OrderView(StrictSchema):
     state: OrderState
     created_at: str | None
     resume_service: bool = False
+    resume_fulfillment: bool = False
 
 
 class WorkView(StrictSchema):

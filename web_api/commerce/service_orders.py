@@ -500,8 +500,11 @@ class ServiceOrders:
         async def loop():
             while True:
                 try:
-                    while await self.tick():
-                        pass
+                    while True:
+                        audio = await self.tick()
+                        media = self.commerce.fulfillment
+                        if not ((media is not None and await media.tick()) or audio):
+                            break
                 except (APIError, RuntimeError, OSError):
                     pass
                 await asyncio.sleep(.8)
@@ -516,6 +519,8 @@ class ServiceOrders:
                     key = f"web-service:{row['id']}:hold"
                     await self.ledger._transition_in(db, row['owner'], row['reservation'], 'uncertain', key)
                     await db.execute("UPDATE web_service_drafts SET stage='held' WHERE id=?", (row['id'],))
+            if self.commerce.fulfillment is not None:
+                await self.commerce.fulfillment.recover()
             task = asyncio.create_task(loop())
             yield
         finally:

@@ -2,11 +2,14 @@ import { useState } from "react";
 import type { AccountApi } from "./api.ts";
 import { errorMessage } from "./api.ts";
 import { Notice } from "./panels.tsx";
+import { OperatorFulfillment, productLabels } from "./fulfillment.tsx";
 
 type Report = {
   max_users: number;
   web_accounts: number;
   linked: number;
+  can_fulfill: boolean;
+  channels: { channel: string; buyers: number; repeat_buyers: number; sales: number }[];
   sales: { channel: string; product: string; sales: number; buyers: number; amount_kopecks: number }[];
   service_jobs: { product: string; stage: string; count: number }[];
   media_lifecycle?: { files: number; deleted: number; manual_holds: number; errors: number; confirmed_freed_bytes: number;
@@ -60,6 +63,11 @@ export function AdminReport({ api }: { api: AccountApi }) {
           {row.channel === "max" ? "MAX" : "Web"} · {labels[row.product] ?? row.product} · {row.sales} продаж · {money.format(row.amount_kopecks / 100)}
         </li>)}
       </ul> : <Notice>За этот период подтверждённых продаж нет.</Notice>}
+      {data.channels.map(channel => {
+        const total = data.sales.filter(row => row.channel === channel.channel).reduce((sum, row) => sum + row.amount_kopecks, 0);
+        return <p key={channel.channel}>{channel.channel === "max" ? "MAX" : "Web"} · Покупателей — {channel.buyers},
+          повторно купили за период — {channel.repeat_buyers}. Средний чек — {money.format(total / channel.sales / 100)}.</p>;
+      })}
       <a className="text-link" href={"/api/v1/admin/commerce.csv" + (query ? "?" + query : "")} download>Скачать CSV</a>
       {data.media_lifecycle && <>
         <h3>Хранение медиа</h3>
@@ -76,9 +84,10 @@ export function AdminReport({ api }: { api: AccountApi }) {
       {data.service_jobs.length > 0 && <>
         <h3>Состояние Web-заказов</h3>
         <ul>{data.service_jobs.map(row => <li key={row.product + row.stage}>
-          {labels[row.product] ?? row.product} · {stages[row.stage] ?? row.stage} · {row.count}
+          {labels[row.product] ?? productLabels[row.product] ?? row.product} · {stages[row.stage] ?? row.stage} · {row.count}
         </li>)}</ul>
       </>}
+      {data.can_fulfill && <OperatorFulfillment api={api} />}
     </>}
   </section>;
 }

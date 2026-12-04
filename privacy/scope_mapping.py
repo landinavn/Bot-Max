@@ -22,6 +22,7 @@ class OrderSource(StrEnum):
     STUDIO_JOB = 'cartoon_jobs'
     WEB_POSTCARD = 'web_postcards'
     WEB_VISION_BOARD = 'web_vision_board'
+    WEB_FULFILLMENT = 'web_fulfillment_orders'
 
 
 class MaterialSource(StrEnum):
@@ -49,6 +50,7 @@ _RULES = {
     OrderSource.STUDIO_JOB: (Product.MULTSTUDIO, _HEX),
     OrderSource.WEB_POSTCARD: (Product.POSTCARDS, _HEX),
     OrderSource.WEB_VISION_BOARD: (Product.VISION_BOARD, _HEX),
+    OrderSource.WEB_FULFILLMENT: (None, _HEX),
 }
 
 

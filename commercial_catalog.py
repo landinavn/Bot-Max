@@ -31,7 +31,18 @@ SERVICE_RIGHTS = {
     'animation': 'animation', 'mother': 'cartoon_order', 'mother_bday': 'cartoon_order',
     'cartoon_short': 'cartoon_order', 'cartoon_long': 'cartoon_order',
     'ded_single': 'ded_moroz_order', 'ded_family': 'ded_moroz_order',
+    'multstudio': 'assisted_order', 'custom_order': 'assisted_order',
 }
+
+FULFILLMENT_PRODUCTS = {
+    'photosession': 'photosession', 'animation': 'animation',
+    'mother': 'cartoon', 'mother_bday': 'cartoon', 'cartoon_short': 'cartoon', 'cartoon_long': 'cartoon',
+    'ded_single': 'ded_moroz', 'ded_family': 'ded_moroz',
+    'multstudio': 'multstudio', 'custom_order': 'custom_order',
+}
+QUOTED_PRODUCTS = {'multstudio': 'Мультстудия', 'custom_order': 'Индивидуальный заказ'}
+FULFILLMENT_CATEGORIES = {'photosession': 'photosessions', 'animation': 'animation', 'cartoon': 'cartoons',
+                          'ded_moroz': 'ded-moroz', 'multstudio': 'multstudio', 'custom_order': 'custom-order'}
 
 
 def _base_offers(now):

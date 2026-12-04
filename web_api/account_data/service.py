@@ -20,6 +20,7 @@ PRODUCTS = {
     'musical_direct': 'musical-postcards', 'musical_upsell': 'musical-postcards',
     'mother': 'cartoons', 'mother_bday': 'cartoons', 'cartoon_short': 'cartoons', 'cartoon_long': 'cartoons',
     'ded_single': 'ded-moroz', 'ded_family': 'ded-moroz',
+    'multstudio': 'multstudio', 'custom_order': 'custom-order',
 }
 
 
@@ -32,6 +33,7 @@ class SyntheticAccountData:
         self.private_postcards = None
         self.payment = None
         self.service_orders = None
+        self.fulfillment = None
         self.media_clock = time.time
         self.image_window_seconds = RESULT_WINDOW
         self.ledger = EntitlementService(path)
@@ -58,6 +60,14 @@ class SyntheticAccountData:
         if strict and not verified:
             raise APIError(409, 'ownership_unverified')
         is_service = bool(verified and item['source'] == 'web_service_drafts' and self.service_orders is not None)
+        is_fulfillment = bool(verified and item['source'] == 'web_fulfillment_orders' and self.fulfillment is not None)
+        if is_fulfillment and state == 'awaiting_payment':
+            details = await self.fulfillment.status(item['account_id'], item['public_id'])
+            if details['stage'] == 'expired':
+                state = 'cancelled'
+            elif details['checkout']:
+                state = {'paid':'paid','expired':'needs_review','link_unknown':'needs_review',
+                         'reconciliation_required':'needs_review'}.get(details['checkout']['state'], state)
         if is_service and state == 'awaiting_payment':
             binding = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?',
                                 (item['account_id'], item['public_id']))
@@ -75,7 +85,7 @@ class SyntheticAccountData:
                         raise
                     state = 'needs_review'
         return OrderView(id=UUID(item['public_id']), product=PRODUCTS.get(item['product'], item['product']), title=item['title'],
-                         state=state, created_at=item['created_at'], resume_service=is_service)
+                         state=state, created_at=item['created_at'], resume_service=is_service, resume_fulfillment=is_fulfillment)
 
     async def works(self, owner, limit, cursor, product=None):
         async with self.snapshot.read(account_id(owner)) as (db, native):
@@ -125,11 +135,31 @@ class SyntheticAccountData:
                             'result_hash': binding['result_hash'], 'result_size': binding['result_size'],
                             'download_deadline': binding['ready_at'] + self.service_orders.audio_window,
                             'service_work': True}
-            if owned and order['source'] in ('web_postcards', 'web_service_drafts') and self.service_orders is not None:
+            if owned and order['source'] == 'web_fulfillment_orders':
+                binding = await one(db, '''SELECT s.slot,s.checksum,s.size,s.ready_at AS slot_ready,f.ready_at,f.product FROM web_fulfillment_slots s
+                    JOIN web_fulfillment_orders f ON f.id=s.order_id
+                    JOIN entitlement_reservations r ON r.id=s.reservation AND r.account_id=f.owner
+                    WHERE f.owner=? AND f.id=? AND s.work=? AND s.asset=? AND s.state='ready'
+                      AND (f.stage='ready' OR f.product='animation') AND r.state='committed' ''',
+                                    (owner, order['source_ref'], item['public_id'], item['asset_id']))
+                owned = binding is not None
+                if owned:
+                    from web_api.commerce.fulfillment import slot_key
+                    from media_retention_policy import LEGACY_WEB_AUDIO_WINDOW
+
+                    window = RESULT_WINDOW if item['kind'] == 'image' else LEGACY_WEB_AUDIO_WINDOW
+                    item = {**item, 'operation_id': slot_key(order['source_ref'], binding['slot']),
+                            'result_hash': binding['checksum'], 'result_size': binding['size'],
+                            'download_deadline': (binding['slot_ready'] if binding['product'] == 'animation' else binding['ready_at']) + window,
+                            'fulfillment_work': True}
+                    if binding['product'] == 'animation':
+                        state = 'ready'
+            if owned and order['source'] in ('web_postcards', 'web_service_drafts', 'web_fulfillment_orders') and self.service_orders is not None:
                 notice = await one(db, 'SELECT available_until FROM web_media_delivery WHERE owner=? AND order_id=?',
                                    (owner, order['source_ref']))
                 if notice is not None:
-                    item = {**item, 'download_deadline': notice['available_until'] or 0}
+                    deadline = binding['slot_ready'] + RESULT_WINDOW if item.get('fulfillment_work') and binding['product'] == 'animation' else notice['available_until'] or 0
+                    item = {**item, 'download_deadline': deadline}
             complete = state in ('ready', 'delivered') or (order['source'] == 'payment_orders' and state == 'paid')
             verified.append((item, (owned, complete)))
         return verified
@@ -167,6 +197,8 @@ class SyntheticAccountData:
         if 'download_deadline' in item and self.media_clock() >= item['download_deadline']:
             raise APIError(409, 'material_unavailable')
         if item.get('service_work') and not await self.service_orders.allowed(owner):
+            raise APIError(409, 'material_unavailable')
+        if item.get('fulfillment_work') and not await self.fulfillment.allowed(await self.fulfillment.read(owner, item['order_id'])):
             raise APIError(409, 'material_unavailable')
         if item.get('private_provider'):
             if self.private_postcards is None:

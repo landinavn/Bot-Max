@@ -117,6 +117,18 @@ class Snapshot:
 
 async def order_status(db, entry, native_owner):
     table = entry['source']
+    if table == 'web_fulfillment_orders':
+        from commercial_catalog import FULFILLMENT_CATEGORIES, FULFILLMENT_PRODUCTS
+
+        record = await one(db, '''SELECT f.stage,f.product,EXISTS(SELECT 1 FROM web_fulfillment_slots s
+            WHERE s.order_id=f.id AND s.state IN ('held','failed')) AS needs_review
+            FROM web_fulfillment_orders f WHERE f.id=? AND f.owner=?''', (entry['source_ref'], entry['account_id']))
+        if (not record or entry['source_ref'] != entry['public_id'] or entry['product'] !=
+                FULFILLMENT_CATEGORIES.get(FULFILLMENT_PRODUCTS.get(record['product']))):
+            return 'needs_review', False
+        if record['needs_review']:
+            return 'needs_review', True
+        return {'draft':'awaiting_payment','processing':'running','manual':'running','ready':'ready','expired':'cancelled'}[record['stage']], True
     if table == 'web_service_drafts':
         if entry['source_ref'] != entry['public_id']:
             return 'needs_review', False

@@ -18,6 +18,7 @@ class SyntheticCommerce:
         self.store = Store(data.snapshot.path, clock=clock)
         self.data.media_clock = clock
         self.service_orders = None
+        self.fulfillment = None
         self.consent = PostcardPrivacy(privacy, key)
         self.payment = CoreCheckout(payment_scope, data.snapshot.path)
         self.data.payment = self.payment

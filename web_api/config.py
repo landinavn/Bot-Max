@@ -33,6 +33,7 @@ class APISettings:
     web_prodamus_enabled: bool = False
     payment_receipt_enforcement: bool = False
     admin_accounts: tuple[str, ...] = ()
+    fulfillment_operators: tuple[str, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
@@ -43,6 +44,10 @@ class APISettings:
             raise ValueError('Invalid operator configuration')
         if self.admin_accounts and not self.web_commerce_enabled:
             raise ValueError('Reporting requires a configured commerce authority')
+        if (not isinstance(self.fulfillment_operators, tuple) or len(set(self.fulfillment_operators)) != len(self.fulfillment_operators)
+                or not set(self.fulfillment_operators) <= set(self.admin_accounts)
+                or self.fulfillment_operators and not self.web_postcard_upload_enabled):
+            raise ValueError('Fulfillment operators require the authenticated media workspace')
         if type(self.max_linking_enabled) is not bool:
             raise ValueError('Linking flag must be boolean')
         if type(self.web_privacy_enabled) is not bool:

@@ -9,6 +9,8 @@ import "./commerce.css";
 import { PostcardEditor } from "./postcard-editor.tsx";
 import { ServiceStudio } from "./service-orders.tsx";
 import type { ServiceOrder } from "./service-orders.tsx";
+import { MediaServices } from "./fulfillment.tsx";
+import type { FulfillmentOrder } from "./fulfillment.tsx";
 
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
 type Catalogue = { items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean };
@@ -52,8 +54,9 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
   const [checkout, setCheckout] = useState<Checkout | null>(null);
   const [options, setOptions] = useState<Options>();
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [step, setStep] = useState<"shop" | "simulator" | "studio" | "services">("shop");
+  const [step, setStep] = useState<"shop" | "simulator" | "studio" | "services" | "fulfillment">("shop");
   const [returnedService, setReturnedService] = useState<ServiceOrder>();
+  const [returnedFulfillment, setReturnedFulfillment] = useState<FulfillmentOrder>();
   const [packageCode, setPackageCode] = useState("one");
   const [terms, setTerms] = useState<DocumentDetail>();
   const [busy, setBusy] = useState("");
@@ -69,6 +72,16 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     setCatalogue(offers);
     setCheckout(latest.checkout);
     const params = new URLSearchParams(location.search);
+    if (offers.editor_enabled && params.has("fulfillment")) {
+      const saved = params.get("fulfillment") ?? "";
+      if (saved !== "new") {
+        if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(saved)) throw new ApiError("not_found");
+        setReturnedFulfillment(await api.commerceGet<FulfillmentOrder>("/fulfillment/" + saved));
+      }
+      setStep("fulfillment");
+      setLoaded(true);
+      return;
+    }
     if (offers.editor_enabled && params.has("service")) {
       if (params.get("service") === "order") {
         const saved = params.get("draft") ?? "";
@@ -88,6 +101,14 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       setStep("simulator");
       try {
         if (offers.editor_enabled) {
+          try {
+            setReturnedFulfillment(await api.commerceGet<FulfillmentOrder>("/fulfillment/checkout/" + id.replace(/^web-/, "")));
+            setStep("fulfillment");
+            setLoaded(true);
+            return;
+          } catch (failure) {
+            if (!(failure instanceof ApiError) || failure.code !== "not_found") throw failure;
+          }
           try {
             const service = await api.commerceGet<ServiceOrder>("/services/checkout/" + id.replace(/^web-/, ""));
             setReturnedService(service);
@@ -150,6 +171,8 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
         })}>Создать открытку</button>}
       {catalogue?.editor_enabled && <button className={step === "services" ? "button" : "button secondary"}
         disabled={!!busy} onClick={() => setStep("services")}>Песни и музыка</button>}
+      {catalogue?.editor_enabled && <button className={step === "fulfillment" ? "button" : "button secondary"}
+        disabled={!!busy} onClick={() => setStep("fulfillment")}>Фотосессии и видео</button>}
       <a className="text-link" href="/account/balance" onClick={navigate("/account/balance")}>Баланс и права</a>
     </div>
     {busy && <p role="status" aria-live="polite">{busy}</p>}
@@ -221,6 +244,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}
       refreshOptions={refreshOptions} navigate={navigate} />}
     {step === "services" && catalogue?.editor_enabled && <ServiceStudio api={api} initial={returnedService} />}
+    {step === "fulfillment" && catalogue?.editor_enabled && <MediaServices api={api} initial={returnedFulfillment} />}
   </div>;
 }
 

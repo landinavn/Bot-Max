@@ -1,0 +1,354 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AccountApi, Action, DocumentDetail, Permission } from "./api.ts";
+import { errorMessage } from "./api.ts";
+import { ProdamusLink, Status, WorkList } from "./panels.tsx";
+import type { PaymentLink } from "./panels.tsx";
+import { DataQuery } from "./query.tsx";
+
+export type FulfillmentOrder = {
+  id: string;
+  product: string;
+  offer: string;
+  subject: string;
+  theme: string;
+  stage: "draft" | "processing" | "manual" | "ready" | "expired";
+  submitted: boolean;
+  amount_kopecks: number | null;
+  quote_revision: string | null;
+  quantity: number;
+  photo_limit: number;
+  required_photos: number;
+  photos: number[];
+  slots: { slot: number; state: keyof typeof slotLabels; work: string | null }[];
+  checkout: (PaymentLink & { id: string; simulator: string | null }) | null;
+};
+
+type Offer = { product: string; code: string; title: string; quantity: number; amount_kopecks: number | null };
+type Catalog = { offers: Offer[]; themes: Record<string, Record<string, string>> };
+type Confirmation = {
+  permission: Permission; allowed: boolean; document: DocumentDetail | null; withdrawal_document: DocumentDetail | null;
+};
+type Child = { name: string; age: number; facts: string };
+type Brief = { note: string; caption: string; children: Child[] };
+type OperatorOrder = FulfillmentOrder & { details: Brief | null };
+type Queue = { id: string; product: string; stage: string; held: number };
+
+const root = "/fulfillment";
+const prices = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
+export const productLabels: Record<string, string> = {
+  photosession: "Нейрофотосессия", animation: "Оживление фотографий",
+  mother: "Мульт-открытка ко Дню матери", mother_bday: "Мульт-открытка ко дню рождения мамы",
+  cartoon_short: "Мульт-открытка", cartoon_long: "Мульт-поздравление",
+  ded_single: "Дед Мороз для одного ребёнка", ded_family: "Дед Мороз для семьи",
+  multstudio: "Мультстудия", custom_order: "Индивидуальный заказ",
+};
+const stageLabels: Record<FulfillmentOrder["stage"], string> = {
+  draft: "Черновик", processing: "В работе", manual: "Передано оператору", ready: "Готово", expired: "Срок черновика истёк",
+};
+const slotLabels = {
+  queued: "В очереди", submitting: "Началась обработка", polling: "Проверяем результат",
+  held: "Требуется сверка", failed: "Ошибка обработки", manual: "У оператора", ready: "Готово",
+};
+const permissionLabels: Partial<Record<Permission, string>> = {
+  photo_processing: "Обработка фотографий", third_party_photo_authorization: "Разрешение другого человека",
+  child_data_representative_confirmation: "Подтверждение полномочий законного представителя",
+};
+const newChild = (): Child => ({ name: "", age: 0, facts: "" });
+const emptyBrief = (): Brief => ({ note: "", caption: "", children: [] });
+const formatPrice = (value: number | null) => value === null ? "По согласованию" : prices.format(value / 100);
+const assisted = (product: string) => product === "custom_order" || product === "multstudio";
+
+function useRequest() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [progress, setProgress] = useState<number>();
+  const current = useRef<AbortController>(null);
+  useEffect(() => () => current.current?.abort(), []);
+  async function run(action: (controller: AbortController) => Promise<void>) {
+    const controller = new AbortController();
+    current.current?.abort();
+    current.current = controller;
+    setError(""); setProgress(undefined); setBusy(true);
+    try { await action(controller); }
+    catch (failure) { if (!controller.signal.aborted) setError(errorMessage(failure)); }
+    finally { if (!controller.signal.aborted) setBusy(false); }
+  }
+  return { busy, error, progress, setProgress, run };
+}
+
+function DraftConfiguration({ api, catalog, onDraft, run, busy }: {
+  api: AccountApi; catalog: Catalog; onDraft: (order: FulfillmentOrder) => void;
+  run: ReturnType<typeof useRequest>["run"]; busy: boolean;
+}) {
+  const first = catalog.offers[0];
+  const [product, selectProduct] = useState(first?.product ?? "");
+  const [offer, selectOffer] = useState(first?.code ?? "");
+  const [theme, selectTheme] = useState("");
+  const [second, selectSecond] = useState("");
+  const [subject, selectSubject] = useState("adult");
+  const command = useRef(crypto.randomUUID());
+  const family = product.startsWith("ded_");
+  const offers = catalog.offers.filter(item => item.product === product);
+  const selected = offers.find(item => item.code === offer);
+  const themes = Object.entries(catalog.themes[product] ?? {});
+  const primary = theme || themes[0]?.[0];
+  const premium = product === "photosession" && selected?.quantity === 7;
+  const products = [...new Set(catalog.offers.map(item => item.product))];
+  function change(action: () => void) {
+    command.current = crypto.randomUUID();
+    action();
+  }
+  return <form className="account-form" onSubmit={event => {
+    event.preventDefault();
+    void run(async () => onDraft(await api.commercePost<FulfillmentOrder>(root, {
+      idempotency_key: command.current, product, offer, theme: primary, second_theme: premium ? second : "",
+      subject: family || primary === "theme_bday_kid" ? "child" : subject,
+    })));
+  }}>
+    <label className="account-field">Услуга<select value={product} onChange={event => change(() => {
+      const replacement = event.target.value;
+      selectProduct(replacement); selectOffer(catalog.offers.find(item => item.product === replacement)?.code ?? "");
+      selectTheme(""); selectSecond(""); selectSubject(assisted(replacement) ? "none" : "adult");
+    })}>{products.map(item => <option key={item} value={item}>{productLabels[item]}</option>)}</select></label>
+    <label className="account-field">Тариф<select value={offer} onChange={event => change(() => selectOffer(event.target.value))}>
+      {offers.map(item => <option key={item.code} value={item.code}>{item.title} · {formatPrice(item.amount_kopecks)}</option>)}
+    </select></label>
+    {themes.length > 1 && <label className="account-field">Стиль или сюжет<select value={primary} onChange={event => change(() => {
+      selectTheme(event.target.value); selectSecond("");
+    })}>{themes.map(([id,label]) => <option key={id} value={id}>{label}</option>)}</select></label>}
+    {premium && <label className="account-field">Второй образ<select required value={second}
+      onChange={event => change(() => selectSecond(event.target.value))}>
+      <option value="">Выберите образ</option>{themes.filter(([id]) => id !== primary)
+        .map(([id,label]) => <option key={id} value={id}>{label}</option>)}
+    </select></label>}
+    {!family && primary !== "theme_bday_kid" && <label className="account-field">Кто на фото
+      <select value={subject} onChange={event => change(() => selectSubject(event.target.value))}>
+        <option value="adult">Я, совершеннолетний</option><option value="third_party">Другой взрослый</option>
+        <option value="child">Ребёнок, которого я представляю</option>
+        {assisted(product) && <option value="none">Я оформляю заказ без фото</option>}
+      </select>
+    </label>}
+    <button className="button" disabled={busy || !selected || (premium && !second)}>Сохранить заказ</button>
+  </form>;
+}
+
+function Confirmations({ api, order, beforeUpload, items, setItems, request }: {
+  api: AccountApi; order: FulfillmentOrder; beforeUpload: boolean; items: Confirmation[];
+  setItems: (items: Confirmation[]) => void; request: ReturnType<typeof useRequest>;
+}) {
+  const path = root + "/" + order.id + "/permissions";
+  function act(item: Confirmation, action: Action, document: DocumentDetail) {
+    void request.run(async () => {
+      const challenge = await api.commercePost<{ challenge: string }>(path + "/challenge", {
+        permission: item.permission, action, document: { id: document.id, version: document.version, sha256: document.sha256 },
+      });
+      const result = await api.commercePost<{ items: Confirmation[] }>(path + (action === "revoke" ? "/withdraw" : "/decision"), {
+        challenge: challenge.challenge,
+      });
+      setItems(result.items);
+    });
+  }
+  return <>{items.map(item => {
+    const doc = item.allowed ? item.withdrawal_document : item.document;
+    if (!doc || (!item.allowed && !beforeUpload)) return null;
+    return <details key={item.permission} className="account-order">
+      <summary>{permissionLabels[item.permission]} · {item.allowed ? "Подтверждено" : "Открыть документ"}</summary>
+      <p>{doc.text}</p>
+      <button type="button" className="button secondary" disabled={request.busy} onClick={() =>
+        act(item, item.allowed ? "revoke" : item.permission === "photo_processing" ? "grant" : "attest", doc)}>
+        {item.allowed ? "Отозвать" : "Подтверждаю"}
+      </button>
+    </details>;
+  })}</>;
+}
+
+function ChildFields({ title, children, onChange, family }: {
+  title: string; children: Child[]; onChange: (children: Child[]) => void; family: boolean;
+}) {
+  function update(index: number, patch: Partial<Child>) {
+    onChange(children.map((child, at) => at === index ? { ...child, ...patch } : child));
+  }
+  return <fieldset className="account-stack"><legend>{title}</legend>
+    {children.map((child, index) => <div key={index} className="account-stack">
+      <label className="account-field">Имя ребёнка {family ? index+1 : ""}<input required maxLength={64} value={child.name}
+        onChange={event => update(index, { name: event.target.value })} /></label>
+      <label className="account-field">Возраст<input type="number" min={0} max={17} required value={child.age}
+        onChange={event => update(index, { age: event.target.valueAsNumber })} /></label>
+      <label className="account-field">Чем увлекается ребёнок<textarea maxLength={280} value={child.facts}
+        onChange={event => update(index, { facts: event.target.value })} /></label>
+    </div>)}
+    {family && children.length < 6 && <button type="button" className="button secondary"
+      onClick={() => onChange([...children,newChild()])}>Добавить ребёнка</button>}
+    {family && children.length > 2 && <button type="button" className="text-link"
+      onClick={() => onChange(children.slice(0,-1))}>Убрать последнего ребёнка</button>}
+  </fieldset>;
+}
+
+export function MediaServices({ api, initial }: { api: AccountApi; initial?: FulfillmentOrder }) {
+  const [order, setOrder] = useState(initial);
+  const [brief, setBrief] = useState<Brief>(emptyBrief);
+  const [items, setItems] = useState<Confirmation[]>([]);
+  const request = useRequest();
+  const catalog = useCallback(() => api.commerceGet<Catalog>(root), [api]);
+  const path = order ? root + "/" + order.id : "";
+  const identifier = order?.id;
+  const stage = order?.stage;
+  useEffect(() => {
+    if (!identifier) return;
+    let active = true;
+    api.commerceGet<{ items: Confirmation[] }>(root + "/" + identifier + "/permissions").then(
+      result => { if (active) setItems(result.items); }, () => { if (active) setItems([]); });
+    return () => { active = false; };
+  }, [api, identifier]);
+  useEffect(() => {
+    if (!path || (stage !== "processing" && stage !== "manual")) return;
+    let active = true;
+    const wait = window.setInterval(() => {
+      if (!document.hidden) void api.commerceGet<FulfillmentOrder>(path).then(value => {
+        if (active) setOrder(value);
+      }, () => {});
+    }, 2500);
+    return () => { active = false; window.clearInterval(wait); };
+  }, [api, path, stage]);
+  function setDraft(draft: FulfillmentOrder) {
+    setItems([]);
+    setBrief({ ...emptyBrief(), children: draft.product === "ded_family" ? [newChild(),newChild()] :
+      draft.product === "ded_single" ? [newChild()] : [] });
+    setOrder(draft);
+    history.replaceState(null, "", "/account?test=postcard&fulfillment=" + encodeURIComponent(draft.id));
+  }
+  const editable = order?.stage === "draft" && !order.checkout && !order.submitted;
+  const photosAllowed = order?.subject !== "none" && items.length > 0 && items.every(item => item.allowed);
+  const offspring = order?.product.startsWith("ded_") ? (brief.children.length ? brief.children :
+    order.product === "ded_family" ? [newChild(),newChild()] : [newChild()]) : [];
+  const checkout = order?.checkout;
+  const paid = checkout?.state === "paid";
+  const continuing = order?.product === "animation" && paid && order.stage === "processing";
+  return <section className="account-card account-stack">
+    <h2>{order ? productLabels[order.product] : "Фотосессии, видео и индивидуальные заказы"}</h2>
+    {request.error && <p role="alert" className="account-error">{request.error}</p>}
+    {request.progress !== undefined && request.busy && <progress aria-label="Загрузка" max={100} value={request.progress} />}
+    {!order ? <DataQuery load={catalog}>{data => <DraftConfiguration api={api} catalog={data} onDraft={setDraft}
+      run={request.run} busy={request.busy} />}</DataQuery> : <>
+      <p><Status>{stageLabels[order.stage]}</Status>{" "}{formatPrice(order.amount_kopecks)}</p>
+      <Confirmations api={api} order={order} beforeUpload={!!editable} items={items} setItems={setItems} request={request} />
+      {(editable || continuing) && photosAllowed && <div className="account-stack">
+        <p>Загружено фото — {order.photos.length}. Обязательно для начала — {order.required_photos}.</p>
+        {Array.from({ length: order.photo_limit }, (_, index) => index+1)
+          .filter(slot => !order.photos.includes(slot)).map(slot => <label key={slot} className="account-field">Фото {slot}
+            <input type="file" accept="image/png,image/jpeg,image/webp" disabled={request.busy} onChange={event => {
+              const file = event.target.files?.[0];
+              if (file) void request.run(async controller => setOrder(await api.fulfillmentUpload<FulfillmentOrder>(
+                order.id, slot, file, controller.signal, request.setProgress)));
+            }} />
+          </label>)}
+      </div>}
+      {editable && <form className="account-form" onSubmit={event => {
+        event.preventDefault();
+        void request.run(async () => setOrder(await api.commercePost<FulfillmentOrder>(path + "/submit", { ...brief, children: offspring })));
+      }}>
+        <a className="text-link" href="/account/privacy">Условия заказа и обработка данных</a>
+        {offspring.length > 0 && photosAllowed && <ChildFields title="Данные для поздравления" children={offspring}
+          family={order.product === "ded_family"} onChange={children => setBrief({ ...brief, children })} />}
+        <label className="account-field">{assisted(order.product) ? "Опишите задачу" : "Пожелания к заказу"}
+          <textarea maxLength={1600} required={assisted(order.product)} value={brief.note}
+            onChange={event => setBrief({ ...brief, note: event.target.value })} /></label>
+        {(order.product.startsWith("cartoon") || order.product.startsWith("mother") || offspring.length > 0) &&
+          <label className="account-field">Текст поздравления
+            <textarea maxLength={260} value={brief.caption} onChange={event => setBrief({ ...brief, caption: event.target.value })} />
+          </label>}
+        <button className="button" disabled={request.busy || order.photos.length < order.required_photos}>Отправить заказ</button>
+      </form>}
+      {order.stage === "draft" && order.submitted && !checkout && order.amount_kopecks === null &&
+        <p>Оператору передана задача. Здесь появится стоимость.</p>}
+      {order.stage === "draft" && order.submitted && !checkout && order.amount_kopecks !== null &&
+        <button className="button" disabled={request.busy} onClick={() => void request.run(async () => setOrder(
+          await api.commercePost<FulfillmentOrder>(path + "/checkout", {
+            idempotency_key: crypto.randomUUID(), quote_revision: order.quote_revision,
+          })))}>Выставить счёт</button>}
+      {checkout && <>
+        <p>{paid ? "Оплата подтверждена" : checkout.state === "link_unknown" ? "Ссылка требует сверки" : "Ожидаем подтверждение оплаты"}</p>
+        <ProdamusLink checkout={checkout} />
+        {checkout.state === "pending" && checkout.payment_flow === "prodamus_mock" && checkout.simulator &&
+          <button className="button secondary" disabled={request.busy} onClick={() => void request.run(async () => {
+            await api.fixturePayment(checkout.id, checkout.simulator!, "approve");
+            setOrder(await api.commerceGet<FulfillmentOrder>(path));
+          })}>Подтвердить TEST-оплату</button>}
+      </>}
+      {paid && (order.stage === "draft" || (continuing && order.photos.some(slot => !order.slots.some(item => item.slot === slot)))) &&
+        <button className="button" disabled={request.busy}
+        onClick={() => void request.run(async () => setOrder(await api.commercePost<FulfillmentOrder>(path + "/start", {})))}>
+        Начать выполнение</button>}
+      {order.slots.length > 0 && <ul aria-label="Готовность результатов">{order.slots.map(slot => <li key={slot.slot}>
+        {slot.slot} из {order.quantity} · {slotLabels[slot.state]}
+        {slot.state === "failed" && <button className="text-link" type="button" disabled={request.busy} onClick={() =>
+          void request.run(async () => setOrder(await api.commercePost<FulfillmentOrder>(path + "/retry/" + slot.slot, {})))}>
+          Повторить без оплаты</button>}
+      </li>)}</ul>}
+      {(order.stage === "ready" || continuing) && order.slots.some(slot => slot.work) && <FulfillmentWorks api={api} order={order} />}
+      <div className="account-actions">
+        <button className="text-link" disabled={request.busy} onClick={() => void request.run(async () => setOrder(
+          await api.commerceGet<FulfillmentOrder>(path)))}>Обновить статус</button>
+        <button className="text-link" disabled={request.busy} onClick={() => {
+          setOrder(undefined); setItems([]); setBrief(emptyBrief());
+          history.replaceState(null, "", "/account?test=postcard&fulfillment=new");
+        }}>Новый заказ</button>
+      </div>
+    </>}
+  </section>;
+}
+
+function FulfillmentWorks({ api, order }: { api: AccountApi; order: FulfillmentOrder }) {
+  const load = useCallback(() => Promise.all(order.slots.filter(slot => slot.work).map(slot => api.work(slot.work!))), [api, order]);
+  return <DataQuery load={load}>{items => <>
+    {order.product === "photosession" && items.length === order.quantity && items.every(item => item.content_available) &&
+      <a className="button secondary" href={`/api/v1/commerce/fulfillment/${encodeURIComponent(order.id)}/photos.zip`} download>
+        Скачать все кадры (ZIP)</a>}
+    <WorkList api={api} works={items} />
+  </>}</DataQuery>;
+}
+
+export function OperatorFulfillment({ api }: { api: AccountApi }) {
+  const [queue, setQueue] = useState<Queue[]>();
+  const [order, setOrder] = useState<OperatorOrder>();
+  const [amount, setAmount] = useState("");
+  const request = useRequest();
+  return <section className="account-card account-stack">
+    <h2>Очередь исполнения</h2>
+    {request.error && <p role="alert" className="account-error">{request.error}</p>}
+    {request.busy && request.progress !== undefined && <progress aria-label="Загрузка результата" value={request.progress} max={100} />}
+    <button className="button secondary" disabled={request.busy} onClick={() => void request.run(async () => {
+      setQueue((await api.fulfillmentAdminGet<{ items: Queue[] }>()).items); setOrder(undefined);
+    })}>Загрузить очередь заказов</button>
+    {queue?.length === 0 && <p>Открытых ручных заказов нет.</p>}
+    {queue?.map(item => <button key={item.id} className="text-link" disabled={request.busy} onClick={() => void request.run(async () => {
+      setOrder(await api.fulfillmentAdminGet<OperatorOrder>(item.id)); setAmount("");
+    })}>{productLabels[item.product]} · {item.id.slice(0,8)}{item.held ? " · требуется сверка" : ""}</button>)}
+    {order && <>
+      <h3>{productLabels[order.product]}</h3>
+      <p>{stageLabels[order.stage]} · {formatPrice(order.amount_kopecks)}</p>
+      {order.details?.note && <p>{order.details.note}</p>}
+      {order.details?.caption && <p>{order.details.caption}</p>}
+      {(order.stage === "manual" || order.stage === "draft" || order.slots.some(slot => slot.state === "held")) &&
+        order.photos.map(slot => <a key={slot} className="text-link" download
+          href={`/api/v1/admin/fulfillment/${encodeURIComponent(order.id)}/photo/${slot}`}>Скачать исходное фото {slot}</a>)}
+      {order.stage === "draft" && assisted(order.product) && !order.checkout && <form className="account-form" onSubmit={event => {
+        event.preventDefault();
+        void request.run(async () => setOrder(await api.fulfillmentQuote<OperatorOrder>(order.id, Math.round(Number(amount)*100))));
+      }}>
+        <label className="account-field">Стоимость, ₽<input type="number" min={1} max={1000000} step="0.01"
+          required value={amount} onChange={event => setAmount(event.target.value)} /></label>
+        <button className="button" disabled={request.busy}>Согласовать стоимость</button>
+      </form>}
+      {order.slots.filter(slot => slot.state === "manual" || slot.state === "held").map(slot => <label key={slot.slot}
+        className="account-field">Выдать результат {slot.slot}
+        <input type="file" accept={["custom_order","photosession"].includes(order.product) ? "image/webp" : "video/mp4"}
+          disabled={request.busy} onChange={event => {
+            const file = event.target.files?.[0];
+            if (file) void request.run(async controller => setOrder(await api.operatorResult<OperatorOrder>(
+              order.id, slot.slot, file, controller.signal, request.setProgress)));
+          }} />
+      </label>)}
+    </>}
+  </section>;
+}

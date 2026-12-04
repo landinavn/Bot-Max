@@ -103,7 +103,7 @@ async def payment_scope(directory, witness_path, key, *, clock, sales_open, exis
 
 async def make_preview(directory: Path, *, account_data_enabled=True, commerce_enabled=True, generation_enabled=True,
                        clock=time.time, upload_enabled=False, sales_open=True, witness_path=None, webhook_request=None,
-                       admin_accounts=(), provider_mock=False, ai_transport=None, s3_fault=None, origin=TEST_ORIGIN, operators=None, payment_emulator=True):
+                       admin_accounts=(), fulfillment_operators=(), provider_mock=False, ai_transport=None, s3_fault=None, origin=TEST_ORIGIN, operators=None, payment_emulator=True):
     if not payment_emulator and sales_open:
         raise ValueError('Closed pilot requires paused checkout')
     directory = directory.resolve(strict=True)
@@ -209,12 +209,15 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
         worker = PostcardWorker(Editor(commerce, directory, private_media=media), directory)
 
     if upload_enabled and commerce is not None:
+        from web_api.commerce.fulfillment import Fulfillment, SyntheticFulfillment
         from web_api.commerce.service_orders import ServiceOrders, SyntheticSongProvider
 
         commerce.service_orders = ServiceOrders(commerce, SyntheticSongProvider(fixtures / 'test-tone.mp3'))
         commerce.service_orders.editor = worker.editor
         await commerce.service_orders.install()
         account_data.service_orders = commerce.service_orders
+        commerce.fulfillment = account_data.fulfillment = Fulfillment(commerce, worker.editor, SyntheticFulfillment(fixtures))
+        await commerce.fulfillment.install()
 
     mail = FakeEmailSender()
     settings = APISettings(database=path, secret=token_bytes(32), environment="test",
@@ -224,7 +227,7 @@ async def make_preview(directory: Path, *, account_data_enabled=True, commerce_e
                            web_commerce_enabled=commerce is not None,
                            web_postcard_generation_enabled=commerce is not None and generation_enabled,
                            web_postcard_upload_enabled=upload_enabled, web_postcard_provider_mock=provider_mock,
-                           admin_accounts=admin_accounts,
+                           admin_accounts=admin_accounts, fulfillment_operators=fulfillment_operators,
                            web_prodamus_enabled=scope is not None, payment_receipt_enforcement=scope is not None)
     auth_settings = AuthSettings(secret=settings.secret, environment="test", resend_interval=5)
     app = create_app(settings, sender=mail, auth_settings=auth_settings,

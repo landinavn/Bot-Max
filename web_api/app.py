@@ -28,11 +28,13 @@ class Boundary:
     def __init__(self,app,settings):
         self.app,self.settings=app,settings
         if settings.web_postcard_upload_enabled:
-            from .commerce.upload_storage import MIMES, RAW_LIMIT, UPLOAD_PATH
+            from .commerce.upload_storage import MIMES, RAW_LIMIT, UPLOAD_PATH, OPERATOR_RESULT_PATH
 
             self.upload = (UPLOAD_PATH, RAW_LIMIT, MIMES)
+            self.result = (OPERATOR_RESULT_PATH, 32 * 1024**2, ('image/webp', 'video/mp4'))
         else:
             self.upload = None
+            self.result = None
 
     async def __call__(self,scope,receive,send):
         if scope['type']!='http':
@@ -69,14 +71,15 @@ class Boundary:
         lengths=values(b'content-length')
         if len(lengths)>1 or (lengths and (not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0])>10)):
             return await reject(400,'invalid_request')
-        upload = self.upload and scope['method'] == 'POST' and self.upload[0].fullmatch(scope['path'])
-        maximum = self.upload[1] if upload else s.body_limit
+        upload = next((rule for rule in (self.upload, self.result) if rule and scope['method'] == 'POST'
+                       and rule[0].fullmatch(scope['path'])), None)
+        maximum = upload[1] if upload else s.body_limit
         if lengths and int(lengths[0]) > maximum:
             return await reject(413, 'upload_too_large' if upload else 'body_too_large')
         if upload:
             # The route authenticates and checks consent before consuming any ASGI body events.
             types = values(b'content-type')
-            if len(types) != 1 or types[0] not in self.upload[2] or values(b'content-encoding'):
+            if len(types) != 1 or types[0] not in upload[2] or values(b'content-encoding'):
                 return await reject(415, 'unsupported_image')
             buffered = receive
         else:
@@ -229,6 +232,12 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                 from .routes import admin
 
                 app.include_router(admin.router)
+        if commerce_backend.fulfillment is not None:
+            from .routes import fulfillment
+
+            app.include_router(fulfillment.router)
+            if settings.fulfillment_operators:
+                app.include_router(fulfillment.operator_router)
         if settings.web_postcard_generation_enabled:
             app.include_router(commerce.generation)
     if editor_backend is not None:

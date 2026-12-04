@@ -17,7 +17,7 @@ from aiohttp import ClientError
 import aiosqlite
 
 import black_friday as friday
-from commercial_catalog import service_offers
+from commercial_catalog import QUOTED_PRODUCTS, SERVICE_RIGHTS, ServiceOffer, service_offers
 from database import MUSICAL_TARIFFS
 from generation_packages import PACKAGES as STANDARD_PACKAGES
 from payment_identity import OrderIdentity
@@ -268,6 +268,11 @@ class WebCheckoutStore(WebOrderStore):
                                 (?='musical_direct' AND stage IN ('review','checkout'))
                                 OR (stage='checkout' AND source_work IS NOT NULL))""",
                                            (draft, owner, offer.product, offer.product))
+                elif offer.product in SERVICE_RIGHTS and await _one(db, "SELECT 1 FROM sqlite_schema WHERE name='web_fulfillment_orders'") and await _one(db, '''SELECT 1 FROM web_fulfillment_orders WHERE id=? AND owner=? AND product=?''', (draft, owner, offer.product)):
+                    valid = await _one(db, '''SELECT 1 FROM web_fulfillment_orders WHERE id=? AND owner=? AND product=?
+                        AND offer=? AND stage='draft' AND submitted=1 AND expires>?
+                        AND (quote_amount IS NULL OR (quote_amount=? AND quote_revision=?))''',
+                                       (draft, owner, offer.product, offer.code, now, offer.amount_kopecks, offer.version))
                 else:
                     valid = await _one(db, """SELECT 1 FROM web_service_drafts
                         WHERE id=? AND owner=? AND product=? AND offer=? AND stage='checkout'""",
@@ -471,6 +476,13 @@ class WebCheckoutService:
         if offer is None:
             raise CheckoutConflict('This offer is unavailable')
         order_num = await self.store.create_checkout(owner, command, offer, now, draft=draft)
+        return await self.issue_link(owner, order_num)
+
+    async def create_assisted(self, owner, *, product, code, amount, version, command, draft):
+        if not self.issue_enabled or product not in QUOTED_PRODUCTS:
+            raise CheckoutConflict('New Web links are paused or this service is unavailable')
+        offer = ServiceOffer(product, code, SERVICE_RIGHTS[product], 1, amount, QUOTED_PRODUCTS[product], version)
+        order_num = await self.store.create_checkout(owner, command, offer, int(self.clock()), draft=draft)
         return await self.issue_link(owner, order_num)
 
     async def issue_link(self, owner: str, order_num: str) -> CheckoutView | None:

@@ -135,7 +135,14 @@ class Store:
                 await db.execute('UPDATE web_commerce_format SET version=?', (SCHEMA_VERSION,))
             elif marker != {'version': SCHEMA_VERSION}:
                 raise ValueError('Unexpected TEST commerce schema.')
-            await db.execute(DELIVERY_SCHEMA)
+            delivery = await one(db, "SELECT sql FROM sqlite_schema WHERE name='web_media_delivery'")
+            if delivery and "'multstudio'" not in delivery['sql']:
+                await db.execute('ALTER TABLE web_media_delivery RENAME TO web_media_delivery_old')
+                await db.execute(DELIVERY_SCHEMA)
+                await db.execute('INSERT INTO web_media_delivery SELECT * FROM web_media_delivery_old')
+                await db.execute('DROP TABLE web_media_delivery_old')
+            else:
+                await db.execute(DELIVERY_SCHEMA)
 
 
     async def admit_media_retention(self, db, identifier, owner, now, product):

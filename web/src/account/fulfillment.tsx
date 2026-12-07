@@ -361,12 +361,28 @@ const studioSteps = {
   preview: "Описание промежуточного результата", final: "Итоговая версия",
 } as const;
 type StudioStage = keyof typeof studioSteps;
+type StudioScene = { title?: string; visual?: string; camera_direction?: string;
+  characters?: string[]; dialogue?: { character_id: string; text: string }[] };
 type Review = {
   stage: StudioStage; revision: number; digest: string;
-  body: { description?: string; scenes?: { title?: string; visual?: string }[]; checksum?: string } | null;
+  body: { description?: string; scenes?: StudioScene[]; checksum?: string } | null;
   decision: "approve" | "changes" | null;
 };
 type ReviewList = { items: Review[] };
+type SceneFields = { title: string; visual: string; camera: string; speaker: string; speech: string };
+const emptyScene = (): SceneFields => ({ title: "", visual: "", camera: "", speaker: "", speech: "" });
+
+function sceneDraft(scene: StudioScene): SceneFields {
+  const rep = scene.dialogue?.[0];
+  return { title: scene.title ?? "", visual: scene.visual ?? "", camera: scene.camera_direction ?? "",
+    speaker: rep?.character_id ?? "", speech: rep?.text ?? "" };
+}
+
+function scenePayload(scene: SceneFields): StudioScene {
+  const speaker = scene.speaker.trim(), speech = scene.speech.trim(), camera = scene.camera.trim();
+  return { title: scene.title.trim(), visual: scene.visual.trim(), ...(camera && { camera_direction: camera }),
+    ...(speaker && speech && { characters: [speaker], dialogue: [{ character_id: speaker, text: speech }] }) };
+}
 
 function StudioReviews({ api, order, operator = false }: { api: AccountApi; order: FulfillmentOrder; operator?: boolean }) {
   const request = useRequest();
@@ -374,12 +390,18 @@ function StudioReviews({ api, order, operator = false }: { api: AccountApi; orde
   const [loaded, setLoaded] = useState(false);
   const [proposal, setProposal] = useState("");
   const [checksum, setChecksum] = useState("");
+  const [scenes, setScenes] = useState<SceneFields[]>([emptyScene()]);
+  const [sceneError, setSceneError] = useState("");
   const latest = new Map(items.map(item => [item.stage, item]));
   const activeStage = (Object.keys(studioSteps) as StudioStage[]).find(stage => latest.get(stage)?.decision !== "approve");
   const pending = activeStage && latest.get(activeStage);
   function received(result: ReviewList) {
     setItems(result.items);
     setLoaded(true);
+  }
+  function updateScene(index: number, field: keyof SceneFields, value: string) {
+    setSceneError("");
+    setScenes(previous => previous.map((scene, position) => position === index ? { ...scene, [field]: value } : scene));
   }
 
   return <section className="account-card account-stack">
@@ -391,7 +413,11 @@ function StudioReviews({ api, order, operator = false }: { api: AccountApi; orde
     {items.map(item => <article key={item.stage + "-" + item.revision}>
       <h4>{studioSteps[item.stage]} · версия {item.revision}</h4>
       {item.body?.description && <p>{item.body.description}</p>}
-      {item.body?.scenes && <ol>{item.body.scenes.map((scene, index) => <li key={index}>{scene.title} {scene.visual}</li>)}</ol>}
+      {item.body?.scenes && <ol>{item.body.scenes.map((scene, index) => <li key={index}>
+        <h5>{scene.title}</h5><p>{scene.visual}</p>
+        {scene.camera_direction && <p>Ракурс — {scene.camera_direction}</p>}
+        {scene.dialogue?.map(line => <p key={line.character_id}><strong>{line.character_id}</strong> — {line.text}</p>)}
+      </li>)}</ol>}
       {item.decision && <Status>{item.decision === "approve" ? "Согласовано" : "Запрошены правки"}</Status>}
       {!operator && order.stage === "manual" && item === pending && item.decision === null && <div className="account-actions">
         {(["approve", "changes"] as const).map(action => <button key={action} type="button" className="button secondary"
@@ -403,17 +429,45 @@ function StudioReviews({ api, order, operator = false }: { api: AccountApi; orde
     {loaded && operator && order.stage === "manual" && activeStage && (!pending || pending.decision === "changes") &&
       <form className="account-form" onSubmit={event => {
         event.preventDefault();
+        if (activeStage === "scenes" && scenes.some(scene => !scene.title.trim() || !scene.visual.trim()
+            || Boolean(scene.speaker.trim()) !== Boolean(scene.speech.trim()))) {
+          setSceneError("У каждой сцены должны быть название и описание. Для говорящей сцены заполните персонажа и реплику.");
+          return;
+        }
         void request.run(async () => {
-          let content: object;
-          if (activeStage === "scenes") content = { scenes: JSON.parse(proposal) };
-          else content = { description: proposal, ...(activeStage === "final" && { checksum }) };
+          const content = activeStage === "scenes" ? { scenes: scenes.map(scenePayload) }
+            : { description: proposal, ...(activeStage === "final" && { checksum }) };
           received(await api.studioPost<ReviewList>(order.id, true, { stage: activeStage, content }));
           setProposal(""); setChecksum("");
+          setScenes([emptyScene()]);
         });
       }}>
-        <label className="account-field">{activeStage === "scenes" ? "Сцены в формате JSON" : studioSteps[activeStage]}
+        {activeStage === "scenes" ? <div className="account-stack">
+          <p>Сцена длится 5 секунд. В одной сцене можно указать реплику одного персонажа.</p>
+          {pending?.body?.scenes && <button className="text-link" type="button" disabled={request.busy}
+            onClick={() => { setSceneError(""); setScenes(pending.body!.scenes!.map(sceneDraft)); }}>Загрузить предыдущую редакцию</button>}
+          {scenes.map((scene, index) => <fieldset className="account-card account-stack" key={index} disabled={request.busy}>
+            <legend>Сцена {index + 1}</legend>
+            <label className="account-field">Название сцены<input required maxLength={100} value={scene.title}
+              onChange={event => updateScene(index, "title", event.target.value)} /></label>
+            <label className="account-field">Что происходит<textarea required maxLength={400} value={scene.visual}
+              onChange={event => updateScene(index, "visual", event.target.value)} /></label>
+            <label className="account-field">Ракурс<input maxLength={150} value={scene.camera}
+              onChange={event => updateScene(index, "camera", event.target.value)} /></label>
+            <label className="account-field">Говорящий персонаж<input maxLength={80} value={scene.speaker}
+              onChange={event => updateScene(index, "speaker", event.target.value)} /></label>
+            <label className="account-field">Реплика<input maxLength={150} value={scene.speech}
+              onChange={event => updateScene(index, "speech", event.target.value)} /></label>
+            {scenes.length > 1 && <button className="text-link" type="button" onClick={() => {
+              setSceneError(""); setScenes(previous => previous.filter((_, position) => index !== position));
+            }}>Удалить сцену {index + 1}</button>}
+          </fieldset>)}
+          <button type="button" className="button secondary" disabled={request.busy || scenes.length >= 24}
+            onClick={() => setScenes(previous => [...previous, emptyScene()])}>Добавить сцену</button>
+          {sceneError && <p role="alert" className="account-error">{sceneError}</p>}
+        </div> : <label className="account-field">{studioSteps[activeStage]}
           <textarea required maxLength={2800} value={proposal} onChange={event => setProposal(event.target.value)} />
-        </label>
+        </label>}
         {activeStage === "final" && <label className="account-field">SHA-256 итогового MP4
           <input required pattern="[a-f0-9]{64}" maxLength={64} value={checksum} onChange={event => setChecksum(event.target.value)} />
         </label>}

@@ -86,6 +86,7 @@ const messages: Record<string, string> = {
   studio_revision_changed: "Редакция изменилась. Обновите список версий.",
   studio_final_approval_required: "Для выдачи нужен согласованный файл итоговой версии.",
   invalid_studio_stage: "Проверьте описание и контрольную сумму файла.",
+  invalid_studio_scenes: "Проверьте состав сцен и реплики персонажей.",
   photo_permission_required: "Откройте документы заказа и подтвердите необходимые согласия.",
   invalid_cursor: "Эта страница больше недоступна. Откройте список снова.",
   not_found: "Объект не найден.",

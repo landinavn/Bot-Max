@@ -22,10 +22,10 @@ export function AnalyticsControls({ settings }: { settings: boolean }) {
   return <section className={settings ? "analytics-settings" : "analytics-notice"} aria-label="Настройки аналитики">
     <p>{settings
       ? (choice === "allowed" ? "Аналитика разрешена." : "Аналитика выключена.")
-      : <>С вашего разрешения Яндекс Метрика учитывает переходы в MAX. <a href={publicHref("/legal/cookies")}>Подробнее</a></>}</p>
+      : <>Разрешить Яндекс Метрику? <a href={publicHref("/legal/cookies")}>Подробнее</a></>}</p>
     <div>
       <button className="button button-outline" type="button" onClick={() => choose("denied")}>Отключить</button>
-      <button className="button" type="button" onClick={() => choose("allowed")}>Разрешить аналитику</button>
+      <button className="button button-outline" type="button" onClick={() => choose("allowed")}>Разрешить аналитику</button>
     </div>
   </section>;
 }

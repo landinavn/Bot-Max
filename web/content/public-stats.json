@@ -1,0 +1,23 @@
+{
+  "pages": {
+    "/": "home",
+    "/postcards": "postcards",
+    "/vision-board": "vision-board",
+    "/photosessions": "photosessions",
+    "/photosessions/new-year": "photosessions-new-year",
+    "/musical-postcards": "musical-postcards",
+    "/songs": "songs",
+    "/animation": "animation",
+    "/cartoons": "cartoons",
+    "/ded-moroz": "ded-moroz",
+    "/multstudio": "multstudio",
+    "/custom-order": "custom-order",
+    "/gallery": "gallery",
+    "/prices": "prices",
+    "/blog": "articles"
+  },
+  "sources": ["yandex_paid", "yandex_organic", "google_paid", "google_organic", "other_paid", "social", "email", "other_campaign", "referral", "internal", "direct"],
+  "campaigns": {
+    "ded_moroz_2026": "yandex_paid"
+  }
+}

@@ -28,3 +28,24 @@ test('approved production input inherits the owner verification codes', () => {
     rmSync(dir,{recursive:true});
   }
 });
+
+test('first-party collection requires its explicit approval and both policy texts', () => {
+  const dir=mkdtempSync(path.join(tmpdir(),'wish-stats-profile-'));
+  const previous=process.env.WISH_PUBLIC_STATS_APPROVED;
+  const file=path.join(dir,'synthetic.json');
+  try {
+    const config={publicStats:true,privacy:{text:'TEST PRIVACY'},cookies:{text:'TEST COOKIES'}};
+    writeFileSync(file, JSON.stringify(config));
+    delete process.env.WISH_PUBLIC_STATS_APPROVED;
+    assert.throws(() => readReleaseConfig(file,'preview'), /Approve public statistics/);
+    process.env.WISH_PUBLIC_STATS_APPROVED='true';
+    const approved=readReleaseConfig(file,'preview');
+    assert.equal(approved.publicStats,true);
+    assert.equal(approved.metrikaCounterId,undefined);
+    writeFileSync(file, JSON.stringify({...config,cookies:{url:'https://example.test/old-policy'}}));
+    assert.throws(() => readReleaseConfig(file,'preview'), /Approve public statistics/);
+  } finally {
+    if (previous===undefined) delete process.env.WISH_PUBLIC_STATS_APPROVED; else process.env.WISH_PUBLIC_STATS_APPROVED=previous;
+    rmSync(dir,{recursive:true});
+  }
+});

@@ -6,6 +6,7 @@ import { ArticleEditor } from "./articles.tsx";
 import type { ArticleCatalog } from "./articles.tsx";
 import { Linking } from "./linking.tsx";
 import { Permissions } from "./permissions.tsx";
+import { PublicStatsPanel } from "./public-stats.tsx";
 import "../styles.css";
 import "./account.css";
 
@@ -79,6 +80,7 @@ function Cabinet() {
           reset();
         })}>Выйти</button>
         {articleCatalog && <ArticleEditor api={api} initial={articleCatalog} />}
+        <PublicStatsPanel api={api} key={session.id} />
         <Permissions api={api} />
         {linked !== undefined && <Linking api={api} linked={linked} refreshIdentity={refreshIdentity} />}
       </>

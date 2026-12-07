@@ -199,3 +199,9 @@ body:has(.account-preview, .account-login, .account-legal, .private-page) .heade
 
 .article-service-option { display: inline-flex; gap: .35rem; margin: .4rem .8rem .4rem 0; align-items: center; }
 .article-cover-preview { height: auto; border-radius: 12px; }
+
+.site-stats-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+.site-stats-scroll { overflow-x: auto; }
+.site-stats-table { width: 100%; border-collapse: collapse; }
+.site-stats-table th, .site-stats-table td { padding: .5rem; border-bottom: 1px solid #d5c8be; text-align: left; }
+.site-stats-table td { font-variant-numeric: tabular-nums; white-space: nowrap; }

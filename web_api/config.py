@@ -37,6 +37,8 @@ class APISettings:
     web_privacy_registry: Path | None = None
     article_database: Path | None = None
     article_editors: tuple[str, ...] = ()
+    public_stats_database: Path | None = None
+    public_stats_readers: tuple[str, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, 'database', Path(self.database).expanduser().resolve())
@@ -53,6 +55,16 @@ class APISettings:
             raise ValueError('Invalid operator configuration')
         if self.admin_accounts and not self.web_commerce_enabled:
             raise ValueError('Reporting requires a configured commerce authority')
+        stats = self.public_stats_database
+        if (len(self.public_stats_readers) > 20
+                or len(set(self.public_stats_readers)) != len(self.public_stats_readers)
+                or any(str(UUID(actor)) != actor for actor in self.public_stats_readers)
+                or self.public_stats_readers and stats is None
+                or stats is not None and (not (self.public_stats_readers or self.admin_accounts)
+                    or not stats.is_absolute() or stats != stats.resolve()
+                    or stats in (self.database, self.web_privacy_registry,
+                                 self.article_database.resolve() if self.article_database else None))):
+            raise ValueError('Site statistics require a separate absolute database and named readers')
         if (not isinstance(self.fulfillment_operators, tuple) or len(set(self.fulfillment_operators)) != len(self.fulfillment_operators)
                 or not set(self.fulfillment_operators) <= set(self.admin_accounts)
                 or self.fulfillment_operators and not self.web_postcard_upload_enabled):
@@ -138,6 +150,8 @@ class APISettings:
             linking_secret=os.environ['ACCOUNT_LINKING_SECRET'].encode() if os.getenv('WEB_MAX_LINKING_ENABLED','false')=='true' else None,
             article_database=Path(os.environ['WEB_ARTICLE_DATABASE']) if os.getenv('WEB_ARTICLE_DATABASE') else None,
             article_editors=tuple(filter(None, (item.strip() for item in os.getenv('WEB_ARTICLE_EDITORS', '').split(',')))),
+            public_stats_database=Path(os.environ['WISH_PUBLIC_STATS_DATABASE']) if os.getenv('WISH_PUBLIC_STATS_DATABASE') else None,
+            public_stats_readers=tuple(filter(None, (item.strip() for item in os.getenv('WISH_PUBLIC_STATS_READERS', '').split(',')))),
             web_privacy_enabled=os.getenv('WEB_PRIVACY_ENABLED', 'false') == 'true',
             web_privacy_registry=Path(os.environ['WEB_PRIVACY_REGISTRY']) if os.getenv('WEB_PRIVACY_REGISTRY') else None,
             web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true',

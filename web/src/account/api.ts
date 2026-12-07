@@ -261,6 +261,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
     saveArticle: (body: object) => post<{ id: string }>("/admin/articles", body),
     publishArticle: (body: object) => post<{ id: string }>("/admin/articles/publish", body),
     adminGet: <T,>(query: string) => get<T>("/admin/commerce" + (query ? "?" + query : "")),
+    siteStats: <T,>(query = "") => get<T>("/admin/site-stats" + (query ? "?" + query : "")),
     commerceGet: <T,>(path: string) => get<T>("/commerce" + path),
     commercePost: <T,>(path: string, body: object) => post<T>("/commerce" + path, body),
     fixturePayment: <T,>(id: string, token: string, scenario: string) => fixture

@@ -5,6 +5,7 @@ import { categoryLabels, media, site, exampleFor, imageExamplesNotice, videoExam
 import type { Category, MediaItem } from "./config.ts";
 import { responsiveMedia } from "./responsive-media.ts";
 import { botUrl, recordMaxClick, trackEvent } from "./analytics.ts";
+import { countPublicMaxClick } from "./public-stats.ts";
 import { legalPages, release, publicHref } from "./release.ts";
 
 export function Picture({
@@ -75,8 +76,15 @@ export function OrderAction({
       data-max={product?.id ?? ""}
       target="_blank"
       rel="noopener noreferrer"
-      onClick={event => recordMaxClick(event.currentTarget, product?.id)}
-      onAuxClick={event => { if (event.button === 1) recordMaxClick(event.currentTarget, product?.id); }}
+      onClick={event => {
+        countPublicMaxClick(event.isTrusted, product?.id);
+        recordMaxClick(event.currentTarget, product?.id);
+      }}
+      onAuxClick={event => {
+        if (event.button !== 1) return;
+        countPublicMaxClick(event.isTrusted, product?.id);
+        recordMaxClick(event.currentTarget, product?.id);
+      }}
     >
       {label ?? "Создать в MAX"}
     </a>

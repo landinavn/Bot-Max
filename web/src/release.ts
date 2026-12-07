@@ -14,6 +14,7 @@ export interface ReleaseSettings {
   cookies?: DocumentContent;
   photoRules?: DocumentContent;
   metrikaCounterId?: string;
+  publicStats?: boolean;
   mediaRetentionVerified?: boolean;
 }
 

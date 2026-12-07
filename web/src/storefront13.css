@@ -247,14 +247,18 @@ figcaption small { display:block; font:14px/1.5 Arial,sans-serif; color:var(--mu
   z-index: 20;
   right: 16px;
   bottom: 18px;
-  max-width: min(390px, calc(100vw - 32px));
+  max-width: min(330px, calc(100vw - 32px));
+  padding: 8px 12px;
+  font-size: .875rem;
   box-shadow: 0 8px 26px #42253224;
 }
 .analytics-settings { max-width: 720px; margin: 0 auto 24px; }
 .analytics-notice p, .analytics-settings p { margin: 0 0 9px; }
+.analytics-notice p { margin-bottom: 4px; }
 .analytics-notice div, .analytics-settings div { display: flex; gap: 8px; flex-wrap: wrap; }
 .analytics-notice a { text-decoration: underline; }
 .analytics-notice .button, .analytics-settings .button { min-height: 38px; padding: 8px 12px; }
+.analytics-notice .button { min-height: 40px; padding: 4px 8px; font-size: inherit; }
 @media (max-width: 767px) {
   .analytics-notice { bottom: calc(70px + env(safe-area-inset-bottom)); }
   .analytics-settings { margin-inline: 16px; }

@@ -46,6 +46,7 @@ export function readReleaseConfig(file, mode, enableAnalytics = false) {
         typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) &&
         new Date(date).toISOString().slice(0, 10) === date),
     mediaRetentionVerified: value => typeof value === 'boolean',
+    publicStats: value => typeof value === 'boolean',
   };
   for (const [key, value] of Object.entries(input)) {
     if (!Object.hasOwn(checks, key) || !checks[key](value)) throw Error('Invalid release setting: ' + key);
@@ -56,6 +57,10 @@ export function readReleaseConfig(file, mode, enableAnalytics = false) {
   }
   if (enableAnalytics && !(input.privacy && input.cookies)) {
     throw Error('Provide approved privacy and cookie documents to enable analytics');
+  }
+  if (input.publicStats && !(process.env.WISH_PUBLIC_STATS_APPROVED === 'true'
+      && input.privacy?.text && input.cookies?.text)) {
+    throw Error('Approve public statistics and supply the updated privacy and cookie texts');
   }
   if (input.mediaRetentionVerified && !(input.offer && input.privacy && input.photoRules)) {
     throw Error('Confirm the aligned offer, privacy and photo rules before claiming active media retention');

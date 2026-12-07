@@ -31,6 +31,14 @@ const server = createServer(async (request, response) => {
     if (url.pathname === "/api/v1/me") {
       response.statusCode = hasSession ? 200 : 401;
       response.end(JSON.stringify(hasSession ? account : { error: { code: "unauthenticated" } }));
+    } else if (url.pathname === "/api/v1/admin/site-stats" && hasSession) {
+      const total = { opens: 4, max_clicks: 2, click_rate: 0.5 };
+      response.end(JSON.stringify({
+        start: "2026-12-01", end: "2026-12-07", period: url.searchParams.get("period") ?? "day",
+        total, periods: [{ key: "2026-12-01", ...total }],
+        services: [{ key: "ded-moroz", ...total }], sources: [{ key: "yandex_paid", ...total }],
+        campaigns: [{ key: "ded_moroz_2026", ...total }], destinations: [],
+      }));
     } else if (values[url.pathname]) {
       if (url.pathname === "/api/v1/auth/email/verify") response.setHeader("Set-Cookie", "closed-test=1; Path=/; HttpOnly");
       response.end(JSON.stringify(values[url.pathname]));
@@ -61,6 +69,12 @@ try {
       await page.getByLabel("Код из письма").fill("123456");
       await page.getByRole("button", { name: "Войти", exact: true }).click();
       await page.getByRole("heading", { name: "Привязать MAX" }).waitFor();
+      const dashboard = page.getByRole("region", { name: "Статистика сайта", exact: true });
+      await dashboard.getByText("50 %", { exact: true }).first().waitFor();
+      await dashboard.getByRole("combobox", { name: "Группировка" }).selectOption("month");
+      const report = page.waitForRequest(request => new URL(request.url()).searchParams.get("period") === "month");
+      await dashboard.getByRole("button", { name: "Обновить" }).click();
+      await report;
       assert.equal(await page.getByText("Тестовый кабинет").count(), 0);
       assert.equal(await page.locator('meta[name="robots"]').getAttribute("content"), "noindex,nofollow");
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));

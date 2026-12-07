@@ -1,9 +1,11 @@
 import { createRoot, hydrateRoot } from "react-dom/client";
+import { initPublicStats } from "./public-stats.ts";
 import { App } from "./App.tsx";
 import { routeFor } from "./site.ts";
 import "./styles.css";
 import "./storefront13.css";
 const route = routeFor(location.pathname);
+initPublicStats(route);
 const root = document.getElementById("root")!;
 if (import.meta.env.DEV) {
   document.title = route.title;

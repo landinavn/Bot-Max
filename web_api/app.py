@@ -208,6 +208,10 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
     from .routes import auth, account, health, linking
     for router in (health.router,auth.router,account.router,linking.router):app.include_router(router)
+    if settings.public_stats_database:
+        from .routes import public_stats
+
+        app.include_router(public_stats.router)
     if settings.article_database:
         from .articles import ArticleStore
         from .routes import articles

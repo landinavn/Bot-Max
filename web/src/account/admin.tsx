@@ -3,6 +3,7 @@ import type { AccountApi } from "./api.ts";
 import { errorMessage } from "./api.ts";
 import { Notice } from "./panels.tsx";
 import { OperatorFulfillment, productLabels } from "./fulfillment.tsx";
+import { PublicStatsPanel } from "./public-stats.tsx";
 
 type PurchaseSummary = {
   buyers: number;
@@ -56,7 +57,7 @@ export function AdminReport({ api }: { api: AccountApi }) {
     } catch (failure) { setError(errorMessage(failure)); }
     finally { setBusy(false); }
   }
-  return <section className="account-card account-stack">
+  return <div className="account-stack"><PublicStatsPanel api={api} /><section className="account-card account-stack">
     <h2>Продажи и заказы</h2>
     <form className="account-form" onSubmit={event => { event.preventDefault(); void load(); }}>
       <label className="account-field">С<input type="date" value={start} onChange={event => setStart(event.target.value)} /></label>
@@ -99,5 +100,5 @@ export function AdminReport({ api }: { api: AccountApi }) {
       </>}
       {data.can_fulfill && <OperatorFulfillment api={api} />}
     </>}
-  </section>;
+  </section></div>;
 }

@@ -113,3 +113,23 @@ async def test_report_requires_named_signed_in_reader_with_commerce_off(env, tmp
         assert (await operator.post(INGRESS, json=OPEN, headers=HEADERS)).status_code == 404
         assert (await operator.get('/api/v1/admin/commerce')).status_code == 404
     assert store.path.read_bytes() == before
+
+
+async def test_owner_socket_report_accepts_local_host_and_reads_only(tmp_path):
+    from web_api.public_stats_report import create_report
+
+    store = PublicStats(tmp_path / 'counts.db')
+    store.initialize()
+    store.record(validate_event(OPEN))
+    before = store.path.read_bytes()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_report(store.path)),
+                                 base_url='http://127.0.0.1:4189') as report:
+        response = await report.get('/?period=month')
+        assert response.status_code == 200 and 'Дед Мороз' in response.text
+        assert response.headers['cache-control'] == 'no-store'
+        assert 'noindex' in response.headers['x-robots-tag']
+        assert (await report.get('/', headers={'Host': 'app.wish-bot.ru'})).status_code == 403
+        assert (await report.get('/', headers={'Sec-Fetch-Site': 'cross-site'})).status_code == 403
+        assert (await report.get('/?period=day&period=week')).status_code == 400
+        assert (await report.post('/')).status_code == 405
+    assert store.path.read_bytes() == before

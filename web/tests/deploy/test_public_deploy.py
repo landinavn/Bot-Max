@@ -121,3 +121,49 @@ def test_switch_and_rollback_preserve_old_release_without_copying(tmp_path,monke
     assert (old/'kept.txt').read_text()=='OLD SYNTHETIC RELEASE'
     assert not any('botmax' in ' '.join(c) for c in calls)
     assert all(c in (['nginx','-t'],['systemctl','reload','nginx']) for c in calls)
+
+
+def test_readiness_waits_for_new_worker_and_rejects_bad_tls(tmp_path, monkeypatch):
+    body = b'new homepage'
+    checks = iter([d.HTTPProbeError('/', 7), (200, '', b'old homepage'), (200, '', body)])
+    pauses = []
+
+    def probe(*_):
+        item = next(checks)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(d, 'http_probe', probe)
+    monkeypatch.setattr(d.time, 'sleep', pauses.append)
+    d.wait_ready(tmp_path, d.digest(body))
+    assert pauses == [0.5, 1]
+    checks = iter([d.HTTPProbeError('/', 60)])
+    with pytest.raises(d.HTTPProbeError, match='curl exit 60'):
+        d.wait_ready(tmp_path, d.digest(body))
+    assert pauses == [0.5, 1]
+
+
+def test_readiness_gives_final_http_reason_with_bounded_retries(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(d.time, 'sleep', lambda delay: None)
+
+    def stale(path, _directory):
+        calls.append(path)
+        return 200, 'x-robots-tag: noindex', b'old'
+
+    monkeypatch.setattr(d, 'http_probe', stale)
+    with pytest.raises(RuntimeError, match='five checks: GET / returned 200, noindex=True, expected body=False'):
+        d.wait_ready(tmp_path, d.digest(b'new'))
+    assert calls == ['/'] * 5
+
+
+def test_stats_readiness_waits_for_the_new_proxy_even_if_root_already_switched(tmp_path, monkeypatch):
+    body = b'new homepage'
+    attempts = iter([(404, '', b''), (400, 'no-store, x-robots-tag: noindex', b'')])
+    monkeypatch.setattr(d, 'http_probe', lambda *_: (200, '', body))
+    monkeypatch.setattr(d, 'collector_probe', lambda *_: next(attempts))
+    pauses = []
+    monkeypatch.setattr(d.time, 'sleep', pauses.append)
+    d.wait_ready(tmp_path, d.digest(body), stats=True)
+    assert pauses == [0.5]

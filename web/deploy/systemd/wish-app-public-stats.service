@@ -9,8 +9,10 @@ WorkingDirectory=/opt/wish-app-stats/current
 StateDirectory=wish-app-public-stats
 StateDirectoryMode=0750
 UMask=0027
+Environment=PYTHONPATH=/opt/wish-app-stats/current/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=WISH_PUBLIC_STATS_DATABASE=/var/lib/wish-app-public-stats/counts.sqlite3
-ExecStart=/opt/wish-app-stats/venv/bin/python -m uvicorn web_api.public_stats:create_collector --factory --host 127.0.0.1 --port 4188 --no-access-log --no-proxy-headers --limit-concurrency 32
+ExecStart=/usr/bin/python3 -m uvicorn web_api.public_stats:create_collector --factory --host 127.0.0.1 --port 4188 --no-access-log --no-proxy-headers --limit-concurrency 32
 Restart=on-failure
 NoNewPrivileges=yes
 PrivateTmp=yes

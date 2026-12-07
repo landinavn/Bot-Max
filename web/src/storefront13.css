@@ -273,4 +273,5 @@ figcaption small { display:block; font:14px/1.5 Arial,sans-serif; color:var(--mu
 .editorial-page section + section { margin-block-start: 2rem; }
 .journal-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 1.5rem; }
 .journal-grid article { min-width: 0; }
+.journal-grid article h2 { font-size: clamp(1.25rem, 1.05rem + .55vw, 1.65rem); line-height: 1.2; margin-block: .75rem .4rem; overflow-wrap: anywhere; }
 .journal-grid img { width: 100%; aspect-ratio: 16 / 10; height: auto; object-fit: cover; border-radius: 16px; }

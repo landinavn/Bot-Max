@@ -1,0 +1,19 @@
+[Unit]
+Description=Read-only Wish App statistics report via SSH
+Requires=wish-app-public-report.socket
+After=wish-app-public-report.socket
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=wish-stats
+WorkingDirectory=/opt/wish-app-stats/current
+Environment=PYTHONPATH=/opt/wish-app-stats/current/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=WISH_PUBLIC_STATS_DATABASE=/var/lib/wish-app-public-stats/counts.sqlite3
+ExecStart=/usr/bin/python3 -m uvicorn web_api.public_stats_report:create_report --factory --fd 3 --no-access-log --no-proxy-headers --limit-concurrency 8
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any

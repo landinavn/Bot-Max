@@ -30,10 +30,10 @@ def digest(data):
 def read_pinned(path, expected):
     path = Path(path)
     if path.is_symlink() or not path.is_file():
-        raise ValueError('Pinned input must be a regular file')
+        raise ValueError(f'Pinned input must be a regular file: {path.name}')
     data = path.read_bytes()
     if digest(data) != expected:
-        raise ValueError('Pinned input checksum mismatch')
+        raise ValueError(f'Pinned input checksum mismatch: {path.name}')
     return data
 
 
@@ -123,48 +123,111 @@ def atomic_link(path, target):
 
 
 def run(command):
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f'{command[0]} {command[1]} exceeded 30 seconds') from None
     if result.returncode:
         # Do not print nginx -T, private configuration, credentials or response bodies.
-        raise RuntimeError('Command failed: ' + command[0])
+        raise RuntimeError(f'{command[0]} {command[1]} exited with code {result.returncode}')
     return result
 
 
-def http_probe(url_path, directory):
+class HTTPProbeError(RuntimeError):
+    def __init__(self, path, code):
+        super().__init__(f'TLS HTTP probe for {path}: curl exit {code}')
+        self.transient = code in (7, 28, 52, 55, 56)
+
+
+def http_probe(url_path, directory, *, collector=False):
     headers = directory / 'probe-headers.tmp'
     body = directory / 'probe-body.tmp'
-    result = run(['curl','--silent','--show-error','--noproxy','*','--max-time','15',
-                  '--resolve',HOST + ':443:127.0.0.1','--dump-header',str(headers),
-                  '--output',str(body),'--write-out','%{http_code}', 'https://' + HOST + url_path])
+    command = ['curl','--silent','--show-error','--noproxy','*','--max-time','4',
+               '--resolve',HOST + ':443:127.0.0.1','--dump-header',str(headers),
+               '--output',str(body),'--write-out','%{http_code}']
+    if collector:
+        command.extend(['-H', 'Origin: https://' + HOST, '-H', 'Content-Type: application/json', '--data', '{}'])
+    try:
+        result = subprocess.run(command + ['https://' + HOST + url_path], capture_output=True, timeout=6)
+    except subprocess.TimeoutExpired:
+        raise HTTPProbeError(url_path, 28) from None
+    if result.returncode:
+        raise HTTPProbeError(url_path, result.returncode)
     return int(result.stdout), headers.read_text().lower(), body.read_bytes()
 
 
-def verify_http(meta, directory):
+def collector_probe(directory):
+    return http_probe('/api/public/site-stats', directory, collector=True)
+
+
+def collector_ready(code, headers):
+    return code == 400 and 'noindex' in headers and 'no-store' in headers
+
+
+def wait_ready(directory, homepage_sha, *, stats=False):
+    # A successful systemctl reload does not mean the workers already serve the candidate.
+    for delay in (0, 0.5, 1, 2, 3):
+        if delay:
+            time.sleep(delay)
+        try:
+            code, headers, body = http_probe('/', directory)
+            if code == 200 and 'noindex' not in headers and digest(body) == homepage_sha:
+                if not stats:
+                    return
+                code, headers, _ = collector_probe(directory)
+                if collector_ready(code, headers):
+                    return
+                detail = f'collector POST returned {code}, expected 400 with noindex and no-store'
+                if code not in (400, 404, 502, 503, 504):
+                    raise RuntimeError(detail)
+                continue
+        except HTTPProbeError as error:
+            if not error.transient:
+                raise
+            detail = str(error)
+            continue
+        detail = f'GET / returned {code}, noindex={"noindex" in headers}, expected body={digest(body) == homepage_sha}'
+        if code not in (200, 502, 503, 504):
+            raise RuntimeError(detail)
+    raise RuntimeError('Nginx did not serve the new release after five checks: ' + detail)
+
+
+def verify_http(meta, directory, *, stats=False):
     expected = {row['file']: row for row in meta['files']}
+    if '/' in meta['publicRoutes']:
+        wait_ready(directory, expected['index.html']['sha256'], stats=stats)
     for route in meta['publicRoutes']:
         filename = 'index.html' if route == '/' else route.strip('/') + '/index.html'
         status_code, headers, body = http_probe(route, directory)
         if status_code != 200 or 'noindex' in headers or digest(body) != expected[filename]['sha256']:
-            raise RuntimeError('Public route validation failed: ' + route)
+            raise RuntimeError(f'Public route {route}: status={status_code}, noindex={"noindex" in headers}, '
+                               f'expected body={digest(body) == expected[filename]["sha256"]}')
     for route in ('/legal/offer/', '/legal/privacy/', '/legal/cookies/', '/legal/photo-rules/', '/contacts/'):
         filename = route.strip('/') + '/index.html'
         status_code, _, body = http_probe(route, directory)
         if status_code != 200 or filename not in expected or digest(body) != expected[filename]['sha256']:
-            raise RuntimeError('Legal or contact route validation failed: ' + route)
+            raise RuntimeError(f'Legal or contact route {route}: status={status_code} or body checksum mismatch')
     for route, filename in [('/robots.txt','robots.txt'),('/sitemap.xml','sitemap.xml')]:
         code, headers, body = http_probe(route, directory)
         if code != 200 or digest(body) != expected[filename]['sha256']:
-            raise RuntimeError('Crawl file validation failed')
-    for route in meta['privateRoutes'] + ['/orders/','/admin/','/api/v1/me','/api/v1/admin/articles','/api/v1/media/synthetic-probe','/media/private/synthetic-probe']:
+            raise RuntimeError(f'Crawl file {route}: status={code} or body checksum mismatch')
+    private = ['/orders/','/admin/','/api/v1/me','/api/v1/admin/articles','/api/v1/media/synthetic-probe','/media/private/synthetic-probe']
+    if stats:
+        private.extend(['/api/v1/admin/site-stats', '/site-stats/'])
+    for route in meta['privateRoutes'] + private:
         code, headers, _ = http_probe(route, directory)
         if code not in (401,403,404) or 'noindex' not in headers:
-            raise RuntimeError('Private route protection failed: ' + route)
+            raise RuntimeError(f'Private route {route}: status={code}, noindex={"noindex" in headers}')
     code, headers, _ = http_probe('/wish-release-nonexistent-probe/', directory)
     if code != 404 or 'noindex' not in headers:
-        raise RuntimeError('HTTP 404 protection failed')
+        raise RuntimeError(f'Unknown route: status={code}, noindex={"noindex" in headers}')
+    if stats:
+        code, headers, _ = collector_probe(directory)
+        if not collector_ready(code, headers):
+            raise RuntimeError(f'Collector proxy did not reject the empty probe as expected: HTTP {code}')
 
 
-def deploy(args):
+def deploy(args, *, on_success=None):
     if os.geteuid() != 0:
         raise ValueError('Run the reviewed deployment as root')
     for command in ('nginx','systemctl','curl'):
@@ -244,9 +307,15 @@ def deploy(args):
             atomic_bytes(VHOST, candidate, stat.S_IMODE(VHOST.stat().st_mode))
             run(['nginx','-t'])
             run(['systemctl','reload','nginx'])
-            verify_http(meta, backup)
+            if plan.get('public_stats') is True:
+                verify_http(meta, backup, stats=True)
+            else:
+                verify_http(meta, backup)
             atomic_bytes(backup/'success.json',json.dumps({'sourceCommit':meta['sourceCommit'],'archiveSha256':meta['archiveSha256']}).encode(),0o600)
+            if on_success:
+                on_success(backup)
             print('PASS: public release installed and checked; rollback state: ' + str(backup))
+            return backup
         except BaseException:
             if changed:
                 if old_target is None:
@@ -278,8 +347,10 @@ def main():
     signal.signal(signal.SIGTERM,interrupted)
     try:
         deploy(args)
-    except (Exception,KeyboardInterrupt):
-        parser.exit(1,'Release not completed. Inspect local rollback state; no MAX/database action was performed.\n')
+    except (ValueError, RuntimeError) as error:
+        parser.exit(1, f'Release not completed: {error}\n')
+    except (Exception, KeyboardInterrupt) as error:
+        parser.exit(1, f'Release not completed: {type(error).__name__}. Check local rollback state.\n')
 
 
 if __name__ == '__main__':

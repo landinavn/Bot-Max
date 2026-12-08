@@ -271,7 +271,7 @@ async def review(request: Request, identifier: UUIDText):
     accepted = await backend.consent.terms(authenticated)
     return {'draft': await editor.status(row), 'available': available, 'after_generation': available-1 if available else None,
             'trial_available': not available and await eligible_for_trial(editor.store, authenticated, shared=editor.finance is not backend.data.ledger),
-            'sales_open': payment.scope.web.issue_enabled, 'terms_accepted': accepted, 'offers': [asdict(item) for item in image_offers(int(payment.scope.web.clock())).values()], 'checkout': checkout}
+            'sales_open': payment.web.issue_enabled, 'terms_accepted': accepted, 'offers': [asdict(item) for item in image_offers(int(payment.web.clock())).values()], 'checkout': checkout}
 
 
 @router.post('/{identifier}/checkout', response_model=CheckoutView)

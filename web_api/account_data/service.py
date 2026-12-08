@@ -287,9 +287,11 @@ class SyntheticAccountData:
                 if self.payment is None:
                     snapshot = await self.legacy._read(db, owner)
                     trial, legacy_rights = snapshot.trial_granted, snapshot.rights
-                else:
+                elif self.payment.scope is not None:
                     trial, legacy_rights = await LegacyReader(self.payment.scope.max_path).current_wallet(
                         allowed['max_user_id'])
+                else:
+                    raise UnverifiedLink('The split MAX rights authority is unavailable')
             except (LegacySchemaError, UnverifiedLink):
                 pass
             else:

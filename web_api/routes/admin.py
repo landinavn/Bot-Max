@@ -27,7 +27,10 @@ async def administrator(request):
     account = await current_account(request, query_keys={'start', 'end'})
     if account.id not in request.app.state.settings.admin_accounts:
         raise APIError(404, 'not_found')
-    return request.app.state.commerce.payment.scope, account.id
+    scope = request.app.state.commerce.payment.scope
+    if scope is None:
+        raise APIError(503, 'payment_report_unavailable')
+    return scope, account.id
 
 
 @asynccontextmanager

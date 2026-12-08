@@ -65,6 +65,10 @@ check() {
 }
 check account_private 401 "$(status "$endpoint/account")"
 check api_private 401 "$(status "$endpoint/api/v1/me")"
+check balance_private 401 "$(status "$endpoint/api/v1/account/image-balance")"
+check statistics_private 401 "$(status "$endpoint/api/v1/admin/site-stats")"
+check balance_proxy 200 "$(status --header "$authorization" "$endpoint/api/v1/account/image-balance")"
+check statistics_proxy 200 "$(status --header "$authorization" "$endpoint/api/v1/admin/site-stats")"
 check owner_access 200 "$(status --header "$authorization" "$endpoint/account")"
 check proxy_boundary 'app.wish-bot.ru|' "$(curl --noproxy '*' -fsS --header "$authorization" "$endpoint/api/v1/me")"
 check sales_closed 404 "$(status --header "$authorization" "$endpoint/api/v1/commerce/offers")"

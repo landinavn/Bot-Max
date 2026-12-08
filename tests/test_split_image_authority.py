@@ -95,7 +95,7 @@ async def test_two_channels_share_the_same_remaining_legacy_credit_and_trial(sep
         await restarted.settle_refund('max-refund', 'cancelled', 'b' * 64)
 
 
-async def test_repeated_receipts_partial_refunds_and_restore_without_web_database(separate):
+async def test_repeated_receipts_partial_refunds_and_restore_without_web_database(separate, tmp_path):
     authority, config, owner, _ = separate
     await migrate_image_rights(authority, config)
     with pytest.raises(InsufficientRights):
@@ -108,7 +108,16 @@ async def test_repeated_receipts_partial_refunds_and_restore_without_web_databas
         refund = f'refund-{index}'
         assert (await authority.hold_refund('web', 'web-order', 1, refund))['amount'] == expected
         if index == 1:
+            from entitlements.image_runtime import backup_register
+            from hashlib import file_digest
+
             config.web_database.unlink()
+            archived = tmp_path / 'last-rights-backup.sqlite3'
+            checksum = await asyncio.to_thread(backup_register, authority.path, archived)
+            with archived.open('rb') as source:
+                assert file_digest(source, 'sha256').hexdigest() == checksum
+            authority = ImageAuthority(archived)
+            assert (await authority.hold_refund('web', 'web-order', 1, refund))['state'] == 'held'
         await authority.settle_refund(refund, 'confirmed', str(index) * 64, amount=expected)
     assert await authority.available('web', owner, 'vision_board') == 1
 

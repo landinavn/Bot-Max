@@ -47,14 +47,15 @@ class WebRefunds:
         async with connect(self.ledger.path, 5) as db, transaction(db):
             from entitlements.image_cutover import source_marker
 
-            if await source_marker(db) is not None:
-                raise InvalidOperation('После переноса возвраты проводятся через единый реестр прав.')
             await db.execute(TABLE)
             await db.execute(INDEX)
             guard = await target_guard(db)
             if not guard or guard[1] != 'web' or not guard[3].startswith('ed25519:'):
                 raise InvalidOperation('Нужен платёжный реестр Web с проверяемыми квитанциями.')
             existing = await one(db, 'SELECT * FROM web_verified_refunds WHERE id=?', (refund_id,))
+            if await source_marker(db) is not None and await one(db, """SELECT 1 FROM entitlement_grants
+                    WHERE account_id=? AND package_ref=? AND kind='image_credit'""", (owner, order_num)):
+                raise InvalidOperation('После переноса возвраты изображений проводятся через единый реестр прав.')
             if existing is not None:
                 if (existing['owner'], existing['order_num'], existing['units']) != (owner, order_num, units):
                     raise Conflict('Номер возврата уже используется.')
@@ -92,9 +93,10 @@ class WebRefunds:
         async with connect(self.ledger.path, 5) as db, transaction(db):
             from entitlements.image_cutover import source_marker
 
-            if await source_marker(db) is not None:
-                raise InvalidOperation('После переноса возвраты проводятся через единый реестр прав.')
             record = await one(db, 'SELECT * FROM web_verified_refunds WHERE id=?', (refund_id,))
+            if record is not None and await source_marker(db) is not None and await one(
+                    db, "SELECT 1 FROM entitlement_grants WHERE id=? AND kind='image_credit'", (record['grant_id'],)):
+                raise InvalidOperation('После переноса возвраты изображений проводятся через единый реестр прав.')
             if record is None or amount != (record['amount'] if confirmation else 0):
                 raise InvalidOperation('Сумма подтверждения отличается от зарезервированной.')
             if record['state'] != 'held':

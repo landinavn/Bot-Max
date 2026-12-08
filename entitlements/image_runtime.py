@@ -2,11 +2,14 @@
 
 import argparse
 import asyncio
+from contextlib import closing
+from hashlib import file_digest
 from contextlib import AsyncExitStack
 import json
 import os
 import stat
 from pathlib import Path
+import sqlite3
 
 from accounts.errors import AccountError
 from entitlements.errors import EntitlementError
@@ -16,6 +19,33 @@ from entitlements.image_ipc import socket_endpoint, wallet_action
 from entitlements.models import VerifiedOutcome
 from payment_receipts.registry import RegistryUnavailable, new_private_file, verify_private_file
 from payment_receipts.split import listen, load_profile, wait_for_stop
+
+
+def backup_register(source, destination):
+    if (not destination.is_absolute() or destination != destination.resolve()
+            or source.resolve() == destination):
+        raise ValueError('Use a new absolute backup destination')
+    verify_private_file(source)
+    new_private_file(destination)
+    try:
+        with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=5)) as current:
+            with closing(sqlite3.connect(destination.as_uri() + '?mode=rw', uri=True, timeout=5)) as backup:
+                current.backup(backup)
+                if (backup.execute('PRAGMA integrity_check').fetchall() != [('ok',)]
+                        or backup.execute('PRAGMA foreign_key_check').fetchone() is not None):
+                    raise RegistryUnavailable('The image register backup failed verification')
+        with destination.open('rb') as binary:
+            os.fsync(binary.fileno())
+            checksum = file_digest(binary, 'sha256').hexdigest()
+        fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return checksum
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 async def run(args):
@@ -28,6 +58,8 @@ async def run(args):
         return
     if args.operation != 'migrate':
         verify_private_file(args.register)
+    if args.operation == 'backup':
+        return {'sha256': await asyncio.to_thread(backup_register, args.register, args.destination)}
     if args.operation == 'hold-refund':
         return await authority.hold_refund(args.channel, args.order, args.units, args.identifier)
     if args.operation == 'close-refund':
@@ -79,6 +111,7 @@ def main():
     sub = parser.add_subparsers(dest='operation', required=True)
     sub.add_parser('initialize')
     sub.add_parser('open-operations')
+    sub.add_parser('backup').add_argument('destination', type=Path)
     for operation in ('migrate', 'serve'):
         command = sub.add_parser(operation)
         command.add_argument('--profile', type=Path, required=True)
@@ -107,7 +140,7 @@ def main():
     command.add_argument('evidence')
     try:
         result = asyncio.run(run(parser.parse_args()))
-    except (OSError, ValueError, AccountError, EntitlementError, RegistryUnavailable):
+    except (OSError, ValueError, AccountError, EntitlementError, RegistryUnavailable, sqlite3.Error):
         parser.exit(1, 'Image rights operation refused. Inspect source markers and verified evidence.\n')
     if result is not None:
         print(json.dumps(result if isinstance(result, dict) else {'state': result.state}))

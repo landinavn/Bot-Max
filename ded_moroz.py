@@ -326,7 +326,7 @@ async def choose_audio(key,user,version,take,admin=None):
     audio=await read('SELECT * FROM ded_moroz_audio_versions WHERE order_id=? AND version=?',(key,take))
     if (not audio or not audio['path'] or not audio['public_url'] or not audio['details']
         or audio['duration'] is None or audio['duration']>sales.MAX_SPEECH_SECONDS):
-        raise ValueError('Этот вариант недоступен или длиннее 70 секунд с заставкой. Выберите другой вариант.')
+        raise ValueError(f'Этот вариант недоступен или длиннее {sales.MAX_VIDEO_DURATION} с заставкой. Выберите другой вариант.')
     https_url(audio['public_url'])
     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
         cur=await db.execute("""UPDATE ded_moroz_orders SET status='video_queued',approved_audio_path=?,
@@ -438,7 +438,7 @@ def question(field,user,admin):
     text=dict(QUESTIONS)[field]
     if user!=admin:
         chars,words=sales.LIMITS[field]
-        text+=f'\n\nДо {chars} символов и {words} слов, чтобы видео уложилось в 70 секунд.'
+        text+=f'\n\nДо {chars} символов и {words} слов, чтобы видео уложилось в {sales.MAX_VIDEO_DURATION}.'
     return text
 
 
@@ -764,19 +764,27 @@ class Worker:
                     buttons=b.as_markup()
             caption='🎧 Прослушайте озвучку Деда Мороза. Всё нравится?'
             if family.is_family(row['details']) and (not take or take['duration'] is None or take['duration']>sales.MAX_SPEECH_SECONDS):
-                caption+='\nОзвучка не укладывается в 70 секунд с заставкой. Сократите факты или пожелания; видео пока не запущено.'
+                caption+=f'\nОзвучка не укладывается в {sales.MAX_VIDEO_DURATION} с заставкой. Сократите факты или пожелания. Видео пока не запущено.'
             if row.get('payment_order_id'):
-                takes=await read('SELECT * FROM ded_moroz_audio_versions WHERE order_id=? AND public_url IS NOT NULL ORDER BY version LIMIT 2',(key,),all_rows=True)
+                takes=await read('''SELECT version,duration,path FROM ded_moroz_audio_versions
+                    WHERE order_id=? AND public_url IS NOT NULL AND version<=?
+                    AND (version=? OR ?<=1 OR duration<=?) ORDER BY version DESC LIMIT 2''',
+                    (key,row['version'],row['version'],row['version'],sales.MAX_SPEECH_SECONDS),all_rows=True)
+                takes.reverse()
                 b=InlineKeyboardBuilder()
                 for number,take in enumerate(takes,1):
                     if take['duration'] is not None and take['duration']<=sales.MAX_SPEECH_SECONDS:
-                        b.row(CallbackButton(text=f'✅ Оставить озвучку {number}',payload=f"dm_audio_choose:{key}:{row['version']}:{take['version']}"))
+                        label=f'✅ Оставить озвучку {number}' if len(takes)>1 else '✅ Оставить озвучку'
+                        b.row(CallbackButton(text=label,payload=f"dm_audio_choose:{key}:{row['version']}:{take['version']}"))
                 if can_regenerate(row,self.admin):b.row(CallbackButton(text='✏️ Изменить данные детей' if family.is_family(row['details']) else '✏️ Изменить данные ребёнка',payload='dm_audio_edit'))
                 b.row(CallbackButton(text='🆘 Поддержка',payload='help_support'))
                 buttons=b.as_markup()
                 if len(takes)>1:
                     previous=await self.bot.upload_media(InputMedia(path=str(self.assets.path(takes[0]['path'])),type=UploadType.AUDIO))
-                    if await self.bot.send_message(user_id=user,text='🎧 Вариант 1 — с первоначальными данными детей.' if family.is_family(row['details']) else '🎧 Вариант 1 — с первоначальными данными ребёнка.',attachments=[previous]) is None:raise RuntimeError('MAX не подтвердил вариант 1.')
+                    previous_caption='🎧 Вариант 1 — предыдущая озвучка.'
+                    if takes[0]['version']==0:
+                        previous_caption='🎧 Вариант 1 — с первоначальными данными детей.' if family.is_family(row['details']) else '🎧 Вариант 1 — с первоначальными данными ребёнка.'
+                    if await self.bot.send_message(user_id=user,text=previous_caption,attachments=[previous]) is None:raise RuntimeError('MAX не подтвердил вариант 1.')
                     caption='🎧 Вариант 2 — с изменёнными данными. Какую озвучку оставить для видео: 1 или 2?'
                 current=next((take for take in takes if take['version']==row['version']),None)
                 if current and current['duration'] is not None and current['duration']>sales.MAX_SPEECH_SECONDS:
@@ -806,7 +814,7 @@ class Worker:
             if row.get('payment_order_id') or family.is_family(row['details']):
                 from media_service import audio_duration
                 if await audio_duration(self.assets.path(row['approved_audio_path'] or row['audio_path']))>sales.MAX_SPEECH_SECONDS:
-                    raise ValueError('Утверждённая озвучка не укладывается в 70 секунд с заставкой.')
+                    raise ValueError(f'Утверждённая озвучка не укладывается в {sales.MAX_VIDEO_DURATION} с заставкой.')
             avatar=await self.avatar()
             if not avatar:return
             if is_bucket_url(approved_url):
@@ -841,7 +849,8 @@ class Worker:
                 self.assets.path(row['approved_audio_path'] or row['audio_path']),self.settings.examples,target,name,**title_options)
             if row.get('payment_order_id') or family.is_family(row['details']):
                 from media_service import audio_duration
-                if await audio_duration(target)>70:raise ValueError('Итоговое поздравление длиннее 70 секунд.')
+                if await audio_duration(target)>sales.MAX_VIDEO_SECONDS:
+                    raise ValueError(f'Итоговое поздравление длиннее {sales.MAX_VIDEO_DURATION}.')
             await update(key,output_path=target.relative_to(self.assets.root).as_posix(),status='publish')
         elif state=='publish':
             url=await self.assets.publish(row['output_path'])

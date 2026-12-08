@@ -23,14 +23,16 @@ FAMILY_PRODUCT='Персональное видеопоздравление Де
 EXAMPLE=BASE_DIR/'examples/ded_moroz_preview.mp4'
 PRICE_TEXT=('🎁 Стоимость поздравления:\n'
             '2–10 декабря — 790 ₽.\n11–30 декабря — 990 ₽.\nВсе даты — по московскому времени.')
+MAX_SPEECH_SECONDS=73.0
+MAX_VIDEO_SECONDS=MAX_SPEECH_SECONDS+INTRO_SECONDS+0.5
+MAX_VIDEO_DURATION=f'{MAX_VIDEO_SECONDS:g}'.replace('.',',')+' с'
 DESCRIPTION=('🎅 Персональное поздравление от Дедушки Мороза вашему ребёнку!\n\n'
     'Укажите имя ребёнка и несколько коротких фактов: увлечение, достижение, качество и маленькое задание на год. '
     'Дед Мороз озвучит их в поздравлении. Добавьте фотографию ребёнка — она тоже появится в видео, в новогодней рамке.\n\n'
-    '🎬 Пример — начало поздравления. Полный ролик обычно около минуты, максимум 70 секунд.\n'
+    f'🎬 Пример — начало поздравления. Полный ролик обычно около минуты, до {MAX_VIDEO_DURATION}.\n'
     '🎧 Перед созданием видео вы прослушаете озвучку. Можно один раз изменить данные ребёнка, '
     'получить второй вариант и выбрать, какой оставить.\n\n'+PRICE_TEXT)
 LIMITS={'name':(24,2),'fact1':(40,6),'fact2':(40,6),'fact3':(20,2),'task':(45,7)}
-MAX_SPEECH_SECONDS=70-INTRO_SECONDS-.5
 CHECKOUT_LOCKS=WeakValueDictionary()
 
 
@@ -75,7 +77,7 @@ def family_price_text(timestamp=None):
 def validate_field(field,value):
     chars,words=LIMITS[field]
     if len(value)>chars or len(value.split())>words:
-        raise ValueError(f'Пожалуйста, сократите ответ: до {chars} символов и {words} слов. Это нужно, чтобы поздравление уложилось в 70 секунд.')
+        raise ValueError(f'Пожалуйста, сократите ответ: до {chars} символов и {words} слов. Это нужно, чтобы поздравление уложилось в {MAX_VIDEO_DURATION}.')
     return value
 
 

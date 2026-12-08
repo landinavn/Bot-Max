@@ -16,6 +16,14 @@ PRODUCTION_SNAPSHOT = {
     'reviewed_integration': 'c39c949de1fa729389f6b9b15acccf446c89ad90',
     'reviewed_paths': {b'bot.py', b'handlers.py', b'media_lifecycle_web.py', b'postcard_builder.py'},
 }
+PRODUCTION_AUDIO_UPDATE = {
+    'commit': 'cecfdad',
+    'tree': '9966e0bd6469663f3ad40015d2a1668838585fef',
+    'base': PRODUCTION_SNAPSHOT['base'],
+    'reviewed_integration': '13c578c9c0328a39dc29b92693b85ac9eaa5cd37',
+    'reviewed_paths': {b'bot.py', b'handlers.py', b'media_lifecycle_web.py', b'postcard_builder.py',
+                       b'ded_moroz_broadcast.py', b'ded_moroz_sales.py'},
+}
 
 
 class Refused(ValueError):
@@ -38,8 +46,9 @@ def changes(repo, left, right, extra):
 
 
 def reviewed_production_tree(candidate, max_sha, candidate_sha, alternates, deployed, differ):
-    snapshot = PRODUCTION_SNAPSHOT
-    if max_sha != snapshot['commit']:
+    snapshot = next((known for known in (PRODUCTION_SNAPSHOT, PRODUCTION_AUDIO_UPDATE)
+                     if max_sha.startswith(known['commit'])), None)
+    if snapshot is None:
         return False
     max_tree_hash = git(candidate, 'rev-parse', f'{max_sha}^{{tree}}', extra=alternates).decode().strip()
     if max_tree_hash != snapshot['tree']:

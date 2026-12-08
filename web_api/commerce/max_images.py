@@ -58,11 +58,11 @@ def _verified_bytes(asset):
     return data
 
 
-def _finish(png, text, mode):
+def _finish(png, text, mode, *, size=(1024, 1536)):
     if len(png) > 8 * 1024**2:
         raise ValueError('Provider image is too large')
     with Image.open(BytesIO(png), formats=['PNG']) as source:
-        if source.size != (1024, 1536) or getattr(source, 'n_frames', 1) != 1:
+        if source.size != size or getattr(source, 'n_frames', 1) != 1:
             raise ValueError('Unexpected provider image size')
         source.verify()
     if mode == 'newyear_card':

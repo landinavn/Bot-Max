@@ -44,6 +44,7 @@ async def claim_trial(store, ledger, owner, *, shared=False):
                 raise APIError(409, 'trial_unavailable')
             claimed = {'verified': store.now()}
             await db.execute('INSERT INTO web_trial_claims VALUES (?,?)', (owner, claimed['verified']))
-    await ledger.grant(VerifiedGrantEvent(owner, 'trial_policy', 'TEST-web-trial-' + owner, claimed['verified'], (
-        GrantSpec('image_credit', 1, PRODUCTS, bucket='trial', package_ref='web-trial-' + owner),
-    ), (('policy_version', 'TEST-web-trial-1'),)), idempotency_key='web-trial:' + owner)
+        event = VerifiedGrantEvent(owner, 'trial_policy', 'TEST-web-trial-' + owner, claimed['verified'], (
+            GrantSpec('image_credit', 1, PRODUCTS, bucket='trial', package_ref='web-trial-' + owner),
+        ), (('policy_version', 'TEST-web-trial-1'),))
+        await ledger._grant_in(db, event, owner, 'web-trial:' + owner)

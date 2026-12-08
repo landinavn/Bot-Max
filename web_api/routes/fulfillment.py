@@ -13,7 +13,7 @@ from auth.security import token_hash
 from commercial_catalog import FULFILLMENT_PRODUCTS
 from media_lifecycle_runtime import operation_fence
 from privacy.models import Action, DocumentRef, Permission
-from web_api.account_data.media import stream
+from web_api.account_data.media import bounds, stream
 from web_api.commerce.upload_storage import normalize, read_checked, thread_call
 from web_api.commerce.store import one
 from web_api.schemas import EmptyRequest, StrictSchema
@@ -63,6 +63,8 @@ class Quote(StrictSchema):
 
 
 StudioStage = Literal['script', 'characters', 'scenes', 'preview', 'final']
+StudioVideoStage = Literal['preview', 'final']
+StudioRevision = Annotated[int, Path(ge=1,le=10)]
 
 
 class StudioProposal(StrictSchema):
@@ -267,6 +269,48 @@ async def studio_proposal(request: Request, identifier: UUIDText, body: StudioPr
     return await review.items(None, identifier)
 
 
+@router.get('/{identifier}/studio-video/{stage}/{revision}')
+async def studio_video(request: Request, identifier: UUIDText, stage: StudioVideoStage, revision: StudioRevision):
+    account = await owner(request)
+    service = fulfillment(request)
+    asset = await service.studio.video(account, identifier, stage, revision)
+    interval = bounds(asset.size, request.headers)
+    if interval is None:
+        return Response(status_code=416, headers={'Content-Range':f'bytes */{asset.size}'})
+    first, last, status = interval
+    session = session_check(request, account)
+
+    async def recheck():
+        return await session() and await service.allowed(await service.read(account, identifier))
+
+    headers = {'Accept-Ranges':'bytes','Content-Length':str(last-first+1)}
+    if status == 206:
+        headers['Content-Range'] = f'bytes {first}-{last}/{asset.size}'
+    return StreamingResponse(stream(asset, first, last, recheck), media_type='video/mp4', status_code=status, headers=headers)
+
+
+@operator_router.post('/{identifier}/studio-video/{stage}/{revision}')
+async def studio_attach_video(request: Request, identifier: UUIDText, stage: StudioVideoStage, revision: StudioRevision):
+    actor = await operator(request, change=True)
+    review = fulfillment(request).studio
+    await review._latest(None, identifier, stage, revision)
+    if request.headers['content-type'] != 'video/mp4':
+        raise APIError(415, 'invalid_service_result')
+    data = await video_result(await result_bytes(request, 32 * 1024**2))
+    if await operator(request, change=True) != actor:
+        raise APIError(403, 'access_denied')
+    await review.attach_video(actor, identifier, stage, revision, data)
+    return await review.items(None, identifier)
+
+
+@operator_router.post('/{identifier}/studio-publish/{revision}')
+async def studio_publish_video(request: Request, identifier: UUIDText, revision: StudioRevision, body: EmptyRequest):
+    actor = await operator(request, change=True)
+    service = fulfillment(request)
+    await service.studio.publish_video(actor, identifier, revision)
+    return await service.operator_order(actor, identifier)
+
+
 @operator_router.get('/{identifier}/photo/{slot}')
 async def operator_photo(request: Request, identifier: UUIDText, slot: Slot):
     actor = await operator(request)
@@ -328,6 +372,19 @@ async def video_result(data):
     return data
 
 
+async def result_bytes(request, limit):
+    data = bytearray()
+    try:
+        async with asyncio.timeout(30):
+            async for part in request.stream():
+                if len(part)+len(data) > limit:
+                    raise APIError(413, 'upload_too_large')
+                data.extend(part)
+    except TimeoutError:
+        raise APIError(408, 'upload_timed_out') from None
+    return bytes(data)
+
+
 @operator_router.post('/{identifier}/results/{slot}')
 async def result(request: Request, identifier: UUIDText, slot: Slot):
     actor = await operator(request, change=True)
@@ -339,15 +396,10 @@ async def result(request: Request, identifier: UUIDText, slot: Slot):
     if mime != ('image/webp' if kind == 'image' else 'video/mp4'):
         raise APIError(415, 'invalid_service_result')
     limit = (2 if kind == 'image' else 32) * 1024**2
-    data = bytearray()
-    async with asyncio.timeout(30):
-        async for part in request.stream():
-            if len(part)+len(data) > limit:
-                raise APIError(413, 'upload_too_large')
-            data.extend(part)
+    data = await result_bytes(request, limit)
     if await operator(request, change=True) != actor:
         raise APIError(403, 'access_denied')
-    clean = await (thread_call(normalize, BytesIO(data), len(data), mime) if kind == 'image' else video_result(bytes(data)))
+    clean = await (thread_call(normalize, BytesIO(data), len(data), mime) if kind == 'image' else video_result(data))
     await service.manual_result(actor, identifier, slot, clean)
     return await service.operator_order(actor, identifier)
 

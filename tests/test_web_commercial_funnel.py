@@ -112,6 +112,10 @@ async def wallet(tmp_path, monkeypatch):
         await db.execute('INSERT INTO users(user_id,balance,free_trial_used) VALUES(?,?,?)', (42, 0, 0))
         await db.execute('INSERT INTO account_identities(id,account_id,provider,provider_subject,verified_at) VALUES(?,?,?,?,?)',
                          (str(uuid4()), identity, 'max', '42', '2026-12-03T00:00:00Z'))
+        await db.execute('''INSERT INTO account_link_operations
+            (operation_id,account_id,session_id,code_mac,created_at,expires_at,max_user_id,max_claimed_at,
+             max_confirmed_at,completed_at,state) VALUES (?,?,?,'fixture',1,5,42,2,3,4,'completed')''',
+                         (str(uuid4()),identity,str(uuid4())))
         await db.execute('CREATE TABLE web_trial_claims(owner TEXT PRIMARY KEY,verified INTEGER NOT NULL)')
         await db.execute(EVENTS_DDL)
         await db.commit()
@@ -154,6 +158,64 @@ async def test_only_verified_web_payments_are_spendable_in_max(wallet):
     done = await shared.commit(owner,hold.id,verification=VerifiedOutcome('success','received-file'),idempotency_key='confirm-file')
     assert done.state == 'committed'
     assert await shared.get_available(owner,'image_credit','postcard') == 1
+
+
+async def test_two_sided_link_stops_duplicate_unspent_trials(wallet):
+    path, owner, shared = wallet
+    async with connect(path,3) as db:
+        await db.execute('INSERT INTO web_trial_claims VALUES (?,?)', (owner,1))
+        await db.execute('UPDATE users SET balance=1,free_trial_used=1 WHERE user_id=42')
+        await db.commit()
+    event = VerifiedGrantEvent(owner,'trial_policy','web-trial',1,
+                               (GrantSpec('image_credit',1,('postcard','vision_board'),bucket='trial',package_ref='trial'),))
+    await shared.ledger.grant(event,idempotency_key='previous-trial')
+    assert await shared.get_available(owner,'image_credit','postcard') == 1
+    assert await database.deduct_credit(42,allow_promo_images=True)
+    assert await shared.get_available(owner,'image_credit','postcard') == 0
+    assert not await database.grant_free_trial(42)
+
+
+async def test_concurrent_max_debit_and_web_reserve_share_one_credit(wallet):
+    import asyncio
+
+    _, owner, shared = wallet
+    await database.add_credits(42,1)
+
+    async def web_attempt():
+        try:
+            await shared.reserve(owner,'image_credit','vision_board',1,generation_ref='concurrent',idempotency_key='same')
+            return True
+        except InsufficientRights:
+            return False
+
+    results = await asyncio.gather(web_attempt(), database.deduct_credit(42,allow_promo_images=True))
+    assert sum(results) == 1 and await shared.get_available(owner,'image_credit','postcard') == 0
+
+
+async def test_trial_claim_and_grant_roll_back_together(tmp_path, monkeypatch):
+    from entitlements.repository import one
+    from web_api.commerce.trial import claim_trial
+
+    app = await make_preview(tmp_path, upload_enabled=True)
+    async with client(app) as c:
+        owner, _ = await login(c, app, 'empty@example.test')
+    commerce = app.state.commerce
+    ledger = commerce.data.ledger
+    grant = ledger._grant_in
+
+    async def interrupted(*args, **kwargs):
+        await grant(*args, **kwargs)
+        raise RuntimeError('interrupted before commit')
+
+    monkeypatch.setattr(ledger,'_grant_in',interrupted)
+    with pytest.raises(RuntimeError,match='interrupted'):
+        await claim_trial(commerce.store, ledger, owner)
+    async with connect(commerce.store.path,3,readonly=True) as db:
+        assert await one(db, 'SELECT 1 FROM web_trial_claims WHERE owner=?', (owner,)) is None
+    monkeypatch.setattr(ledger,'_grant_in',grant)
+    await claim_trial(commerce.store, ledger, owner)
+    await claim_trial(commerce.store, ledger, owner)
+    assert await ledger.get_available(owner,'image_credit','postcard') == 1
 
 
 async def test_vision_board_reuses_checkout_right_and_owned_artifact(tmp_path):

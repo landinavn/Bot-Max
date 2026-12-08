@@ -155,7 +155,7 @@ class SyntheticAccountData:
                     JOIN web_fulfillment_orders f ON f.id=s.order_id
                     JOIN entitlement_reservations r ON r.id=s.reservation AND r.account_id=f.owner
                     WHERE f.owner=? AND f.id=? AND s.work=? AND s.asset=? AND s.state='ready'
-                      AND (f.stage='ready' OR f.product='animation') AND r.state='committed' ''',
+                      AND (f.stage='ready' OR f.product IN ('animation','photosession')) AND r.state='committed' ''',
                                     (owner, order['source_ref'], item['public_id'], item['asset_id']))
                 owned = binding is not None
                 if owned:
@@ -165,15 +165,19 @@ class SyntheticAccountData:
                     window = RESULT_WINDOW if item['kind'] == 'image' else LEGACY_WEB_AUDIO_WINDOW
                     item = {**item, 'operation_id': slot_key(order['source_ref'], binding['slot']),
                             'result_hash': binding['checksum'], 'result_size': binding['size'],
-                            'download_deadline': (binding['slot_ready'] if binding['product'] == 'animation' else binding['ready_at']) + window,
+                            'download_deadline': (binding['slot_ready'] if binding['product'] == 'animation' else
+                                                  binding['ready_at'] or binding['slot_ready']) + window,
                             'fulfillment_work': True}
-                    if binding['product'] == 'animation':
+                    if binding['product'] in ('animation', 'photosession'):
                         state = 'ready'
             if owned and order['source'] in ('web_postcards', 'web_service_drafts', 'web_fulfillment_orders') and self.service_orders is not None:
                 notice = await one(db, 'SELECT available_until FROM web_media_delivery WHERE owner=? AND order_id=?',
                                    (owner, order['source_ref']))
                 if notice is not None:
-                    deadline = binding['slot_ready'] + RESULT_WINDOW if item.get('fulfillment_work') and binding['product'] == 'animation' else notice['available_until'] or 0
+                    deadline = notice['available_until'] or 0
+                    if item.get('fulfillment_work') and (binding['product'] == 'animation' or
+                            (binding['product'] == 'photosession' and not notice['available_until'])):
+                        deadline = binding['slot_ready'] + RESULT_WINDOW
                     item = {**item, 'download_deadline': deadline}
             complete = state in ('ready', 'delivered') or (order['source'] == 'payment_orders' and state == 'paid')
             verified.append((item, (owned, complete)))

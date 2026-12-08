@@ -1,4 +1,5 @@
 """Private, separately authorized fulfillment for media packages and assisted orders."""
+from dataclasses import dataclass
 import json
 import re
 from hashlib import sha256
@@ -104,6 +105,11 @@ class RejectedMediaJob(RuntimeError):
     """The provider definitively failed without a usable result."""
 
 
+@dataclass(frozen=True)
+class CompletedMediaJob:
+    data: bytes
+
+
 class Fulfillment:
     def __init__(self, commerce, editor, provider):
         self.commerce, self.editor, self.provider = commerce, editor, provider
@@ -125,15 +131,16 @@ class Fulfillment:
             await db.execute(STUDIO_SCHEMA)
 
     def offers(self):
-        return service_offers(self.store.now(), prefix=self.commerce.payment.scope.web.offer_prefix)
+        offers = service_offers(self.store.now(), prefix=self.commerce.payment.web.offer_prefix)
+        return {key:offer for key,offer in offers.items() if self.provider.offer_enabled(offer)}
 
     def catalog(self):
         offers = [dict(product=offer.product, code=offer.code, title=offer.name, quantity=offer.credits,
-                       amount_kopecks=offer.amount_kopecks)
+                       amount_kopecks=offer.amount_kopecks, themes=self.provider.themes(offer.product, offer=offer.code))
                   for offer in self.offers().values() if offer.product in FULFILLMENT_PRODUCTS]
         offers.extend(dict(product=product, code='quote', title=title, quantity=1, amount_kopecks=None)
                       for product, title in QUOTED_PRODUCTS.items())
-        return {'offers': offers, 'themes': {product: choices(product) for product in FULFILLMENT_PRODUCTS}}
+        return {'offers': offers, 'themes': {product: self.provider.themes(product) for product in FULFILLMENT_PRODUCTS}}
 
     async def _owned(self, db, owner, identifier):
         row = await one(db, 'SELECT * FROM web_fulfillment_orders WHERE id=? AND owner=?', (identifier, owner))
@@ -212,7 +219,7 @@ class Fulfillment:
         fixed = self.offers().get((product, offer))
         if product not in FULFILLMENT_PRODUCTS or (fixed is None and (product not in QUOTED_PRODUCTS or offer != 'quote')):
             raise APIError(422, 'invalid_service_offer')
-        themes = choices(product)
+        themes = self.provider.themes(product, offer=offer)
         if (theme not in themes or (bool(second_theme) != (product == 'photosession' and fixed.credits == 7))
                 or (second_theme and (second_theme not in themes or second_theme == theme))
                 or (subject == 'none' and product not in PHOTOS_OPTIONAL)
@@ -344,7 +351,7 @@ class Fulfillment:
             return
         if not row['submitted'] or row['stage'] != 'draft':
             raise APIError(409, 'checkout_unavailable')
-        service = self.commerce.payment.scope.web
+        service = self.commerce.payment.web
         try:
             if row['product'] in QUOTED_PRODUCTS:
                 if row['quote_revision'] is None or row['quote_revision'] != revision:
@@ -446,7 +453,7 @@ class Fulfillment:
         await self._require(reviewed)
         async with self.store.write() as db:
             await self._editable(db, reviewed['owner'], identifier)
-            version = self.commerce.payment.scope.web.offer_prefix + '-quote-' + uuid4().hex[:16]
+            version = self.commerce.payment.web.offer_prefix + '-quote-' + uuid4().hex[:16]
             await db.execute('UPDATE web_fulfillment_orders SET quote_amount=?,quote_revision=? WHERE id=?',
                              (amount, version, identifier))
             await self._audit(db, operator, identifier, 'quote')
@@ -468,6 +475,18 @@ class Fulfillment:
         return await thread_call(self.editor.media._asset, row['owner'], row['id'],
             dict(asset_id=item['asset'], kind='image', result_hash=item['checksum'], result_size=item['size'],
                  operation_id=f"web-fulfillment-input:{item['slot']}"))
+
+    async def _earlier_frame(self, row, slot):
+        async with connect(self.store.path, 3, readonly=True) as db:
+            earlier = await one(db, '''SELECT s.asset,s.checksum,s.size FROM web_fulfillment_slots s
+                JOIN entitlement_reservations r ON r.id=s.reservation AND r.account_id=?
+                WHERE s.order_id=? AND s.slot=? AND s.state='ready' AND r.state='committed' ''',
+                                (row['owner'], row['id'], slot))
+        if earlier is None:
+            raise APIError(409, 'material_unavailable')
+        return await thread_call(self.media._asset, row['owner'], row['id'], dict(
+            asset_id=earlier['asset'], kind='image', result_hash=earlier['checksum'],
+            result_size=earlier['size'], operation_id=slot_key(row['id'], slot)))
 
     async def _transition(self, db, job, target, suffix, outcome=None):
         key = attempt_key(job)
@@ -498,9 +517,15 @@ class Fulfillment:
             return True
         if job['state'] == 'queued':
             try:
-                provider_job = await self.provider.submit(row, job['slot'], await self._inputs(row, job['slot']))
+                provider_job = await self.provider.submit(row, job['slot'], await self._inputs(row, job['slot']),
+                    authorize=lambda: self.allowed(row), earlier_frame=lambda slot: self._earlier_frame(row, slot))
+                if isinstance(provider_job, CompletedMediaJob):
+                    await self._publish(row, job, provider_job.data, source='submitting')
+                    return True
                 if not isinstance(provider_job, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,150}', provider_job):
                     raise ValueError('Invalid task identifier')
+            except RejectedMediaJob:
+                await self._reject(job, 'submitting')
             except Exception:
                 await self._hold(job)
             else:
@@ -517,17 +542,19 @@ class Fulfillment:
         try:
             result = await self.provider.poll(row, job['slot'], job['provider_job'])
         except RejectedMediaJob:
-            async with self.store.write() as db:
-                current = await one(db, 'SELECT state,attempt FROM web_fulfillment_slots WHERE order_id=? AND slot=?',
-                                    (job['order_id'], job['slot']))
-                if current['state'] == 'polling' and current['attempt'] == job['attempt']:
-                    await self._transition(db, job, 'released', 'rejected', VerifiedOutcome('failed', attempt_key(job)))
-                    await db.execute("UPDATE web_fulfillment_slots SET state='failed',provider_job=NULL WHERE order_id=? AND slot=?",
-                                     (job['order_id'], job['slot']))
+            await self._reject(job, 'polling')
             return True
         if result is not None and await self.allowed(row):
             await self._publish(row, job, result)
         return True
+
+    async def _reject(self, job, source):
+        async with self.store.write() as db:
+            changed = await db.execute('''UPDATE web_fulfillment_slots SET state='failed',provider_job=NULL
+                WHERE order_id=? AND slot=? AND state=? AND attempt=? AND reservation=?''',
+                                       (job['order_id'], job['slot'], source, job['attempt'], job['reservation']))
+            if changed.rowcount:
+                await self._transition(db, job, 'released', 'rejected', VerifiedOutcome('failed', attempt_key(job)))
 
     async def _saved_output(self, row, job):
         try:
@@ -563,18 +590,25 @@ class Fulfillment:
 
     async def _hold(self, job):
         async with self.store.write() as db:
-            await self._transition(db, job, 'uncertain', 'hold')
-            await db.execute("UPDATE web_fulfillment_slots SET state='held' WHERE order_id=? AND slot=?",
-                             (job['order_id'], job['slot']))
+            changed = await db.execute("""UPDATE web_fulfillment_slots SET state='held'
+                WHERE order_id=? AND slot=? AND state IN ('submitting','polling') AND reservation=?""",
+                (job['order_id'], job['slot'], job['reservation']))
+            if changed.rowcount:
+                await self._transition(db, job, 'uncertain', 'hold')
 
+    @fenced
     async def recover(self):
-        async with self.store.write() as db:
+        async with connect(self.store.path, 3, readonly=True) as db:
             cursor = await db.execute('''SELECT s.*,o.owner FROM web_fulfillment_slots s
                 JOIN web_fulfillment_orders o ON o.id=s.order_id WHERE s.state='submitting' ''')
-            for job in await cursor.fetchall():
-                await self._transition(db, job, 'uncertain', 'hold')
-                await db.execute("UPDATE web_fulfillment_slots SET state='held' WHERE order_id=? AND slot=?",
-                                 (job['order_id'], job['slot']))
+            jobs = await cursor.fetchall()
+        for job in jobs:
+            row = await self.read(job['owner'], job['order_id'])
+            saved = await self._saved_output(row, job)
+            if saved is not None and await self.allowed(row):
+                await self._finish(row, job, saved.sha256, saved.size, source='submitting')
+            else:
+                await self._hold(job)
 
     @fenced
     async def manual_result(self, operator, identifier, slot, data):
@@ -594,7 +628,7 @@ class Fulfillment:
             await self.studio.allow_publish(db, row, sha256(data).hexdigest())
         await self._publish(row, job, data, operator=operator)
 
-    async def _publish(self, row, job, data, *, operator=None):
+    async def _publish(self, row, job, data, *, operator=None, source='polling'):
         kind = output_kind(row['product'])
         if not isinstance(data, bytes) or not 0 < len(data) <= (2 if kind == 'image' else 32) * 1024**2:
             raise APIError(422, 'invalid_service_result')
@@ -604,15 +638,15 @@ class Fulfillment:
                                            key, data, now, kind=kind, retry=True)
         if not await self.allowed(row):
             raise APIError(409, 'material_unavailable')
-        await self._finish(row, job, checksum, size, operator=operator)
+        await self._finish(row, job, checksum, size, operator=operator, source=source)
 
-    async def _finish(self, row, job, checksum, size, *, operator=None):
+    async def _finish(self, row, job, checksum, size, *, operator=None, source='polling'):
         kind = output_kind(row['product'])
         now = self.store.now()
         async with self.store.write() as db:
             current = await one(db, 'SELECT state,attempt,reservation FROM web_fulfillment_slots WHERE order_id=? AND slot=?',
                                 (row['id'], job['slot']))
-            states = ('manual','held') if operator else ('polling',)
+            states = ('manual','held') if operator else (source,)
             if current['state'] == 'ready':
                 return
             if (current['state'] not in states or current['attempt'] != job['attempt']
@@ -647,7 +681,13 @@ class SyntheticFulfillment:
     def manual(self, product):
         return product in QUOTED_PRODUCTS
 
-    async def submit(self, row, slot, assets):
+    def offer_enabled(self, offer):
+        return True
+
+    def themes(self, product, *, offer=None):
+        return choices(product)
+
+    async def submit(self, row, slot, assets, *, authorize, earlier_frame):
         if not assets:
             raise ValueError('Expected scoped input media')
         for asset in assets:

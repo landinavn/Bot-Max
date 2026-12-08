@@ -110,7 +110,6 @@ from image_service import (
     generate_postcards, generate_newyear_card,
     generate_cartoon_avatar, generate_photosession_frame, NY_FAMILY_THREE_PROMPTS, NY_FAMILY_PHOTOSESSION_PROMPTS,
     NY_PHOTOSESSION_PROMPTS_BY_TARIFF,
-    NY_RED_WOMAN_HEAD_POSES,
     fix_text_with_ai,
     POSTCARD_PROMPTS,
     MAX_CARD_TEXT_LENGTH, MAX_THEME_INFO_LENGTH,
@@ -1502,24 +1501,12 @@ def create_router(
                             urls[index]=cached['image_url']
                     if index >= len(urls):
                         await _reply(event, f"Генерирую кадр {index + 1} из {total}... ⏳ Это может занять 3-5 минут. Пожалуйста, не закрывайте чат!")
-                        frame_kwargs = ({'style_reference_url': urls[0]}
-                                        if data['template'] == 'mom_daughter' and index > 0 else {})
-                        if data['template'] == 'rabbit' and index > 0:
-                            frame_kwargs = {'style_reference_urls': tuple(urls[:index])}
-                        if data['template']=='mom_daughter_5':
-                            if index==0:
-                                frame_kwargs={'image_size':'1536x1024'}
-                            elif index==2:
-                                frame_kwargs={'style_reference_url':urls[0]}
-                            elif index in (3,4):
-                                frame_kwargs={'style_reference_url':urls[1]}
-                        if data['template']=='woman_red':
-                            if index==1:
-                                frame_kwargs={'style_reference_url':urls[0]}
-                            elif index in (3,4):
-                                frame_kwargs={'style_reference_url':urls[2],
-                                              'style_reference_scope':'wardrobe' if index==3 else 'all'}
-                            frame_kwargs['pose_instruction']=NY_RED_WOMAN_HEAD_POSES[index]
+                        from photosession_plan import frame_style
+                        references, frame_kwargs = frame_style(data['template'], index)
+                        if data['template'] == 'rabbit' and references:
+                            frame_kwargs['style_reference_urls'] = tuple(urls[reference] for reference in references)
+                        elif references:
+                            frame_kwargs['style_reference_url'] = urls[references[0]]
                         from commercial_recovery import active
                         if active() and paid_order:
                             from photo_slot_recovery import generate_once

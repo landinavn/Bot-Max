@@ -141,8 +141,9 @@ VIDEO_GREETING_LYRICS_PROMPT = LYRICS_STRUCTURE_PROMPT + (
 )
 
 
-async def write_song_lyrics(notes: str, tags: str, title: str, *, preserve_chorus: bool = True) -> str:
-    settings = Config.from_env()
+async def write_song_lyrics(notes: str, tags: str, title: str, *, preserve_chorus: bool = True,
+                            config=None, authorize=None) -> str:
+    settings = config if config is not None else Config.from_env()
     from private_media import generation_policy
     generation_policy(settings)
     if not settings.image_api_key:
@@ -184,6 +185,8 @@ async def write_song_lyrics(notes: str, tags: str, title: str, *, preserve_choru
                 if not preserve_chorus:
                     user_data['greeting_source'] = source_phrase
                 extra={'response_format':{'type':'json_object'}} if mother else {}
+                if authorize is not None and not await authorize():
+                    raise AudioServiceError('Разрешение на обработку текста больше не действует.')
                 result = await client.chat.completions.create(model='gpt-4o-mini', temperature=0.2 if mother else 0.7,
                     messages=[{'role': 'system', 'content': instruction},
                               {'role': 'user', 'content': json.dumps(user_data, ensure_ascii=False)}],**extra)
@@ -326,73 +329,78 @@ async def _create_audio_preview(audio_url: str, clip_duration: int, *, protected
         await asyncio.to_thread(client.close)
 
 
-def _headers() -> dict[str, str]:
-    key = Config.from_env().ttapi_key
+def _headers(config=None) -> dict[str, str]:
+    key = (config if config is not None else Config.from_env()).ttapi_key
     if not key:
         raise AudioNotConfigured("Задайте TTAPI_KEY.")
     return {"TT-API-KEY": key, "Content-Type": "application/json"}
 
 
-def _safe_response(value) -> str:
+def _safe_response(value, config=None) -> str:
+    if config is not None:
+        return ''  # Never include the provider's body in the Web customer's stored failure.
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     key = Config.from_env().ttapi_key
     return text.replace(key, '[redacted]') if key else text
 
 
-async def _request(method: str, path: str, **kwargs) -> dict:
-    headers = _headers()
+async def _request(method: str, path: str, *, config=None, authorize=None, **kwargs) -> dict:
+    headers = _headers(config) if config is not None else _headers()
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            if authorize is not None and not await authorize():
+                raise AudioServiceError('Разрешение на обращение к TTAPI больше не действует.')
             async with session.request(method, BASE_URL + path, headers=headers, allow_redirects=False, **kwargs) as response:
                 body = await response.text()
                 if response.status != 200:
-                    raise AudioServiceError(f'TTAPI Error: {response.status} - {_safe_response(body)}')
+                    raise AudioServiceError(f'TTAPI Error: {response.status} - {_safe_response(body, config)}')
                 try:
                     result = json.loads(body)
                 except ValueError as exc:
-                    raise AudioServiceError(f'Некорректный JSON TTAPI: {_safe_response(body)}') from exc
+                    raise AudioServiceError(f'Некорректный JSON TTAPI: {_safe_response(body, config)}') from exc
     except TimeoutError as exc:
         raise TimeoutError('Таймаут запроса TTAPI (30 секунд)') from exc
     except aiohttp.ClientError as exc:
-        raise AudioServiceError(f'Ошибка соединения с TTAPI: {_safe_response(str(exc))}') from exc
+        raise AudioServiceError(f'Ошибка соединения с TTAPI: {_safe_response(str(exc), config)}') from exc
     if not isinstance(result, dict):
-        raise AudioServiceError(f'Неожиданный ответ TTAPI: {_safe_response(result)}')
+        raise AudioServiceError(f'Неожиданный ответ TTAPI: {_safe_response(result, config)}')
     return result
 
 
-async def generate_song(prompt: str, tags: str, title: str) -> str:
-    import os
+async def generate_song(prompt: str, tags: str, title: str, *, config=None, authorize=None) -> str:
     from private_media import generation_policy
-    generation_policy(Config.from_env())
-    if private_enabled(Config.from_env()):
+    settings = config if config is not None else Config.from_env()
+    generation_policy(settings)
+    if private_enabled(settings):
         from private_media import PrivateMedia, require_song_scope
-        config=Config.from_env()
-        require_song_scope(config)
-        private=PrivateMedia(config)
+        require_song_scope(settings)
+        private=PrivateMedia(settings)
         try: await asyncio.to_thread(private.preflight)
         finally: await asyncio.to_thread(private.close)
     validate_song_arguments(prompt, tags, title)
     suffix = ', vocals at 0.0 seconds, first lyric immediately, zero instrumental intro, no wordless humming'
     tags = tags if tags.endswith(suffix) else tags + suffix
     validate_song_arguments(prompt, tags, title)
+    request_options = {'config': config, 'authorize': authorize} if config is not None or authorize is not None else {}
     result = await _request('POST', '/suno/v1/music', json={
         'custom': True, 'instrumental': False, 'mv': 'chirp-v6',
         'prompt': prompt, 'title': title, 'tags': tags, 'audio_format': 'mp3',
-    })
+    }, **request_options)
     if result.get('status') in {'FAILED', 'ERROR'}:
-        raise SongFailed(f'TTAPI отклонил генерацию: {_safe_response(result)}')
+        raise SongFailed(f'TTAPI отклонил генерацию: {_safe_response(result, config)}')
     data = result.get('data')
     job_id = result.get('jobId') or (data.get('jobId') if isinstance(data, dict) else None)
     if not isinstance(job_id, str) or not job_id.strip():
-        raise AudioServiceError(f'Нет jobId в ответе: {_safe_response(result)}')
+        raise AudioServiceError(f'Нет jobId в ответе: {_safe_response(result, config)}')
     logger.info('Получен jobId: %s', job_id)
     return job_id
 
 
-async def fetch_song(job_id: str) -> dict:
+async def fetch_song(job_id: str, *, config=None, authorize=None) -> dict:
     if not isinstance(job_id, str) or not job_id.strip():
         raise ValueError('Не задан jobId.')
-    return await _request('GET', '/suno/v2/fetch', params={'jobId': job_id})
+    request_options = {'config': config, 'authorize': authorize} if config is not None or authorize is not None else {}
+    return await _request('GET', '/suno/v2/fetch', params={'jobId': job_id}, **request_options)
 
 
 async def _retain_private_tracks(result, job_id):

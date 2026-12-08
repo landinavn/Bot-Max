@@ -123,34 +123,37 @@ class EntitlementRepository:
                 raise InvalidOperation('Только технические метаданные.')
             token(pair[1])
         if len(dict(event.metadata)) != len(event.metadata): raise InvalidOperation('Повтор ключа метаданных.')
+        async with connect(self.path, self.timeout) as db, transaction(db):
+            return await self._grant_in(db, event, owner, idempotency_key, payment_permit=payment_permit)
+
+    async def _grant_in(self, db, event, owner, idempotency_key, *, payment_permit=None):
         payload = asdict(event)
         # Product order is semantic, not significant; event grant order is significant.
-        for spec in payload['grants']: spec['products'] = sorted(spec['products'])
-        async with connect(self.path, self.timeout) as db:
-            async with transaction(db):
-                await self._owner(db, owner)
-                if any(spec.bucket == 'paid' for spec in event.grants):
-                    from payment_receipts.guard import grant_binding, permit_write
+        for spec in payload['grants']:
+            spec['products'] = sorted(spec['products'])
+        await self._owner(db, owner)
+        if any(spec.bucket == 'paid' for spec in event.grants):
+            from payment_receipts.guard import grant_binding, permit_write
 
-                    package = event.grants[0].package_ref
-                    await permit_write(db, payment_permit, 'web', 'entitlement', event.external_id,
-                                       package, grant_binding(event, idempotency_key))
-                previous = await self._previous(db, idempotency_key, owner, 'grant', payload)
-                if previous: return await self._event_grants(db, previous)
-                found = await one(db, 'SELECT * FROM entitlement_events WHERE source=? AND external_id=?',
-                                  (event.source, event.external_id))
-                if found:
-                    if found['account_id'] != owner or found['payload_hash'] != digest(payload):
-                        raise Conflict('Событие уже учтено с другими параметрами.')
-                    eid = found['id']
-                else:
-                    eid = str(uuid4())
-                    await db.execute('INSERT INTO entitlement_events VALUES(?,?,?,?,?,?)',
-                                     (eid, owner, event.source, event.external_id, digest(payload), event.verified_at))
-                    for spec in event.grants:
-                        await self._new_grant(db, owner, eid, spec, idempotency_key, metadata=dict(event.metadata))
-                await self._remember(db, idempotency_key, owner, 'grant', payload, eid)
-                return await self._event_grants(db, eid)
+            package = event.grants[0].package_ref
+            await permit_write(db, payment_permit, 'web', 'entitlement', event.external_id,
+                               package, grant_binding(event, idempotency_key))
+        previous = await self._previous(db, idempotency_key, owner, 'grant', payload)
+        if previous: return await self._event_grants(db, previous)
+        found = await one(db, 'SELECT * FROM entitlement_events WHERE source=? AND external_id=?',
+                          (event.source, event.external_id))
+        if found:
+            if found['account_id'] != owner or found['payload_hash'] != digest(payload):
+                raise Conflict('Событие уже учтено с другими параметрами.')
+            eid = found['id']
+        else:
+            eid = str(uuid4())
+            await db.execute('INSERT INTO entitlement_events VALUES(?,?,?,?,?,?)',
+                             (eid, owner, event.source, event.external_id, digest(payload), event.verified_at))
+            for spec in event.grants:
+                await self._new_grant(db, owner, eid, spec, idempotency_key, metadata=dict(event.metadata))
+        await self._remember(db, idempotency_key, owner, 'grant', payload, eid)
+        return await self._event_grants(db, eid)
 
     async def _event_grants(self, db, eid):
         return tuple(r['id'] for r in await rows(db, 'SELECT id FROM entitlement_grants WHERE event_id=? ORDER BY rowid', (eid,)))

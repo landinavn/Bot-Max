@@ -169,6 +169,7 @@ body:has(.account-preview, .account-login, .account-legal, .private-page) .heade
 .account-dialog { width: min(calc(100% - 32px), 640px); max-height: calc(100% - 24px); padding: clamp(14px, 3vw, 28px); color: var(--plum); background: var(--milk); border: 1px solid var(--account-border); border-radius: 18px; }
 .account-dialog::backdrop { background: #280f2599; }
 .account-dialog img, .account-dialog video { width: 100%; max-height: 55vh; object-fit: contain; border-radius: 10px; }
+.studio-review-video { display: block; width: 100%; max-height: 55vh; object-fit: contain; }
 .account-dialog audio { width: 100%; }
 .account-dialog p, .account-dialog :where(img, .button, video, audio) { margin-top: 13px; }
 .private-page button + p { margin-top: 10px; }

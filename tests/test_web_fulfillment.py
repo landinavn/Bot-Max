@@ -110,6 +110,67 @@ async def test_fixed_service_from_consent_to_download(tmp_path, product, offer, 
         assert not await service.tick()
 
 
+async def test_max_photos_pause_after_saved_frame_and_resume_without_provider_post(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    import image_service
+    from web_api.commerce.max_photos import MaxPhotoFulfillment
+
+    app = await make_preview(tmp_path, upload_enabled=True)
+    service = app.state.commerce.fulfillment
+    config = SimpleNamespace(image_api_key='fixture', image_model='test', private_media_storage_verified=True,
+                             private_media_read_only=False)
+    service.provider = MaxPhotoFulfillment(config)
+    calls = []
+
+    async def generate(url, product, selected, **options):
+        assert url is None and selected is config and await options['authorize']()
+        calls.append(options)
+        output = BytesIO()
+        Image.new('RGB',tuple(map(int, options['image_size'].split('x'))),'blue').save(output,format='PNG')
+        return [output.getvalue()]
+
+    monkeypatch.setattr(image_service, '_generate_image_bytes', generate)
+    monkeypatch.setattr('web_api.commerce.max_photos.generation_scope', lambda *_: nullcontext())
+    async with client(app) as c:
+        _, headers = await login(c, app, 'empty@example.test')
+        await positive_terms(c, headers)
+        await personal_data(c, headers)
+        offers = (await c.get(ROOT)).json()['offers']
+        assert {item['code'] for item in offers if item['product'] == 'photosession'} == {'590','990'}
+        path, _ = await draft(c, headers, 'photosession', '990', 'adult', 'photo_temp_mom_daughter_5')
+        checkout = await pay(c, headers, path)
+        finish = service._finish
+
+        async def stopped(*_, **_options):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(service, '_finish', stopped)
+        with pytest.raises(asyncio.CancelledError):
+            await service.tick()
+        assert len(calls) == 1 and calls[0]['image_size'] == '1536x1024'
+        monkeypatch.setattr(service, '_finish', finish)
+        await service.recover()
+        assert len(calls) == 1
+        first = (await c.get(path)).json()
+        assert first['stage'] == 'processing' and first['slots'][0]['state'] == 'ready'
+        work = first['slots'][0]['work']
+        assert (await c.get(f'/api/v1/account/works/{work}/download')).status_code == 200
+        error(await c.get(path+'/photos.zip'), 404, 'not_found')
+        for _ in range(4):
+            assert await service.tick()
+        final = (await c.get(path)).json()
+        assert final['stage'] == 'ready' and final['checkout']['id'] == checkout['id']
+        assert len(calls) == 5
+        assert [len(call['identity_images']) for call in calls] == [1,1,2,2,2]
+        assert 'INPUT ROLES' in calls[2]['prompt_override']
+        assert (await c.get(path+'/photos.zip')).status_code == 200
+
+
 @pytest.mark.parametrize('product,filename,mime', [
     ('multstudio','test-motion.mp4','video/mp4'), ('custom_order','winter.webp','image/webp'),
 ])
@@ -146,16 +207,32 @@ async def test_assisted_role_quote_and_manual_delivery(tmp_path, product, filena
                 content = {'description': 'Синтетическое согласование'}
                 if stage == 'scenes':
                     content = {'scenes': [{'title': 'Двор', 'visual': 'Снег'}]}
-                if stage == 'final':
+                if stage in ('preview','final'):
                     content['checksum'] = sha256(data).hexdigest()
+                if stage == 'final':
+                    content['video'] = True
                 proposal = await staff.post(ADMIN + '/' + identifier + '/studio', headers=ops,
                                             json={'stage':stage, 'content':content})
                 assert proposal.status_code == 200, proposal.text
                 version = proposal.json()['items'][-1]
                 review = {key: version[key] for key in ('stage','revision','digest')}
+                if stage in ('preview','final'):
+                    error(await customer.post(path + '/studio',headers=headers,json={**review,'action':'approve'}),
+                          409,'studio_video_required')
+                    suffix = f"/studio-video/{stage}/{version['revision']}"
+                    upload = await staff.post(ADMIN + '/' + identifier + suffix,
+                                              headers={**ops,'Content-Type':'video/mp4'},content=data)
+                    assert upload.status_code == 200 and upload.json()['items'][-1]['video_ready'], upload.text
+                    error(await staff.get(path + suffix),404,'not_found')
+                    playback = await customer.get(path + suffix,headers={'Range':'bytes=0-63'})
+                    assert playback.status_code == 206 and playback.content == data[:64]
+                    assert playback.headers['cache-control'] == 'no-store'
                 reply = await customer.post(path + '/studio', headers=headers, json={**review, 'action':'approve'})
                 assert reply.status_code == 200, reply.text
-        reply = await staff.post(before, headers={**ops,'Content-Type':mime}, content=data)
+        if product == 'multstudio':
+            reply = await staff.post(ADMIN + '/' + identifier + '/studio-publish/1', headers=ops, json={})
+        else:
+            reply = await staff.post(before, headers={**ops,'Content-Type':mime}, content=data)
         assert reply.status_code == 200 and reply.json()['stage'] == 'ready', reply.text
         assert (await staff.post(before, headers={**ops,'Content-Type':mime}, content=data)).status_code == 200
         assert reply.json()['details'] is None
@@ -224,7 +301,7 @@ async def test_only_confirmed_failure_can_retry_without_payment(tmp_path, defini
         service = app.state.commerce.fulfillment
         original = service.provider.poll
 
-        async def unknown(*_):
+        async def unknown(*_, **_options):
             raise TimeoutError
 
         async def reject(*_):

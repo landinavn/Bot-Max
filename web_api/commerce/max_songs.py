@@ -37,19 +37,22 @@ class MaxSongProvider:
         with self._scope(row, 'lyrics'):
             if not await authorize():
                 raise APIError(409, 'consent_required')
-            return await audio_service.write_song_lyrics(notes, row['tags'], row['title'])
+            return await audio_service.write_song_lyrics(notes, row['tags'], row['title'], config=self.config, authorize=authorize)
 
     async def submit(self, row, authorize):
         with self._scope(row, 'audio'):
             if not await authorize():
                 raise APIError(409, 'consent_required')
-            return await audio_service.generate_song(row['lyrics'], row['tags'], row['title'])
+            try:
+                return await audio_service.generate_song(row['lyrics'], row['tags'], row['title'], config=self.config, authorize=authorize)
+            except audio_service.SongFailed:
+                raise SongRejected from None
 
     async def poll(self, row, authorize):
         if not await authorize():
             return None
         with self._scope(row, 'audio'):
-            data = await audio_service.fetch_song(row['provider_job'])
+            data = await audio_service.fetch_song(row['provider_job'], config=self.config, authorize=authorize)
             state = data.get('status')
             if state == 'FAILED':
                 raise SongRejected

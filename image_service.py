@@ -1637,36 +1637,11 @@ async def generate_cartoon_avatar(photo_url: str, mode: str) -> str:
     return urls[0]
 
 
-@generation_scope('photosession')
-async def generate_photosession_frame(photo_url: str, prompt: str, *, style_reference_url: str | None = None,
-                                      style_reference_urls: tuple[str, ...] | None = None,
-                                      style_reference_scope: str = 'all',
-                                      pose_instruction: str | None = None,
-                                      image_size: str | None = None) -> str:
-    """Один /images/edits через общий клиент с OPENAI_PROXY_URL и таймаутом 300 с.
-
-    Результат сохраняется отдельным файлом в S3, без надписи Pillow.
-    """
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise ValueError("Не задан промпт фотосессии.")
-    if style_reference_scope not in ('all', 'wardrobe', 'setting'):
-        raise ValueError('Неизвестная роль образца фотосессии.')
-    if pose_instruction is not None and (not isinstance(pose_instruction, str) or not pose_instruction.strip()):
-        raise ValueError('Не задан обязательный ракурс кадра.')
-    kwargs = {}
-    if image_size is not None:
-        if image_size not in ('1024x1536', '1536x1024'):
-            raise ValueError('Неподдерживаемый формат кадра.')
-        kwargs['image_size'] = image_size
-    references = _photosession_style_references(style_reference_url, style_reference_urls)
-    if style_reference_url is not None:
-        kwargs['style_reference_url'] = style_reference_url
-    if style_reference_urls is not None:
-        kwargs['style_reference_urls'] = tuple(style_reference_urls)
-    if references:
+def photosession_frame_prompt(prompt, reference_count, style_reference_scope='all', pose_instruction=None):
+    if reference_count:
         style_roles = ('The SECOND image is the first generated frame: match '
                        'its exact outfits, fabric colors, jewelry, lighting, color grading and location. '
-                       if len(references) == 1 else
+                       if reference_count == 1 else
                        'The SECOND and THIRD images are earlier generated frames: match each included person\'s '
                        'corresponding outfit, colors and accessories, and the same animal, lighting and location. ')
         if style_reference_scope == 'wardrobe':
@@ -1693,6 +1668,36 @@ async def generate_photosession_frame(photo_url: str, prompt: str, *, style_refe
                    'Left and right below always mean the viewer\'s left and right in the final image. '
                    'Keep the rotation physically comfortable and anatomically natural.\n' + pose_instruction)
         logger.info('Обязательный ракурс фотосессии: %s', pose_instruction)
+    return prompt
+
+
+@generation_scope('photosession')
+async def generate_photosession_frame(photo_url: str, prompt: str, *, style_reference_url: str | None = None,
+                                      style_reference_urls: tuple[str, ...] | None = None,
+                                      style_reference_scope: str = 'all',
+                                      pose_instruction: str | None = None,
+                                      image_size: str | None = None) -> str:
+    """Один /images/edits через общий клиент с OPENAI_PROXY_URL и таймаутом 300 с.
+
+    Результат сохраняется отдельным файлом в S3, без надписи Pillow.
+    """
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Не задан промпт фотосессии.")
+    if style_reference_scope not in ('all', 'wardrobe', 'setting'):
+        raise ValueError('Неизвестная роль образца фотосессии.')
+    if pose_instruction is not None and (not isinstance(pose_instruction, str) or not pose_instruction.strip()):
+        raise ValueError('Не задан обязательный ракурс кадра.')
+    kwargs = {}
+    if image_size is not None:
+        if image_size not in ('1024x1536', '1536x1024'):
+            raise ValueError('Неподдерживаемый формат кадра.')
+        kwargs['image_size'] = image_size
+    references = _photosession_style_references(style_reference_url, style_reference_urls)
+    if style_reference_url is not None:
+        kwargs['style_reference_url'] = style_reference_url
+    if style_reference_urls is not None:
+        kwargs['style_reference_urls'] = tuple(style_reference_urls)
+    prompt = photosession_frame_prompt(prompt, len(references), style_reference_scope, pose_instruction)
     urls = await _generate_and_store(photo_url, "Фотосессия", count=1, prompt_override=prompt, **kwargs)
     if len(urls) != 1:
         raise ImageGenerationError("Ожидался один кадр фотосессии.")

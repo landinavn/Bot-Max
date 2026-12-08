@@ -24,7 +24,8 @@ export type FulfillmentOrder = {
   checkout: (PaymentLink & { id: string; simulator: string | null }) | null;
 };
 
-type Offer = { product: string; code: string; title: string; quantity: number; amount_kopecks: number | null };
+type Offer = { product: string; code: string; title: string; quantity: number; amount_kopecks: number | null;
+  themes?: Record<string, string> };
 type Catalog = { offers: Offer[]; themes: Record<string, Record<string, string>> };
 type Confirmation = {
   permission: Permission; allowed: boolean; document: DocumentDetail | null; withdrawal_document: DocumentDetail | null;
@@ -91,7 +92,7 @@ function DraftConfiguration({ api, catalog, onDraft, run, busy }: {
   const family = product.startsWith("ded_");
   const offers = catalog.offers.filter(item => item.product === product);
   const selected = offers.find(item => item.code === offer);
-  const themes = Object.entries(catalog.themes[product] ?? {});
+  const themes = Object.entries(selected?.themes ?? catalog.themes[product] ?? {});
   const primary = theme || themes[0]?.[0];
   const premium = product === "photosession" && selected?.quantity === 7;
   const products = [...new Set(catalog.offers.map(item => item.product))];
@@ -111,7 +112,9 @@ function DraftConfiguration({ api, catalog, onDraft, run, busy }: {
       selectProduct(replacement); selectOffer(catalog.offers.find(item => item.product === replacement)?.code ?? "");
       selectTheme(""); selectSecond(""); selectSubject(assisted(replacement) ? "none" : "adult");
     })}>{products.map(item => <option key={item} value={item}>{productLabels[item]}</option>)}</select></label>
-    <label className="account-field">Тариф<select value={offer} onChange={event => change(() => selectOffer(event.target.value))}>
+    <label className="account-field">Тариф<select value={offer} onChange={event => change(() => {
+      selectOffer(event.target.value); selectTheme(""); selectSecond("");
+    })}>
       {offers.map(item => <option key={item.code} value={item.code}>{item.title} · {formatPrice(item.amount_kopecks)}</option>)}
     </select></label>
     {themes.length > 1 && <label className="account-field">Стиль или сюжет<select value={primary} onChange={event => change(() => {
@@ -286,7 +289,7 @@ export function MediaServices({ api, initial }: { api: AccountApi; initial?: Ful
           void request.run(async () => setOrder(await api.commercePost<FulfillmentOrder>(path + "/retry/" + slot.slot, {})))}>
           Повторить без оплаты</button>}
       </li>)}</ul>}
-      {(order.stage === "ready" || continuing) && order.slots.some(slot => slot.work) && <FulfillmentWorks api={api} order={order} />}
+      {order.slots.some(slot => slot.work) && <FulfillmentWorks api={api} order={order} />}
       {order.studio_review && (order.stage === "manual" || order.stage === "ready") && <StudioReviews api={api} order={order} />}
       <div className="account-actions">
         <button className="text-link" disabled={request.busy} onClick={() => void request.run(async () => setOrder(
@@ -329,7 +332,8 @@ export function OperatorFulfillment({ api }: { api: AccountApi }) {
     {order && <>
       <h3>{productLabels[order.product]}</h3>
       <p>{stageLabels[order.stage]} · {formatPrice(order.amount_kopecks)}</p>
-      {order.studio_review && (order.stage === "manual" || order.stage === "ready") && <StudioReviews api={api} order={order} operator />}
+      {order.studio_review && (order.stage === "manual" || order.stage === "ready") &&
+        <StudioReviews api={api} order={order} operator onPublished={setOrder} />}
       {order.details?.note && <p>{order.details.note}</p>}
       {order.details?.caption && <p>{order.details.caption}</p>}
       {(order.stage === "manual" || order.stage === "draft" || order.slots.some(slot => slot.state === "held")) &&
@@ -358,15 +362,16 @@ export function OperatorFulfillment({ api }: { api: AccountApi }) {
 
 const studioSteps = {
   script: "Сценарий", characters: "Персонажи", scenes: "Сцены",
-  preview: "Описание промежуточного результата", final: "Итоговая версия",
+  preview: "Промежуточный результат", final: "Итоговая версия",
 } as const;
 type StudioStage = keyof typeof studioSteps;
 type StudioScene = { title?: string; visual?: string; camera_direction?: string;
   characters?: string[]; dialogue?: { character_id: string; text: string }[] };
 type Review = {
   stage: StudioStage; revision: number; digest: string;
-  body: { description?: string; scenes?: StudioScene[]; checksum?: string } | null;
+  body: { description?: string; scenes?: StudioScene[]; checksum?: string; video?: boolean } | null;
   decision: "approve" | "changes" | null;
+  video_ready: boolean;
 };
 type ReviewList = { items: Review[] };
 type SceneFields = { title: string; visual: string; camera: string; speaker: string; speech: string };
@@ -384,20 +389,32 @@ function scenePayload(scene: SceneFields): StudioScene {
     ...(speaker && speech && { characters: [speaker], dialogue: [{ character_id: speaker, text: speech }] }) };
 }
 
-function StudioReviews({ api, order, operator = false }: { api: AccountApi; order: FulfillmentOrder; operator?: boolean }) {
+function StudioReviews({ api, order, operator = false, onPublished }: {
+  api: AccountApi; order: FulfillmentOrder; operator?: boolean; onPublished?: (order: OperatorOrder) => void;
+}) {
   const request = useRequest();
   const [items, setItems] = useState<Review[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [proposal, setProposal] = useState("");
-  const [checksum, setChecksum] = useState("");
+  const [video, selectVideo] = useState<File>();
   const [scenes, setScenes] = useState<SceneFields[]>([emptyScene()]);
   const [sceneError, setSceneError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const latest = new Map(items.map(item => [item.stage, item]));
   const activeStage = (Object.keys(studioSteps) as StudioStage[]).find(stage => latest.get(stage)?.decision !== "approve");
   const pending = activeStage && latest.get(activeStage);
+  useEffect(() => {
+    let active = true;
+    setLoadError("");
+    api.studioGet<ReviewList>(order.id, operator).then(result => {
+      if (active) { setItems(result.items); setLoaded(true); }
+    }).catch(error => { if (active) setLoadError(errorMessage(error)); });
+    return () => { active = false; };
+  }, [api, order.id, order.stage, operator]);
   function received(result: ReviewList) {
     setItems(result.items);
     setLoaded(true);
+    setLoadError("");
   }
   function updateScene(index: number, field: keyof SceneFields, value: string) {
     setSceneError("");
@@ -406,7 +423,7 @@ function StudioReviews({ api, order, operator = false }: { api: AccountApi; orde
 
   return <section className="account-card account-stack">
     <h3>Согласование Мультстудии</h3>
-    {request.error && <p role="alert" className="account-error">{request.error}</p>}
+    {(request.error || loadError) && <p role="alert" className="account-error">{request.error || loadError}</p>}
     <button className="text-link" type="button" disabled={request.busy} onClick={() =>
       void request.run(async () => received(await api.studioGet<ReviewList>(order.id, operator)))}>Обновить версии</button>
     {loaded && items.length === 0 && <p>Оператор ещё не предложил первую версию.</p>}
@@ -418,10 +435,23 @@ function StudioReviews({ api, order, operator = false }: { api: AccountApi; orde
         {scene.camera_direction && <p>Ракурс — {scene.camera_direction}</p>}
         {scene.dialogue?.map(line => <p key={line.character_id}><strong>{line.character_id}</strong> — {line.text}</p>)}
       </li>)}</ol>}
+      {!operator && item.video_ready && <video className="studio-review-video" controls playsInline preload="metadata" aria-label={`${studioSteps[item.stage]} · версия ${item.revision}`}
+        src={`/api/v1/commerce/fulfillment/${encodeURIComponent(order.id)}/studio-video/${item.stage}/${item.revision}`} />}
+      {operator && item === pending && item.body?.checksum && !item.video_ready && item.decision === null &&
+        (item.stage === "preview" || item.stage === "final" && item.body.video) && <label className="account-field">Загрузить исходный MP4 редакции
+          <input type="file" accept="video/mp4" disabled={request.busy} onChange={event => {
+            const file = event.target.files?.[0], stage = item.stage;
+            if (file && (stage === "preview" || stage === "final")) void request.run(async controller => received(
+              await api.studioVideoUpload<ReviewList>(order.id, stage, item.revision, file, controller.signal, request.setProgress)));
+          }} /></label>}
+      {operator && item.stage === "final" && item.video_ready && item.decision === "approve" &&
+        <button className="button" type="button" disabled={request.busy} onClick={() => void request.run(async () =>
+          onPublished?.(await api.studioPublish<OperatorOrder>(order.id, item.revision)))}>Выдать согласованное видео</button>}
       {item.decision && <Status>{item.decision === "approve" ? "Согласовано" : "Запрошены правки"}</Status>}
       {!operator && order.stage === "manual" && item === pending && item.decision === null && <div className="account-actions">
         {(["approve", "changes"] as const).map(action => <button key={action} type="button" className="button secondary"
-          disabled={request.busy} onClick={() => void request.run(async () => received(await api.studioPost<ReviewList>(order.id, false, {
+          disabled={request.busy || action === "approve" && Boolean(item.body?.checksum) && (item.stage === "preview" || item.body?.video === true) && !item.video_ready}
+          onClick={() => void request.run(async () => received(await api.studioPost<ReviewList>(order.id, false, {
             stage: item.stage, revision: item.revision, digest: item.digest, action,
           })))}>{action === "approve" ? "Согласовать" : "Запросить правки"}</button>)}
       </div>}
@@ -434,11 +464,24 @@ function StudioReviews({ api, order, operator = false }: { api: AccountApi; orde
           setSceneError("У каждой сцены должны быть название и описание. Для говорящей сцены заполните персонажа и реплику.");
           return;
         }
-        void request.run(async () => {
+        void request.run(async controller => {
+          const videoStage = activeStage === "preview" || activeStage === "final" ? activeStage : undefined;
+          if (videoStage && (!video || video.size > 32 * 1024 ** 2)) {
+            setSceneError("Выберите MP4 размером до 32 МБ.");
+            return;
+          }
+          const checksum = videoStage && video ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await video.arrayBuffer())),
+            value => value.toString(16).padStart(2, "0")).join("") : undefined;
           const content = activeStage === "scenes" ? { scenes: scenes.map(scenePayload) }
-            : { description: proposal, ...(activeStage === "final" && { checksum }) };
-          received(await api.studioPost<ReviewList>(order.id, true, { stage: activeStage, content }));
-          setProposal(""); setChecksum("");
+            : { description: proposal, ...(checksum && { checksum }), ...(activeStage === "final" && { video: true }) };
+          const versions = await api.studioPost<ReviewList>(order.id, true, { stage: activeStage, content });
+          received(versions);
+          if (videoStage && video) {
+            const current = versions.items.filter(item => item.stage === videoStage).at(-1);
+            if (current) received(await api.studioVideoUpload<ReviewList>(order.id, videoStage, current.revision,
+              video, controller.signal, request.setProgress));
+          }
+          setProposal(""); selectVideo(undefined); setSceneError("");
           setScenes([emptyScene()]);
         });
       }}>
@@ -468,9 +511,10 @@ function StudioReviews({ api, order, operator = false }: { api: AccountApi; orde
         </div> : <label className="account-field">{studioSteps[activeStage]}
           <textarea required maxLength={2800} value={proposal} onChange={event => setProposal(event.target.value)} />
         </label>}
-        {activeStage === "final" && <label className="account-field">SHA-256 итогового MP4
-          <input required pattern="[a-f0-9]{64}" maxLength={64} value={checksum} onChange={event => setChecksum(event.target.value)} />
+        {(activeStage === "preview" || activeStage === "final") && <label className="account-field">Видео этой редакции
+          <input required type="file" accept="video/mp4" onChange={event => { setSceneError(""); selectVideo(event.target.files?.[0]); }} />
         </label>}
+        {activeStage !== "scenes" && sceneError && <p role="alert" className="account-error">{sceneError}</p>}
         <button className="button" disabled={request.busy}>Предложить редакцию</button>
       </form>}
   </section>;

@@ -7,8 +7,10 @@ import re
 from accounts.storage import connect
 from media_lifecycle_runtime import fenced
 from multstudio.rules import normalize
+from private_media import MediaError
 from web_api.security import APIError
 from .store import one
+from .upload_storage import read_checked, save_private, thread_call
 
 STEPS = ('script', 'characters', 'scenes', 'preview', 'final')
 SCHEMA = """CREATE TABLE IF NOT EXISTS web_studio_reviews(
@@ -33,10 +35,14 @@ def freeze(stage, payload):
         except (ValueError, KeyError, TypeError, AttributeError):
             raise APIError(422, 'invalid_studio_scenes') from None
     else:
-        fields = {'description', 'checksum'} if stage == 'final' else {'description'}
+        fields = {'description'}
+        if stage == 'final' or (stage == 'preview' and 'checksum' in payload):
+            fields.add('checksum')
+        if stage == 'final' and payload.get('video') is True:
+            fields.add('video')
         if set(payload) != fields or not isinstance(payload['description'], str) or not payload['description'].strip():
             raise APIError(422, 'invalid_studio_stage')
-        if stage == 'final' and (not isinstance(payload['checksum'], str) or not re.fullmatch(r'[a-f0-9]{64}', payload['checksum'])):
+        if 'checksum' in fields and (not isinstance(payload['checksum'], str) or not re.fullmatch(r'[a-f0-9]{64}', payload['checksum'])):
             raise APIError(422, 'invalid_studio_stage')
     data = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
     if len(data.encode()) > 3200:
@@ -63,8 +69,78 @@ class StudioReview:
                  FROM web_studio_reviews WHERE order_id=? ORDER BY created,rowid''', (identifier,))
             records = [dict(record) for record in await cursor.fetchall()]
         await self.fulfillment._require(order)
-        return {'items': [{**record, 'body': json.loads(record['body']) if record['body'] else None}
-                          for record in records]}
+        latest = {record['stage']:record['revision'] for record in records}
+        items = []
+        for record in records:
+            body = json.loads(record['body']) if record['body'] else None
+            ready = (order['stage'] == 'manual' and latest[record['stage']] == record['revision']
+                     and await self._video(order, record, body) is not None)
+            items.append({**record, 'body':body, 'video_ready':ready})
+        return {'items':items}
+
+    @staticmethod
+    def _video_key(order, stage, revision):
+        return f"web-studio-review:{order['id']}:{stage}:{revision}"
+
+    @staticmethod
+    def _video_expected(stage, body):
+        return body and (stage == 'preview' and 'checksum' in body or stage == 'final' and body.get('video') is True)
+
+    async def _video(self, order, record, body):
+        if not self._video_expected(record['stage'], body):
+            return None
+        key = self._video_key(order, record['stage'], record['revision'])
+        try:
+            return await thread_call(self.fulfillment.media._asset, order['owner'], order['id'], dict(
+                asset_id=sha256(key.encode()).hexdigest()[:32], kind='video', operation_id=key, result_hash=body['checksum']))
+        except (MediaError, OSError, APIError):
+            return None
+
+    async def _latest(self, owner, identifier, stage, revision):
+        async with connect(self.store.path, 3, readonly=True) as db:
+            order = await self._owned(db, identifier, owner)
+            record = await one(db, '''SELECT stage,revision,body,decision FROM web_studio_reviews
+                WHERE order_id=? AND stage=? ORDER BY revision DESC LIMIT 1''', (identifier, stage))
+        if order['stage'] != 'manual' or record is None or record['revision'] != revision or not record['body']:
+            raise APIError(404, 'not_found')
+        body = json.loads(record['body'])
+        if not self._video_expected(stage, body):
+            raise APIError(404, 'not_found')
+        await self.fulfillment._require(order)
+        return order, record, body
+
+    @fenced
+    async def attach_video(self, operator, identifier, stage, revision, data):
+        order, record, body = await self._latest(None, identifier, stage, revision)
+        if record['decision'] is not None or not 0 < len(data) <= 32 * 1024**2 or sha256(data).hexdigest() != body['checksum']:
+            raise APIError(409, 'studio_revision_changed')
+        key = self._video_key(order, stage, revision)
+        await thread_call(save_private, self.fulfillment.media, sha256(key.encode()).hexdigest()[:32],
+                          order['owner'], identifier, key, data, self.store.now(), retry=True, kind='video')
+        async with self.store.write() as db:
+            await self.fulfillment._audit(db, operator, identifier, 'studio_attach_video')
+
+    async def video(self, owner, identifier, stage, revision):
+        order, record, body = await self._latest(owner, identifier, stage, revision)
+        asset = await self._video(order, record, body)
+        if asset is None:
+            raise APIError(404, 'not_found')
+        return asset
+
+    @fenced
+    async def publish_video(self, operator, identifier, revision):
+        order, record, body = await self._latest(None, identifier, 'final', revision)
+        if record['decision'] != 'approve':
+            raise APIError(409, 'studio_final_approval_required')
+        asset = await self._video(order, record, body)
+        if asset is None:
+            raise APIError(404, 'not_found')
+
+        def contents():
+            with read_checked(asset.path, asset.version) as file:
+                return file.read(asset.size)
+
+        await self.fulfillment.manual_result(operator, identifier, 1, await thread_call(contents))
 
     @fenced
     async def propose(self, operator, identifier, stage, payload):
@@ -99,13 +175,16 @@ class StudioReview:
         await self.fulfillment._require(row)
         async with self.store.write() as db:
             order = await self._owned(db, identifier, owner)
-            record = await one(db, '''SELECT revision,digest,decision FROM web_studio_reviews
+            record = await one(db, '''SELECT stage,revision,digest,decision,body FROM web_studio_reviews
                  WHERE order_id=? AND stage=? ORDER BY revision DESC LIMIT 1''', (identifier, stage))
             if record and (record['revision'], record['digest'], record['decision']) == (revision, digest, decision):
                 return
             if (order['stage'] != 'manual' or not record or record['revision'] != revision
                     or record['digest'] != digest or record['decision'] is not None):
                 raise APIError(409, 'studio_revision_changed')
+            body = json.loads(record['body']) if record['body'] else None
+            if decision == 'approve' and self._video_expected(stage, body) and await self._video(order, record, body) is None:
+                raise APIError(409, 'studio_video_required')
             await db.execute('''UPDATE web_studio_reviews SET decision=?,decided=?
                 WHERE order_id=? AND stage=? AND revision=?''', (decision,self.store.now(),identifier,stage,revision))
 

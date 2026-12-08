@@ -35,7 +35,8 @@ MIMES = {'image/jpeg': 'JPEG', 'image/png': 'PNG', 'image/webp': 'WEBP'}
 _UUID_PATTERN = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 UPLOAD_PATH = re.compile(r'/api/v1/(?:commerce/editor/' + _UUID_PATTERN + '/photo/' + _UUID_PATTERN
                          + r'|commerce/fulfillment/' + _UUID_PATTERN + r'/photo/[1-6])')
-OPERATOR_RESULT_PATH = re.compile(r'/api/v1/admin/fulfillment/' + _UUID_PATTERN + r'/results/[1-7]')
+OPERATOR_RESULT_PATH = re.compile(r'/api/v1/admin/fulfillment/' + _UUID_PATTERN +
+                                  r'/(?:results/[1-7]|studio-video/(?:preview|final)/(?:[1-9]|10))')
 _HEX = re.compile(r'[a-f0-9]{32}')
 
 

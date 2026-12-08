@@ -109,7 +109,7 @@ class ServiceOrders:
             raise APIError(409, 'consent_required')
 
     def offers(self):
-        return service_offers(self.store.now(), prefix=self.commerce.payment.scope.web.offer_prefix)
+        return service_offers(self.store.now(), prefix=self.commerce.payment.web.offer_prefix)
 
     def public_offers(self):
         prices = [dict(product=item.product, code=item.code, amount_kopecks=item.amount_kopecks, name=item.name)
@@ -184,7 +184,7 @@ class ServiceOrders:
             if row['lyrics']:
                 return
         if row['product'] == 'musical_direct' and (
-            not order or await self.commerce.payment.scope.registry.order_state(order) != 'settled'
+            not order or await self.commerce.payment.order_state(owner, order) != 'settled'
         ):
             raise APIError(409, 'payment_required')
         async with self.store.write() as db:
@@ -228,7 +228,7 @@ class ServiceOrders:
         if row['product'] not in MUSICAL or row['stage'] not in ('review', 'checkout'):
             raise APIError(409, 'draft_locked')
         if row['product'] == 'musical_direct' and (
-            order is None or await self.commerce.payment.scope.registry.order_state(order) != 'settled'
+            order is None or await self.commerce.payment.order_state(owner, order) != 'settled'
         ):
             raise APIError(409, 'payment_required')
         if source:
@@ -255,14 +255,14 @@ class ServiceOrders:
         async with self.store.write() as db:
             row = await self._mutable(db, owner, identifier)
             order = await self._order(db, owner, identifier)
-        scope = self.commerce.payment.scope
-        await scope._verify_scope()
+        payment = self.commerce.payment
+        await payment.verify()
         try:
             if order:
-                return await scope.web.return_status(owner, order)
+                return await payment.web.return_status(owner, order)
             if row['product'] in MUSICAL:
-                return await scope.web.create_music(owner, mode=MUSICAL[row['product']], command=command, draft=identifier)
-            return await scope.web.create_service(owner, product=row['product'], code=row['offer'],
+                return await payment.web.create_music(owner, mode=MUSICAL[row['product']], command=command, draft=identifier)
+            return await payment.web.create_service(owner, product=row['product'], code=row['offer'],
                                                   command=command, draft=identifier)
         except CheckoutConflict:
             raise APIError(409, 'checkout_unavailable') from None
@@ -320,7 +320,7 @@ class ServiceOrders:
             row = await self._mutable(db, owner, identifier)
             order = await self._order(db, owner, identifier)
         await self._require(owner)
-        if not order or await self.commerce.payment.scope.registry.order_state(order) != 'settled':
+        if not order or await self.commerce.payment.order_state(owner, order) != 'settled':
             raise APIError(409, 'payment_required')
         if row['stage'] != 'checkout':
             return
@@ -386,6 +386,9 @@ class ServiceOrders:
                 job = await self.provider.submit(row, lambda: self.allowed(owner))
                 if not isinstance(job, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,150}', job):
                     raise ValueError('Invalid provider job')
+            except SongRejected:
+                await self._reject(row, 'submitting')
+                return True
             except Exception:
                 await self._hold(row)
                 return True
@@ -406,13 +409,7 @@ class ServiceOrders:
             else:
                 data = await self._provider_audio(row)
         except SongRejected:
-            async with self.store.write() as db:
-                current = await self._read(db, owner, identifier)
-                if current['stage'] != 'polling':
-                    return True
-                await self.ledger._transition_in(db, owner, row['reservation'], 'released', key + ':fail',
-                                                 VerifiedOutcome('failed', key))
-                await db.execute("UPDATE web_service_drafts SET stage='failed' WHERE id=? AND stage='polling'", (identifier,))
+            await self._reject(row, 'polling')
             return True
         if data is not None and await self.allowed(owner):
             if row['product'] in MUSICAL:
@@ -440,6 +437,15 @@ class ServiceOrders:
     def _read_bytes(asset):
         with read_checked(asset.path, asset.version) as file:
             return file.read(24 * 1024 * 1024 + 1)
+
+    async def _reject(self, row, stage):
+        key = f"web-service:{row['id']}"
+        async with self.store.write() as db:
+            changed = await db.execute("""UPDATE web_service_drafts SET stage='failed'
+                WHERE id=? AND owner=? AND stage=? AND reservation=?""", (row['id'],row['owner'],stage,row['reservation']))
+            if changed.rowcount:
+                await self.ledger._transition_in(db, row['owner'], row['reservation'], 'released', key + ':fail',
+                                                 VerifiedOutcome('failed', key))
 
     async def _provider_audio(self, row):
         owner, identifier = row['owner'], row['id']
@@ -497,7 +503,7 @@ class ServiceOrders:
                     and type(bound) is int and current['created'] <= bound <= self.store.now()
                     and current['stage'] in {'review','checkout','queued','submitting','polling','held'}
                     and order is not None and await self.allowed(owner)
-                    and await self.commerce.payment.scope.registry.order_state(order) == 'settled')
+                    and await self.commerce.payment.order_state(owner, order) == 'settled')
         async with self.commerce.data.open_content(owner, work, retained_dependency=retained) as pair:
             yield pair
 

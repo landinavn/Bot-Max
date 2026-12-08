@@ -195,10 +195,10 @@ async def test_song_provider_does_not_download_unverified_cdn(monkeypatch):
                tags='style', title='song', lyrics='text')
     permission = AsyncMock(return_value=True)
     assert await adapter.submit(row, permission) == 'task-1'
-    submit.assert_awaited_once_with('text', 'style', 'song')
+    submit.assert_awaited_once_with('text', 'style', 'song', config=config, authorize=permission)
     with pytest.raises(APIError, match='unverified_provider_host'):
         await adapter.poll(row, permission)
-    fetch.assert_awaited_once_with('task-1')
+    fetch.assert_awaited_once_with('task-1', config=config, authorize=permission)
     permission.return_value = False
     assert await adapter.poll(row, permission) is None
     assert fetch.await_count == 1

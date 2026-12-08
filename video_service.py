@@ -107,7 +107,7 @@ def _is_https_url(value) -> bool:
         return False
 
 
-async def _request(client, method: str, url: str, key: str, **kwargs) -> dict:
+async def _request(client, method: str, url: str, key: str, *, redact=False, **kwargs) -> dict:
     try:
         response = await client.request(method, url, headers={"X-API-Key": key}, **kwargs)
     except httpx.TimeoutException:
@@ -116,7 +116,7 @@ async def _request(client, method: str, url: str, key: str, **kwargs) -> dict:
         raise VideoServiceError("Не удалось подключиться к PiAPI.") from None
     from commercial_recovery import active
     if not response.is_success:
-        detail = '' if active() else ': ' + _safe_detail(response.text, key)
+        detail = '' if redact or active() else ': ' + _safe_detail(response.text, key)
         raise VideoServiceError(f"PiAPI HTTP {response.status_code}{detail}", http_status=response.status_code)
     try:
         result = response.json()
@@ -125,35 +125,62 @@ async def _request(client, method: str, url: str, key: str, **kwargs) -> dict:
     if not isinstance(result, dict):
         raise VideoServiceError("PiAPI вернул некорректный объект ответа.")
     if result.get("code") not in (None, 200):
-        detail = '' if active() else ': ' + _safe_detail(result, key)
+        detail = '' if redact or active() else ': ' + _safe_detail(result, key)
         raise VideoServiceError(f"Ошибка PiAPI{detail}", code=result.get("code"))
     return result
 
 
-async def create_video_task(image_url: str, prompt: str) -> str:
-    from legacy_media import vendor_input
-    image_url = await vendor_input(image_url, 'piapi-kling')
-    """Создать платную задачу Kling; POST автоматически не повторяется."""
+def _kling_payload(image_url, prompt):
     if not _is_https_url(image_url):
         raise ValueError("Для PiAPI нужна HTTPS-ссылка на изображение.")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Промпт видео не должен быть пустым.")
-    key = _api_key()
-    payload = {
+    return {
         "model": "kling", "task_type": "video_generation",
         "input": {"image_url": image_url, "prompt": prompt, "version": "3.0", "mode": "std", "duration": 5,
                   "enable_audio": False},
         "config": {"service_mode": "public"},
     }
-    logger.info("PiAPI: создаю задачу Kling (5 секунд, std, 3.0, enable_audio=false).")
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, trust_env=False) as client:
-        result = await _request(client, "POST", TASK_URL, key, json=payload)
+
+
+async def _submit_video(client, key, payload, *, redact=False):
+    result = await _request(client, "POST", TASK_URL, key, redact=redact, json=payload)
     data = result.get("data")
     task_id = data.get("task_id") if isinstance(data, dict) else None
     if not isinstance(task_id, str) or not task_id.strip():
         raise VideoServiceError("Нет data.task_id в ответе PiAPI.")
+    return task_id
+
+
+async def create_video_task(image_url: str, prompt: str) -> str:
+    """Create one paid Kling task through the existing MAX media route."""
+    from legacy_media import vendor_input
+
+    image_url = await vendor_input(image_url, 'piapi-kling')
+    payload, key = _kling_payload(image_url, prompt), _api_key()
+    logger.info("PiAPI: создаю задачу Kling (5 секунд, std, 3.0, enable_audio=false).")
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, trust_env=False) as client:
+        task_id = await _submit_video(client, key, payload)
     logger.info("PiAPI: создана задача %s", task_id)
     return task_id
+
+
+async def poll_video_once(client, key, task, *, redact=False):
+    result = await _request(client, "GET", TASK_URL + "/" + quote(task, safe=""), key, redact=redact)
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise VideoServiceError("Нет data в ответе PiAPI.")
+    if data.get("status") == "completed":
+        output = data.get("output")
+        video = output.get("video") if isinstance(output, dict) else None
+        if not _is_https_url(video):
+            raise VideoServiceError("Нет HTTPS-ссылки data.output.video в ответе PiAPI.")
+        return video
+    if data.get("status") == "failed":
+        detail = data.get("error") or data.get("message") or "Причина не указана"
+        raise VideoTaskFailed("PiAPI: задача завершилась с ошибкой."
+                              if redact else f"PiAPI: задача завершилась с ошибкой: {_safe_detail(detail, key)}")
+    return None
 
 
 async def create_video_task_with_retry(image_url: str, prompt: str) -> str:
@@ -188,25 +215,13 @@ async def poll_video_task(task_id: str, timeout: int = 1200) -> str:
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, trust_env=False) as client:
                 while True:
                     await asyncio.sleep(POLL_INTERVAL)
-                    result = await _request(client, "GET", TASK_URL + "/" + quote(task_id, safe=""), key)
-                    data = result.get("data")
-                    if not isinstance(data, dict):
-                        raise VideoServiceError("Нет data в ответе PiAPI.")
-                    status = data.get("status")
+                    video = await poll_video_once(client, key, task_id)
                     elapsed = max(0, monotonic() - started_at)
                     remaining = max(0, timeout - elapsed)
-                    logger.info("PiAPI: задача %s, статус %s, прошло %.0f сек, осталось %.0f сек",
-                                task_id, status, elapsed, remaining)
-                    if status == "completed":
-                        output = data.get("output")
-                        video_url = output.get("video") if isinstance(output, dict) else None
-                        if not _is_https_url(video_url):
-                            raise VideoServiceError("Нет HTTPS-ссылки data.output.video в ответе PiAPI.")
-                        logger.info("PiAPI: видео готово, задача %s", task_id)
-                        return video_url
-                    if status == "failed":
-                        detail = data.get("error") or data.get("message") or "Причина не указана"
-                        raise VideoTaskFailed(f"PiAPI: задача завершилась с ошибкой: {_safe_detail(detail, key)}")
+                    logger.info("PiAPI: задача %s, прошло %.0f сек, осталось %.0f сек",
+                                task_id, elapsed, remaining)
+                    if video is not None:
+                        return video
     except TimeoutError:
         logger.error("PiAPI: таймаут ожидания задачи %s (%s секунд)", task_id, timeout)
         raise TimeoutError(f"Таймаут ожидания PiAPI ({timeout} секунд), task_id={task_id}") from None

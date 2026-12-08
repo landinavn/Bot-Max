@@ -318,3 +318,88 @@ def test_preflight_sees_local_only_production_commits(tmp_path, monkeypatch):
     git(candidate, 'commit', '-am', 'Unreviewed price regression')
     drift = compare(candidate, production, git(candidate, 'rev-parse', 'HEAD'), actual)
     assert not drift['reviewed_production_tree']
+
+
+async def test_kling_keeps_source_private_and_polls_saved_task(tmp_path):
+    import httpx
+    import respx
+    from botocore.exceptions import ClientError
+    from pathlib import Path
+
+    from config import Config
+    from private_media import PrivateMedia
+    from video_service import PHOTO_ANIMATION_PROMPT, TASK_URL
+    from web_api.account_data.media import Asset, version
+    from web_api.commerce.max_motion import MaxMotionFulfillment, SOURCE_TTL
+
+    class Storage:
+        objects = {}
+        issued = []
+
+        def get_bucket_acl(self, *, Bucket):
+            assert Bucket == 'test-private'
+            owner = {'Type': 'CanonicalUser', 'ID': 'owner'}
+            return {'Owner': owner, 'Grants': [{'Grantee': owner}]}
+
+        def get_bucket_policy(self, *, Bucket):
+            return {'Policy': '{"Statement":[]}'}
+
+        def head_object(self, *, Bucket, Key):
+            if Key not in self.objects:
+                raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'HeadObject')
+            return self.objects[Key]
+
+        def put_object(self, *, Bucket, Key, Body, ContentType, Metadata, CacheControl, ContentDisposition):
+            assert Bucket == 'test-private' and ContentType == 'image/jpeg' and CacheControl == 'private, no-store'
+            assert Body.startswith(b'\xff\xd8')
+            self.objects[Key] = {'ContentLength': len(Body), 'ContentType': ContentType, 'Metadata': Metadata}
+
+        def generate_presigned_url(self, action, *, Params, ExpiresIn, HttpMethod):
+            assert action == 'get_object' and HttpMethod == 'GET' and ExpiresIn == SOURCE_TTL
+            assert Params['Key'] in self.objects and Params['Bucket'] == 'test-private'
+            value = 'https://test-private.storage.test/' + Params['Key'] + '?X-Amz-Signature=synthetic'
+            self.issued.append(value)
+            return value
+
+    config = Config('synthetic', tmp_path / 'unused', piapi_key='local-test', private_media_enabled=True,
+                    private_media_bucket='test-private', private_media_registry=tmp_path / 'media.sqlite3',
+                    private_media_storage_verified=True, private_media_principals=frozenset({'owner'}))
+    transport = Storage()
+    media = PrivateMedia(config, client=transport)
+    options = dict(source_hosts=('test-private.storage.test',), download_hosts=('media.piapi.test',), storage=media)
+    with pytest.raises(ValueError):
+        MaxMotionFulfillment(config, approved=False, **options)
+    adapter = MaxMotionFulfillment(config, approved=True, **options)
+    source = tmp_path / 'source.webp'
+    Image.new('RGB', (160, 240), 'skyblue').save(source, 'WEBP')
+    asset = Asset(source, 'image', source.stat().st_size, version(source.stat()), sha256(source.read_bytes()).hexdigest())
+    row = dict(id=str(uuid4()), owner=str(uuid4()), product='animation', theme='photo_animation')
+    cdn = 'https://media.piapi.test/api/result.mp4'
+    content = (Path(__file__).parent / 'fixtures' / 'web-account-media' / 'test-motion.mp4').read_bytes()
+
+    with respx.mock() as routes:
+        submitted = routes.post(TASK_URL).respond(200, json={'data': {'task_id': 'accepted'}})
+        try:
+            await adapter.submit(row, 1, (asset,), authorize=AsyncMock(side_effect=(True, False)), earlier_frame=None)
+        except APIError as error:
+            assert error.code == 'consent_required'
+        else:
+            pytest.fail('revocation did not stop the paid request')
+        assert submitted.call_count == 0
+        task = await adapter.submit(row, 1, (asset,), authorize=AsyncMock(return_value=True), earlier_frame=None)
+        assert task == 'accepted'
+        assert len(transport.objects) == 1
+        assert submitted.call_count == 1
+        request = submitted.calls[0].request
+        parameters = json.loads(request.content)['input']
+        assert parameters['image_url'] == transport.issued[-1] and parameters['prompt'] == PHOTO_ANIMATION_PROMPT
+        assert request.headers['X-API-Key'] == 'local-test'
+        routes.get(TASK_URL + '/' + task).mock(side_effect=(
+            httpx.Response(200, json={'data': {'status': 'processing'}}),
+            httpx.Response(200, json={'data': {'status': 'completed', 'output': {'video': cdn}}}),
+        ))
+        downloaded = routes.get(cdn).respond(200, content=content)
+        assert await adapter.poll(row, 1, task) is None
+        assert await adapter.poll(row, 1, task) == content
+        assert submitted.call_count == 1 and downloaded.call_count == 1
+        assert 'X-API-Key' not in downloaded.calls[0].request.headers

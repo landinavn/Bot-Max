@@ -506,6 +506,16 @@ class Fulfillment:
                                  (state, self.store.now(), job['order_id'], job['slot']))
             return job
 
+    async def _authorize_submission(self, row, job):
+        if not await self.allowed(row):
+            return False
+        async with connect(self.store.path, 3, readonly=True) as db:
+            return await one(db, """SELECT 1 FROM web_fulfillment_slots s
+                JOIN entitlement_reservations r ON r.id=s.reservation
+                WHERE s.order_id=? AND s.slot=? AND s.attempt=? AND s.reservation=?
+                  AND s.state='submitting' AND r.account_id=? AND r.state='submitting'""",
+                (row['id'], job['slot'], job['attempt'], job['reservation'], row['owner'])) is not None
+
     @fenced
     async def tick(self):
         job = await self._claim()
@@ -518,7 +528,7 @@ class Fulfillment:
         if job['state'] == 'queued':
             try:
                 provider_job = await self.provider.submit(row, job['slot'], await self._inputs(row, job['slot']),
-                    authorize=lambda: self.allowed(row), earlier_frame=lambda slot: self._earlier_frame(row, slot))
+                    authorize=lambda: self._authorize_submission(row, job), earlier_frame=lambda slot: self._earlier_frame(row, slot))
                 if isinstance(provider_job, CompletedMediaJob):
                     await self._publish(row, job, provider_job.data, source='submitting')
                     return True

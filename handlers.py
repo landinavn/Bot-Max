@@ -1655,31 +1655,42 @@ def create_router(
                         await _reply(event, NO_CREDITS_TEXT, attachments=[await purchase_keyboard(credit_user_id)] + ([postcard_retry_keyboard()] if is_postcard else []))
                         return
                 await _reply(event, "⏳ Генерирую..." if is_postcard else "Создаю плакат…")
-                if is_postcard:
-                    text = data["card_text"]
-                    fixed_text = data.get("fixed_card_text")
-                    if data.get("fixed_card_text_source") != text or not fixed_text:
-                        fixed_text = await fix_text_with_ai(text)
-                        data = await context.update_data(
-                            fixed_card_text=fixed_text, fixed_card_text_source=text,
-                        )
-                    kwargs = {'theme_info': data[ROLE_CARD_FIELDS[mode]]} if mode in ROLE_CARD_FIELDS else {}
-                    urls = await postcard_generator(photo["url"], data["mode"], fixed_text, **kwargs)
-                    if mode in ROLE_CARD_FIELDS and (await context.get_data()).get('card_role_session') != data.get('card_role_session'):
+                from entitlements.max_image_operation import image_operation
+
+                async with image_operation(credit_user_id, 'postcard' if is_postcard else 'vision_board',
+                                           admin=is_admin, route='classic') as complete_right:
+                    if is_postcard:
+                        text = data["card_text"]
+                        fixed_text = data.get("fixed_card_text")
+                        if data.get("fixed_card_text_source") != text or not fixed_text:
+                            fixed_text = await fix_text_with_ai(text)
+                            data = await context.update_data(
+                                fixed_card_text=fixed_text, fixed_card_text_source=text,
+                            )
+                        kwargs = {'theme_info': data[ROLE_CARD_FIELDS[mode]]} if mode in ROLE_CARD_FIELDS else {}
+                        urls = await postcard_generator(photo["url"], data["mode"], fixed_text, **kwargs)
+                    else:
+                        urls = await generator(photo["url"], sphere)
+                    if len(urls) != 1 or not all(isinstance(url, str) and (url.startswith("https://") or is_private(url)) for url in urls):
+                        raise RuntimeError("Генератор должен вернуть один HTTPS URL.")
+                    if (not complete_right and is_postcard and mode in ROLE_CARD_FIELDS
+                            and (await context.get_data()).get('card_role_session') != data.get('card_role_session')):
                         return
-                else:
-                    urls = await generator(photo["url"], sphere)
-                if len(urls) != 1 or not all(isinstance(url, str) and (url.startswith("https://") or is_private(url)) for url in urls):
-                    raise RuntimeError("Генератор должен вернуть один HTTPS URL.")
-                user = None
-                generation_event = GENERATION_EVENTS[mode]
-                if is_admin:
-                    await increment_generations(credit_user_id, event_name=generation_event)
-                    logger.info("Пропущено списание кредитов для администратора %s", credit_user_id)
-                else:
-                    if not await deduct_credit(credit_user_id, count_generation=True, generation_event=generation_event, allow_promo_images=True):
-                        raise RuntimeError("Не удалось списать кредит после генерации.")
-                    user = await get_user(credit_user_id)
+                    user = None
+                    generation_event = GENERATION_EVENTS[mode]
+                    if is_admin:
+                        await increment_generations(credit_user_id, event_name=generation_event)
+                        logger.info("Пропущено списание кредитов для администратора %s", credit_user_id)
+                    elif complete_right:
+                        await complete_right(urls[0], generation_event)
+                        user = await get_user(credit_user_id)
+                    else:
+                        if not await deduct_credit(credit_user_id, count_generation=True, generation_event=generation_event, allow_promo_images=True):
+                            raise RuntimeError("Не удалось списать кредит после генерации.")
+                        user = await get_user(credit_user_id)
+                if (complete_right and is_postcard and mode in ROLE_CARD_FIELDS
+                        and (await context.get_data()).get('card_role_session') != data.get('card_role_session')):
+                    return
                 data = await context.update_data(
                     variants=urls, batch_id=uuid4().hex[:12], sent_count=0,
                     new_batch_requested=False, share_prompt_sent=False, channel_invite_sent=False,
@@ -1752,7 +1763,7 @@ def create_router(
                     await _reply(event, f"Осталось кредитов на изображения: {promo1111.image_balance(user)}. "
                                  f"Из них по акции 11.11: {user['promo_image_balance']}.")
                 else:
-                    await _reply(event, f"Осталось кредитов: {user['balance'] if user else 0}.")
+                    await _reply(event, f"Осталось кредитов: {promo1111.image_balance(user)}.")
                 if data.get("package_offer_pending"):
                     offer = PROMO_TEXT if await is_promo_active(credit_user_id) else NO_CREDITS_TEXT
                     purchase = await purchase_keyboard(credit_user_id)

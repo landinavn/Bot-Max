@@ -237,6 +237,7 @@ class ReceiptSettlement:
                 recorded = await self._recorded_disputed_grant(order, saved.legacy_max, reference)
                 if recorded and self.witness is not None:
                     await self.registry.verify_targets(self.target_paths, publish=order.channel)
+                    await self.publish_rights(order, saved.legacy_max, reference)
                 await self.registry.finish(reference, reason=None if recorded else 'pending_dispute')
                 return
             if order.channel == 'max':
@@ -248,7 +249,13 @@ class ReceiptSettlement:
         else:
             if self.witness is not None:
                 await self.registry.verify_targets(self.target_paths, publish=job['channel'])
+            await self.publish_rights(order, saved.legacy_max, reference)
             await self.registry.finish(reference)
+
+    async def publish_rights(self, order, native, reference):
+        # The live controller can add a separate rights projection after the
+        # payment target is committed and witnessed.
+        return None
 
     async def _apply_manual(self, job, reference):
         if self.witness is None:
@@ -281,7 +288,11 @@ class ReceiptSettlement:
                     'receipt': reference.provider_payment_id, 'permit': permit})
 
         await self.registry.verify_targets(self.target_paths, publish='max')
+        await self.publish_recovery_rights(reference, request['owner'], job['order_num'])
         await self.registry.finish(reference)
+
+    async def publish_recovery_rights(self, reference, owner, order_num):
+        return None
 
     async def _recorded_disputed_grant(self, order, native, reference):
         if order.channel == 'max':

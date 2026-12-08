@@ -307,6 +307,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       ? request<{ code: string }>("/__account-test/inbox", { challenge_id }, false)
       : Promise.reject(new ApiError("not_found")),
     overview: () => get<Overview>("/account/overview"),
+    imageBalance: () => get<{ available: number }>("/account/image-balance"),
     entitlements: () => get<Entitlements>("/account/entitlements"),
     orders: (cursor?: string) => get<Page<Order>>("/account/orders" + (cursor ? "?" + new URLSearchParams({ cursor }) : "")),
     order: (id: string) => get<Order>("/account/orders/" + encodeURIComponent(id)),

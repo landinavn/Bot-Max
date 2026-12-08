@@ -7,7 +7,9 @@ from web_api.security import APIError
 from .catalog import PRODUCTS
 
 
-async def eligible_for_trial(store, owner, *, shared=False):
+async def eligible_for_trial(store, owner, *, shared=False, authority=None):
+    if authority is not None:
+        return await authority.call(owner, 'trial', claim=False)
     async with connect(store.path, 3, readonly=True) as db:
         await db.execute('BEGIN')
         claimed = await one(db, """SELECT 1 FROM web_trial_claims WHERE owner=?
@@ -25,7 +27,11 @@ async def eligible_for_trial(store, owner, *, shared=False):
             return legacy is not None and legacy['free_trial_used'] == 0
         return False
 
-async def claim_trial(store, ledger, owner, *, shared=False):
+async def claim_trial(store, ledger, owner, *, shared=False, authority=None):
+    if authority is not None:
+        if not await authority.call(owner, 'trial', claim=True):
+            raise APIError(409, 'trial_unavailable')
+        return
     async with store.write() as db:
         claimed = await one(db, 'SELECT verified FROM web_trial_claims WHERE owner=?', (owner,))
         if claimed is None:

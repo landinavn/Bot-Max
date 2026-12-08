@@ -300,17 +300,22 @@ def register_newyear_cards(
         await metric(user_id, START_EVENT, data, group)
         try:
             await reply(event, "⏳ Создаю новогоднюю открытку…")
-            urls = await generator(tuple(data["newyear_photos"]), data["newyear_template"], group, card_text=text)
-            if len(urls) != 1 or not (urls[0].startswith("https://") or is_private(urls[0])):
-                raise RuntimeError("Image service returned an invalid result")
-            if (await context.get_data()).get("newyear_session") != session:
-                await metric(user_id, FAILED_EVENT, data, group, error="cancelled")
-                return
-            if is_admin:
-                await database.increment_generations(user_id, event_name="gen_newyear_card")
-            elif not await database.deduct_credit(user_id, count_generation=True, generation_event="gen_newyear_card",
-                                                  allow_promo_images=True):
-                raise RuntimeError("Image credit unavailable after generation")
+            from entitlements.max_image_operation import image_operation
+
+            async with image_operation(user_id, 'postcard', admin=is_admin, route='newyear') as complete_right:
+                urls = await generator(tuple(data["newyear_photos"]), data["newyear_template"], group, card_text=text)
+                if len(urls) != 1 or not (urls[0].startswith("https://") or is_private(urls[0])):
+                    raise RuntimeError("Image service returned an invalid result")
+                if not complete_right and (await context.get_data()).get("newyear_session") != session:
+                    await metric(user_id, FAILED_EVENT, data, group, error="cancelled")
+                    return
+                if is_admin:
+                    await database.increment_generations(user_id, event_name="gen_newyear_card")
+                elif complete_right:
+                    await complete_right(urls[0], "gen_newyear_card")
+                elif not await database.deduct_credit(user_id, count_generation=True, generation_event="gen_newyear_card",
+                                                      allow_promo_images=True):
+                    raise RuntimeError("Image credit unavailable after generation")
         except Exception as exc:
             error, notice = GENERATION_ERRORS.get(type(exc), ("generation_error", "Не удалось создать открытку."))
             logger.event("request_failed", product="postcards", error=exc)

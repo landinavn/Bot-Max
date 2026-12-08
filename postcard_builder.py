@@ -97,12 +97,13 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
         if not row:
             await reply(event,'Этот черновик не найден. Откройте создание открыток заново.');return
         data=json.loads(row['data'])
-        if row['status']=='draft':
+        if row['status'] in ('draft', 'reserved'):
             from commercial_recovery import require
             try:require('postcards')
             except Exception:
                 await reply(event,'Создание открыток временно недоступно. Кредит не списан.');return
-            if not await database.reserve_postcard_credit(key,user,admin=admin_user_id is not None and user==admin_user_id):
+            if row['status'] == 'draft' and not await database.reserve_postcard_credit(
+                    key, user, admin=admin_user_id is not None and user == admin_user_id):
                 await payment_needed(event,key,user);return
             await reply(event,'⏳ Генерирую открытку… Кредит спишется после успешной генерации.')
             if not await database.postcard_submission(key,user):return
@@ -116,6 +117,10 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                 await database.fail_postcard_request(key,user)
                 await reply(event,'Не удалось создать открытку. Кредит не списан. Начните заново с другим фото или описанием.',attachments=[confirmation_keyboard(key)]);return
             except Exception as exc:
+                from entitlements.image_ipc import max_client
+
+                if max_client() is not None:
+                    await database.fail_postcard_request(key, user, definitive=False)
                 logger.event('request_failed',product='postcards',error=exc)
                 await reply(event,'Не удалось подтвердить результат генерации. Кредит не списан. Не запускайте её повторно: обратитесь в поддержку с номером '+key+'.');return
             await database.postcard_generated(key,user,urls[0])

@@ -33,6 +33,7 @@ class SyntheticAccountData:
         self.private_postcards = None
         self.payment = None
         self.service_orders = None
+        self.image_wallet = None
         self.fulfillment = None
         self.media_clock = time.time
         self.image_window_seconds = RESULT_WINDOW
@@ -121,10 +122,15 @@ class SyntheticAccountData:
                 owned = bool(binding and (binding['work_id'], binding['asset_id']) ==
                              (item['public_id'], item['asset_id']))
                 if owned and binding.get('private_provider'):
-                    payment = await one(db, """SELECT state FROM entitlement_reservations
-                        WHERE id=? AND account_id=? AND generation_ref=?""",
-                        (binding['reservation_id'], owner, f"web-postcard:{order['public_id']}:generation"))
-                    if payment is None:
+                    generation = f"web-postcard:{order['public_id']}:generation"
+                    if self.image_wallet is not None:
+                        observed = await self.image_wallet.call(owner, 'find', generation=generation)
+                        payment = {'state': observed['state']} if observed and observed['id'] == binding['reservation_id'] else None
+                    else:
+                        payment = await one(db, """SELECT state FROM entitlement_reservations
+                            WHERE id=? AND account_id=? AND generation_ref=?""",
+                            (binding['reservation_id'], owner, generation))
+                    if payment is None and self.image_wallet is None:
                         from shared_image_wallet import configured
 
                         if configured(self.snapshot.path):
@@ -271,6 +277,10 @@ class SyntheticAccountData:
                       reserved=item.reserved, state='needs_review' if item.package_id in uncertain else item.status)
             for item in packages
         ]
+        if self.image_wallet is not None:
+            available = await self.image_wallet.get_available(owner, 'image_credit', 'postcard')
+            return EntitlementView(rights=[right for right in rights if right.unit != 'image_credit'],
+                                   max_reference=None, shared_images=available)
         # The mirror still verifies the actual MAX identity and original native schema.
         # Bind the explicit policy to the committed linking operation, not merely an identity row.
         allowed = await one(db, """

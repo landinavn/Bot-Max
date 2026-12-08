@@ -12,7 +12,7 @@ from maxapi.context.isolation import SimpleEventIsolation
 from config import Config
 import commercial_recovery as recovery
 from max_client import MaxAPIConnector, create_max_bot
-from database import init_db
+from database import prepare_bot_storage
 from emergency_hold import EmergencyHoldMiddleware, held
 from service_recovery import ServiceRecoveryMiddleware, enabled as selective_recovery
 from handlers import create_router
@@ -51,7 +51,7 @@ async def main() -> None:
         logger.event('preflight_failed', level=logging.ERROR, product='max', error=error)
     emergency_hold = held()
     pause_workers = emergency_hold or selective_recovery()
-    await init_db()
+    split_payment = await prepare_bot_storage()
     from media_lifecycle_runtime import LifecycleFenceMiddleware, ensure_configured
 
     ensure_configured()
@@ -115,7 +115,7 @@ async def main() -> None:
                 dm_task = asyncio.create_task(DedMorozWorker(bot,config.admin_user_id,config).run())
             if studio_worker is not None:
                 studio_task = asyncio.create_task(studio_worker.run())
-            if payments is not None:
+            if payments is not None and not split_payment:
                 webhook_runner = await start_webhook_server(
                     payments, config.webhook_host, config.webhook_port,
                     audio_worker=audio_worker if not pause_workers and recovery.allowed('song') else None,

@@ -172,11 +172,23 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
     app.state.settings=settings
     app.state.auth=AuthService(settings.database,auth_settings,sender,clock=clock,timeout=settings.database_timeout)
     app.state.linking=None
+    app.state.image_wallet = None
+    if settings.environment == 'production':
+        from account_linking.ipc import configured_image_wallet
+
+        app.state.image_wallet = configured_image_wallet()
+        if app.state.image_wallet is not None:
+            from .routes import image_balance
+
+            app.include_router(image_balance.router)
     if settings.max_linking_enabled:
         from account_linking import LinkingService, LinkingSettings
         from account_linking.errors import LinkingError
+        from account_linking.ipc import configured_lookup
+
+        verifier = configured_lookup() if settings.environment == 'production' else None
         app.state.linking=LinkingService(settings.database,LinkingSettings(secret=settings.linking_secret),
-                                        clock=clock,timeout=settings.database_timeout)
+                                        clock=clock,timeout=settings.database_timeout,verify_max=verifier)
         @app.exception_handler(LinkingError)
         async def link_error(request,error):
             return error_response(error.status,error.code)

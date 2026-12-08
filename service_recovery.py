@@ -169,6 +169,7 @@ async def _create(event, context, config, user_id, session):
         await _reply(event, user_id, 'Отправьте одно своё фото как изображение. Текст, если нужен, добавьте к фото.')
         return
     operation, template = session['operation'], session['template']
+    claimed_right = False
     if template in TEMPLATES:
         from install_newyear_references import ORIGINALS
         from newyear_cards import load_style_reference
@@ -197,6 +198,7 @@ async def _create(event, context, config, user_id, session):
             if not await claim(operation, user_id, template, version, terms, admin=admin):
                 await _reply(event, user_id, 'Открытка уже запущена, согласие отозвано или не хватает кредита. Проверьте /postcards_saved или /buy.')
                 return
+            claimed_right = not admin
             await context.clear()
             with policy_scope(policy), _allow_generation(user_id, operation):
                 source = await retain_image_url(url)
@@ -225,8 +227,21 @@ async def _create(event, context, config, user_id, session):
             await log_max_transport('postcard_delivery', lambda: event.bot.send_message(
                 user_id=user_id, text='Ваша открытка готова.', attachments=[attachment, keyboard.as_markup()]))
     except Exception as error:
+        from entitlements.image_ipc import max_client, max_failure
         from safe_logging import get_logger
-        get_logger(__name__).event('request_failed', product='image', stage='postcard_reconciliation', error=error)
+
+        log = get_logger(__name__)
+        if claimed_right and (authority := max_client()) is not None:
+            definitive = isinstance(error, (
+                image_service.GenerationNotConfigured, image_service.ImageModerationError,
+                image_service.UnsupportedPhotoFormatError,
+            ))
+            try:
+                await max_failure(authority, user_id, 'recovery:' + operation, definitive=definitive)
+            except Exception as reconciliation_error:
+                log.event('request_failed', product='image', stage='postcard_credit_reconciliation',
+                          error=reconciliation_error)
+        log.event('request_failed', product='image', stage='postcard_reconciliation', error=error)
         await _reply(event, user_id, 'Создание остановлено. Проверьте /postcards_saved или обратитесь в поддержку. Повторный запуск не требуется.')
 
 

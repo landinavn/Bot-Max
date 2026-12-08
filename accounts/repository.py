@@ -53,6 +53,10 @@ class AccountRepository:
             return [AccountIdentity(**dict(row)) for row in await cursor.fetchall()]
 
     async def _legacy_max(self, db, subject):
+        await self.require_registered_max(db, subject)
+
+    @staticmethod
+    async def require_registered_max(db, subject):
         table = await _one(db, "SELECT type FROM sqlite_master WHERE name='users'")
         if not table or table['type'] != 'table':
             raise LegacySchemaError('Для MAX требуется существующая legacy-таблица users.')
@@ -65,13 +69,16 @@ class AccountRepository:
         if not await _one(db, 'SELECT user_id FROM users WHERE user_id=?', (int(subject),)):
             raise LegacyMaxUserNotFound('Пользователь MAX должен быть явно зарегистрирован старым сценарием бота.')
 
-    async def _insert_identity(self, db, key, verified):
+    async def _insert_identity(self, db, key, verified, *, verify_max=None):
         if not isinstance(verified, VerifiedIdentity):
             raise InvalidIdentity('Нужно подтверждение доверенного внутреннего сервиса.')
         provider, subject = identity(verified.provider, verified.provider_subject)
         stamp = verified_time(verified.verified_at)
         if provider == 'max':
-            await self._legacy_max(db, subject)
+            if verify_max is None:
+                await self._legacy_max(db, subject)
+            elif not await verify_max(int(subject)):
+                raise LegacyMaxUserNotFound('Регистрация в MAX не подтверждена.')
         found = await _one(db, 'SELECT * FROM account_identities WHERE provider=? AND provider_subject=?', (provider, subject))
         if found:
             if found['account_id'] != key:

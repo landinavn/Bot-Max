@@ -6,9 +6,9 @@ from .security import subject_mac
 
 
 class LinkingService:
-    def __init__(self,path,settings,*,clock=time.time,timeout=5):
+    def __init__(self,path,settings,*,clock=time.time,timeout=5,verify_max=None):
         self.settings=settings
-        self.repository=LinkingRepository(path,settings,clock=clock,timeout=timeout)
+        self.repository=LinkingRepository(path,settings,clock=clock,timeout=timeout,verify_max=verify_max)
 
     def _source(self,value):
         if not isinstance(value,str) or not 1<=len(value)<=128 or not value.isascii() or any(ord(c)<32 or ord(c)==127 for c in value):

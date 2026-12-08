@@ -45,6 +45,10 @@ class WebRefunds:
         account_id(order_num[4:])
         integer(units)
         async with connect(self.ledger.path, 5) as db, transaction(db):
+            from entitlements.image_cutover import source_marker
+
+            if await source_marker(db) is not None:
+                raise InvalidOperation('После переноса возвраты проводятся через единый реестр прав.')
             await db.execute(TABLE)
             await db.execute(INDEX)
             guard = await target_guard(db)
@@ -86,6 +90,10 @@ class WebRefunds:
         state = 'confirmed' if confirmation else 'cancelled'
         proof = digest(('web-refund', state, evidence))
         async with connect(self.ledger.path, 5) as db, transaction(db):
+            from entitlements.image_cutover import source_marker
+
+            if await source_marker(db) is not None:
+                raise InvalidOperation('После переноса возвраты проводятся через единый реестр прав.')
             record = await one(db, 'SELECT * FROM web_verified_refunds WHERE id=?', (refund_id,))
             if record is None or amount != (record['amount'] if confirmation else 0):
                 raise InvalidOperation('Сумма подтверждения отличается от зарезервированной.')

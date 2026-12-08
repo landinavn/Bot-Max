@@ -15,6 +15,7 @@ function Cabinet() {
   const [booting, setBooting] = useState(true);
   const [articleCatalog, setArticleCatalog] = useState<ArticleCatalog>();
   const [linked, setLinked] = useState<boolean>();
+  const [imageBalance, setImageBalance] = useState<number | null>();
   const [email, setEmail] = useState("");
   const [challenge, setChallenge] = useState<EmailChallenge>();
   const [code, setCode] = useState("");
@@ -24,6 +25,7 @@ function Cabinet() {
     setSession(undefined);
     setArticleCatalog(undefined);
     setLinked(undefined);
+    setImageBalance(undefined);
     setChallenge(undefined);
     setCode("");
   }
@@ -59,6 +61,17 @@ function Cabinet() {
     return () => { present = false; };
   }, [api, session]);
 
+  useEffect(() => {
+    if (!session) return;
+    let present = true;
+    api.imageBalance().then(({ available }) => {
+      if (present) setImageBalance(available);
+    }).catch(failure => {
+      if (present) setImageBalance(failure instanceof ApiError && failure.status === 404 ? undefined : null);
+    });
+    return () => { present = false; };
+  }, [api, session, linked]);
+
   async function perform(action: () => Promise<void>) {
     if (busy) return;
     setError("");
@@ -79,6 +92,11 @@ function Cabinet() {
           api.clear();
           reset();
         })}>Выйти</button>
+        {imageBalance !== undefined && <section className="account-card">
+          <h2>Генерации изображений</h2>
+          <p>{imageBalance === null ? "Баланс временно недоступен." :
+            `Доступно для открыток и карт желаний — ${imageBalance}.`}</p>
+        </section>}
         {articleCatalog && <ArticleEditor api={api} initial={articleCatalog} />}
         <PublicStatsPanel api={api} key={session.id} />
         <Permissions api={api} />

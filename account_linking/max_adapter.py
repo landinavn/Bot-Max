@@ -29,8 +29,10 @@ def actor_from_event(event):
     return user.user_id
 
 
-def create_router(service):
+def create_router(service, *, shared_wallet=False):
     router=Router()
+    balance_notice = ('После подтверждения на сайте оба канала используют общий баланс изображений.'
+                      if shared_wallet else 'Балансы и заказы не объединяются.')
 
     async def tell(event,text,buttons=()):
         from handlers import _reply
@@ -63,7 +65,7 @@ def create_router(service):
             if previous!=LinkingStates.waiting_code:
                 await context.update_data(web_link_previous_state=previous)
             await context.set_state(LinkingStates.waiting_code)
-            await tell(event,'🔗 Привязка аккаунта сайта к вашему MAX.\n\nВведите одноразовый код, показанный в вашем личном кабинете. Не вводите чужие коды и не пересылайте свой код другим. После подтверждения здесь потребуется подтверждение на сайте. Балансы и заказы не объединяются.\n\nДля выхода: /cancel_link')
+            await tell(event,'🔗 Привязка аккаунта сайта к вашему MAX.\n\nВведите одноразовый код, показанный в вашем личном кабинете. Не вводите чужие коды и не пересылайте свой код другим. После подтверждения здесь потребуется подтверждение на сайте. '+balance_notice+'\n\nДля выхода: /cancel_link')
         except (LinkingError,AccountError):
             await tell(event,'Привязка сейчас недоступна. Попробуйте позже; текущие заказы не изменены.')
 
@@ -82,7 +84,7 @@ def create_router(service):
             code=event.message.body.text if event.message.body else ''
             operation=await service.claim_from_max(actor,code)
             await restore(context)
-            await tell(event,'Аккаунт сайта: '+operation.web_hint+'\n\nПодтвердить, что вы хотите связать этот профиль MAX с аккаунтом сайта, на котором получили код?\n\nДелайте это только если сами начали привязку. Чужой код использовать нельзя. Это не объединит ваши балансы или заказы.',
+            await tell(event,'Аккаунт сайта: '+operation.web_hint+'\n\nПодтвердить, что вы хотите связать этот профиль MAX с аккаунтом сайта, на котором получили код?\n\nДелайте это только если сами начали привязку. Чужой код использовать нельзя. '+balance_notice,
                        [('Подтвердить в MAX','web_link:confirm:'+operation.operation_id),
                         ('Отменить','web_link:cancel:'+operation.operation_id)])
         except (LinkingError,AccountError):

@@ -10,7 +10,7 @@ from .trial import claim_trial
 
 
 class SyntheticCommerce:
-    def __init__(self, data, privacy, key, renderer, *, clock, payment_scope):
+    def __init__(self, data, privacy, key, renderer, *, clock, payment_scope, image_wallet=None):
         if (type(data) is not SyntheticAccountData or type(privacy) is not SyntheticWebPrivacy
                 or type(renderer) is not SyntheticRenderer or not isinstance(key, bytes) or len(key) != 32):
             raise ValueError('Detached TEST authorities are required.')
@@ -25,8 +25,16 @@ class SyntheticCommerce:
         self.data.snapshot.core_orders = True
         from shared_image_wallet import SharedImageWallet, configured
 
-        self.finance = SharedImageWallet(data.ledger) if configured(self.store.path) else data.ledger
+        from entitlements.image_ipc import ImageClient
+
+        if image_wallet is not None and type(image_wallet) is not ImageClient:
+            raise ValueError('The split image wallet requires an authenticated local endpoint')
+        if image_wallet is not None and configured(self.store.path):
+            raise ValueError('A cabinet can have only one image rights authority')
+        self.data.image_wallet = image_wallet
+        self.finance = image_wallet or (SharedImageWallet(data.ledger) if configured(self.store.path) else data.ledger)
         self.postcards = Postcards(self.store, self.finance, self.consent, data.media, renderer)
 
     async def trial(self, owner):
-        await claim_trial(self.store, self.data.ledger, owner, shared=self.finance is not self.data.ledger)
+        await claim_trial(self.store, self.data.ledger, owner, shared=self.finance is not self.data.ledger,
+                          authority=self.data.image_wallet)

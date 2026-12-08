@@ -4,6 +4,7 @@ from safe_logging import get_logger
 from private_media import is_private, check_for_user
 
 import logging
+import os
 import json
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -16,7 +17,9 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 import black_friday as friday
 
-DATABASE_PATH = Path(__file__).resolve().parent / "database.sqlite3"
+DATABASE_PATH = Path(os.environ.get('BOTMAX_DATABASE_PATH', Path(__file__).resolve().parent / 'database.sqlite3'))
+if not DATABASE_PATH.is_absolute():
+    raise ValueError('BOTMAX_DATABASE_PATH must be absolute')
 PROMO_SECONDS = 24 * 60 * 60
 logger = get_logger(__name__)
 
@@ -46,6 +49,34 @@ AD_SOURCE_LABELS = {
     'ya_animate': 'Яндекс Оживление фото', 'ya_cartoon': 'Яндекс Мульт-открытка',
     'ya_music': 'Яндекс Музыкальная открытка', 'ya_ded_moroz': 'Яндекс Дед Мороз',
 }
+
+
+async def prepare_bot_storage():
+    """Use a provisioned split target without applying legacy startup migrations."""
+    from accounts.storage import connect
+    from entitlements.image_cutover import source_marker
+    from entitlements.image_ipc import max_client
+    from entitlements.repository import one
+    from payment_receipts.guard import target_guard
+
+    authority = max_client()
+    if DATABASE_PATH.exists():
+        async with connect(DATABASE_PATH, 5, readonly=True) as db:
+            guard = await target_guard(db)
+            cutover = await source_marker(db)
+            if cutover is not None or authority is not None:
+                marker = await one(db, "SELECT 1 FROM sqlite_schema WHERE name='live_payment_scope'")
+                if (cutover is None or authority is None or guard is None or guard[1] != 'max'
+                        or not guard[3].startswith('ed25519:') or not marker):
+                    raise ValueError('The split MAX payment and image rights profile is incomplete')
+                identity = await one(db, 'SELECT identity FROM live_payment_scope')
+                if identity != {'identity': guard[0]}:
+                    raise ValueError('The configured MAX payment target belongs to another authority')
+                return True
+    elif authority is not None:
+        raise ValueError('Split MAX runtime requires an existing payment database')
+    await init_db()
+    return False
 
 
 async def init_db(*, database_path=None) -> None:
@@ -513,6 +544,11 @@ async def get_user(user_id: int) -> aiosqlite.Row | None:
             row = await cursor.fetchone()
         import shared_image_wallet as wallet
 
+        from entitlements.image_ipc import max_client
+
+        authority = max_client()
+        if row and authority is not None:
+            return {**dict(row), **await authority.call(user_id, 'max_view')}
         if row and wallet.configured(DATABASE_PATH):
             from entitlements.repository import EntitlementRepository
 
@@ -691,7 +727,10 @@ async def deduct_credit(
 
 async def _deduct_credit(db, user_id, *, count_generation, generation_event, allow_promo_images, request_id=None):
     import shared_image_wallet as wallet
+    from entitlements.image_ipc import max_client
 
+    if max_client() is not None:
+        raise ValueError('Image rights must be reserved before generation')
     shared = wallet.configured(DATABASE_PATH)
     buckets = None
     if shared:
@@ -734,6 +773,20 @@ async def _deduct_credit(db, user_id, *, count_generation, generation_event, all
         await increment_generations(user_id, connection=db, event_name=generation_event)
     return charged
 
+async def count_shared_image_generation(user_id, event, *, trial, connection=None):
+    if connection is None:
+        async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+            await db.execute('BEGIN IMMEDIATE')
+            await count_shared_image_generation(user_id, event, trial=trial, connection=db)
+            await db.commit()
+            return
+    if trial:
+        await connection.execute("""UPDATE users SET free_trial_used=1,promo_expires_at=?
+            WHERE user_id=? AND total_generations=0 AND total_purchases=0 AND promo_expires_at IS NULL""",
+            (_now_ts() + PROMO_SECONDS, user_id))
+    await increment_generations(user_id, connection=connection, event_name=event)
+
+
 async def mark_free_trial_used(user_id: int) -> None:
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute(
@@ -750,6 +803,15 @@ async def grant_free_trial(user_id: int) -> bool:
     Начисление и отметка выполняются одной транзакцией: повторный /start,
     перезапуск и конкурентные запросы не дают дополнительного кредита.
     """
+    from entitlements.image_ipc import max_client
+
+    authority = max_client()
+    if authority is not None:
+        async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+            await db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+            await db.commit()
+        return await authority.call(user_id, 'trial', claim=True)
+
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         await db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
         import shared_image_wallet as wallet
@@ -2361,7 +2423,18 @@ async def reserve_postcard_credit(request_id, user_id, *, admin=False):
         active=await (await db.execute("SELECT COUNT(*) FROM postcard_requests WHERE user_id=? AND status IN ('reserved','submitting','awaiting_credit')",(user_id,))).fetchone()
         import shared_image_wallet as wallet
 
-        if not admin and wallet.configured(DATABASE_PATH):
+        from entitlements.errors import InsufficientRights
+        from entitlements.image_ipc import max_client, max_reserve
+
+        authority = max_client()
+        if authority is not None and not admin:
+            try:
+                item = await max_reserve(authority, user_id, 'postcard', 'builder:' + request_id)
+            except InsufficientRights:
+                return False
+            if item.state != 'reserved':
+                return False
+        elif not admin and wallet.configured(DATABASE_PATH):
             from entitlements.repository import EntitlementRepository
 
             owner = await wallet.account_for_max(db, user_id)
@@ -2373,14 +2446,39 @@ async def reserve_postcard_credit(request_id, user_id, *, admin=False):
         await db.commit();return True
 
 
-async def postcard_submission(request_id,user_id):
-    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
-        cur=await db.execute("UPDATE postcard_requests SET status='submitting',updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=? AND status='reserved'",(request_id,user_id))
-        await db.commit();return cur.rowcount==1
+async def postcard_submission(request_id, user_id):
+    from entitlements.image_ipc import max_client, max_submit
+
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        await db.execute('BEGIN IMMEDIATE')
+        row = await (await db.execute("""SELECT credit_source FROM postcard_requests
+            WHERE request_id=? AND user_id=? AND status='reserved'""", (request_id, user_id))).fetchone()
+        if row is None:
+            return False
+        authority = max_client()
+        if authority is not None and row[0] != 'admin':
+            if not await max_submit(authority, user_id, 'builder:' + request_id):
+                return False
+        await db.execute("""UPDATE postcard_requests SET status='submitting',updated_at=CURRENT_TIMESTAMP
+            WHERE request_id=? AND user_id=?""", (request_id, user_id))
+        await db.commit()
+        return True
 
 
 async def postcard_generated(request_id,user_id,url):
     """Persist the result and deduct once, only after successful image generation."""
+    from entitlements.image_ipc import max_client, max_commit
+    from hashlib import sha256
+
+    authority = max_client()
+    if authority is not None:
+        async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+            cursor = await db.execute("""UPDATE postcard_requests SET result_url=?,status='awaiting_credit'
+                WHERE request_id=? AND user_id=? AND status IN ('submitting','awaiting_credit')
+                AND (result_url IS NULL OR result_url=?)""", (url, request_id, user_id, url))
+            if cursor.rowcount != 1:
+                return False
+            await db.commit()
     async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE');db.row_factory=aiosqlite.Row
         row=await (await db.execute("SELECT * FROM postcard_requests WHERE request_id=? AND user_id=?",(request_id,user_id))).fetchone()
@@ -2389,7 +2487,14 @@ async def postcard_generated(request_id,user_id,url):
             await increment_generations(user_id,connection=db,event_name='gen_postcard_builder')
             charged=True
         else:
-            charged=await _deduct_credit(db,user_id,count_generation=True,generation_event='gen_postcard_builder',allow_promo_images=True,request_id=request_id)
+            if authority is None:
+                charged = await _deduct_credit(db, user_id, count_generation=True, generation_event='gen_postcard_builder',
+                                               allow_promo_images=True, request_id=request_id)
+            else:
+                reserved = await max_commit(authority, user_id, 'builder:' + request_id, sha256(url.encode()).hexdigest())
+                trial = await authority.call(user_id, 'committed_trial', identifier=reserved.id)
+                await count_shared_image_generation(user_id, 'gen_postcard_builder', trial=trial, connection=db)
+                charged = True
         await db.execute("UPDATE postcard_requests SET status=?,result_url=?,updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=?",('generated' if charged else 'awaiting_credit',url,request_id,user_id))
         await db.commit();return charged
 
@@ -2400,10 +2505,24 @@ async def postcard_delivered(request_id,user_id):
         await db.commit()
 
 
-async def fail_postcard_request(request_id,user_id):
-    """A definitive rejection releases authorization; no balance was deducted."""
-    async with aiosqlite.connect(DATABASE_PATH,timeout=30) as db:
-        await db.execute("UPDATE postcard_requests SET status='failed',updated_at=CURRENT_TIMESTAMP WHERE request_id=? AND user_id=? AND status IN ('reserved','submitting')",(request_id,user_id))
+async def fail_postcard_request(request_id, user_id, *, definitive=True):
+    """Release conclusive failures and keep ambiguous dispatches for reconciliation."""
+    from entitlements.image_ipc import max_client, max_failure
+
+    async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
+        await db.execute('BEGIN IMMEDIATE')
+        row = await (await db.execute("""SELECT status,credit_source FROM postcard_requests
+            WHERE request_id=? AND user_id=?""", (request_id, user_id))).fetchone()
+        if not row or row[0] not in ('reserved', 'submitting'):
+            return
+        authority = max_client()
+        if authority is not None and row[1] != 'admin':
+            await max_failure(authority, user_id, 'builder:' + request_id, definitive=definitive,
+                              before_dispatch=row[0] == 'reserved')
+            if not definitive and row[0] == 'submitting':
+                return
+        await db.execute("""UPDATE postcard_requests SET status='failed',updated_at=CURRENT_TIMESTAMP
+            WHERE request_id=? AND user_id=?""", (request_id, user_id))
         await db.commit()
 
 

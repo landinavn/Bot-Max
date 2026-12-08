@@ -17,10 +17,11 @@ LIVE = ('pending','max_confirmed')
 
 
 class LinkingRepository:
-    def __init__(self,path,settings,*,clock,timeout=5):
+    def __init__(self,path,settings,*,clock,timeout=5,verify_max=None):
         self.accounts=AccountRepository(path,timeout=timeout)
         self.path,self.timeout=self.accounts.path,self.accounts.timeout
         self.settings,self.clock=settings,clock
+        self.verify_max=verify_max
 
     async def _write(self,action):
         async with connect(self.path,self.timeout) as db:
@@ -71,6 +72,8 @@ class LinkingRepository:
     async def _registered(self,db,actor):
         try:
             subject=max_subject(actor)
+            if self.verify_max is not None:
+                return await self.verify_max(actor)
             await self.accounts._legacy_max(db,subject)
             return True
         except (LegacyMaxUserNotFound,LegacySchemaError,InvalidIdentity):
@@ -231,7 +234,7 @@ class LinkingRepository:
                 return await self._terminal(db,row,now,'conflict','identity_conflict')
             proof=VerifiedIdentity('max',str(row['max_user_id']),datetime.fromtimestamp(row['max_confirmed_at'],timezone.utc))
             # Trusted insertion on THIS connection: no nested transaction or network.
-            await self.accounts._insert_identity(db,row['account_id'],proof)
+            await self.accounts._insert_identity(db,row['account_id'],proof,verify_max=self.verify_max)
             await db.execute("UPDATE account_link_operations SET state='completed',completed_at=? WHERE operation_id=?",(now,row['operation_id']))
             row.update(state='completed',completed_at=now)
             return self._view(row)

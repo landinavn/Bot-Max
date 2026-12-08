@@ -88,6 +88,24 @@ async def run(args):
             raise ValueError('Receipt authority and witness paths required')
         payments, scope = live_scope(args.root, args.witness, profile, args.config)
         await scope._verify_scope()
+        if bool(args.image_register) != bool(args.image_cohort):
+            raise ValueError('Both image register and cohort are required')
+        if args.image_register:
+            from entitlements.image_authority import ImageAuthority
+            from entitlements.image_cutover import Cutover
+
+            verify_private_file(args.image_register)
+            authority = ImageAuthority(args.image_register)
+            cutover = Cutover(profile.max.database, profile.web.database, scope.form.merchant_id, args.image_cohort)
+            await cutover.verify(authority)
+            scope.image_authority = authority
+        else:
+            from accounts.storage import connect
+            from entitlements.image_cutover import source_marker
+
+            async with connect(profile.max.database, 10, readonly=True) as db:
+                if await source_marker(db) is not None:
+                    raise ValueError('The configured MAX payment target requires its image register')
         if args.role == 'check':
             return
         if args.role == 'recover':
@@ -139,6 +157,8 @@ def main():
     parser.add_argument('--witness', type=Path)
     parser.add_argument('--private-key', type=Path)
     parser.add_argument('--link-socket', type=Path)
+    parser.add_argument('--image-register', type=Path)
+    parser.add_argument('--image-cohort')
     parser.add_argument('--issue-links', action='store_true')
     parser.add_argument('--port', type=int, default=4287)
     args = parser.parse_args()

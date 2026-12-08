@@ -270,7 +270,9 @@ async def review(request: Request, identifier: UUIDText):
     checkout = await checkout_view(await payment.read(authenticated, linked['order_num'][4:]), payment) if linked else None
     accepted = await backend.consent.terms(authenticated)
     return {'draft': await editor.status(row), 'available': available, 'after_generation': available-1 if available else None,
-            'trial_available': not available and await eligible_for_trial(editor.store, authenticated, shared=editor.finance is not backend.data.ledger),
+            'trial_available': not available and await eligible_for_trial(
+                editor.store, authenticated, shared=editor.finance is not backend.data.ledger,
+                authority=backend.data.image_wallet),
             'sales_open': payment.web.issue_enabled, 'terms_accepted': accepted, 'offers': [asdict(item) for item in image_offers(int(payment.web.clock())).values()], 'checkout': checkout}
 
 

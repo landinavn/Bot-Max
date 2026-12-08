@@ -1,0 +1,183 @@
+"""Authenticated local image-wallet clients and role-specific operations."""
+
+from dataclasses import asdict, dataclass
+import os
+from pathlib import Path
+
+from accounts import AccountRepository
+from accounts.errors import InvalidIdentity, LegacyMaxUserNotFound
+from accounts.storage import connect
+from entitlements.errors import InsufficientRights, InvalidOperation, NotFound
+from entitlements.image_authority import member
+from entitlements.models import Reservation, VerifiedOutcome, token
+from entitlements.repository import one
+from payment_receipts.registry import RegistryUnavailable
+from payment_receipts.split import Endpoint, request
+from shared_image_wallet import CONFIRMED_MAX
+
+
+def socket_endpoint(path, uid):
+    path = Path(path)
+    if not path.is_absolute() or path != path.resolve() or type(uid) is not int or not 0 < uid < 2**32-1:
+        raise ValueError('Invalid rights service endpoint')
+    return Endpoint(path, uid)
+
+
+def max_client():
+    path = os.getenv('BOTMAX_IMAGE_AUTHORITY_SOCKET')
+    uid = os.getenv('BOTMAX_IMAGE_AUTHORITY_UID')
+    if path is None and uid is None:
+        return None
+    if not path or not uid or not uid.isascii() or not uid.isdecimal():
+        raise ValueError('Both MAX image rights socket and UID are required')
+    return ImageClient(socket_endpoint(path, int(uid)))
+
+
+async def sync_identity(authority, web_path, channel, owner):
+    # The authenticated practice of linking accounts belongs to the existing link
+    # workflow. Neither IPC caller may supply a different owner or link proof.
+    if channel == 'web':
+        where, subject = 'i.account_id=?', owner
+    else:
+        where, subject = 'i.provider_subject=?', str(owner)
+    async with connect(web_path, 10, readonly=True) as db:
+        row = await one(db, CONFIRMED_MAX + ' AND ' + where, (subject,))
+    if row:
+        await authority.link(row['account_id'], int(row['subject']),
+                             'confirmed-max:' + row['account_id'] + ':' + row['subject'])
+
+
+def wallet_action(authority, web_path, channel, *, max_path=None):
+    async def handle(params):
+        if not isinstance(params, dict) or set(params) != {'owner', 'op', 'args'} or not isinstance(params['args'], dict):
+            raise InvalidOperation('Invalid image wallet request')
+        op, owner, args = params['op'], params['owner'], params['args']
+        if channel == 'web' and op == 'registered_max' and not args and max_path is not None:
+            async with connect(max_path, 10, readonly=True) as db:
+                try:
+                    from accounts.models import max_subject
+
+                    await AccountRepository.require_registered_max(db, max_subject(owner))
+                except LegacyMaxUserNotFound:
+                    return False
+                return True
+        try:
+            member(channel, owner)
+        except InvalidIdentity as error:
+            raise InvalidOperation('Invalid image owner') from error
+        await sync_identity(authority, web_path, channel, owner)
+        if op == 'available' and set(args) == {'product'}:
+            return await authority.available(channel, owner, **args)
+        if op == 'max_view' and channel == 'max' and not args:
+            return await authority.max_view(owner)
+        if op == 'trial' and set(args) == {'claim'} and type(args['claim']) is bool:
+            return await authority.trial(channel, owner, **args)
+        if op == 'reserve' and set(args) == {'product', 'generation', 'key'}:
+            try:
+                return asdict(await authority.reserve(channel, owner, **args))
+            except InsufficientRights:
+                return None
+        if op == 'find' and set(args) <= {'identifier', 'generation'}:
+            result = await authority.find(channel, owner, **args)
+            return asdict(result) if result else None
+        if op == 'committed_trial' and channel == 'max' and set(args) == {'identifier'}:
+            return await authority.committed_trial(owner, **args)
+        if op == 'dispatch' and channel == 'max' and set(args) == {'identifier', 'key'}:
+            return await authority.move(channel, owner, target='submitting', dispatch=True, **args)
+        if op == 'move' and set(args) <= {'identifier', 'target', 'key', 'verification'}:
+            if 'verification' in args:
+                args = {**args, 'verification': VerifiedOutcome(**args['verification'])}
+            return asdict(await authority.move(channel, owner, **args))
+        raise InvalidOperation('Image wallet operation refused')
+
+    return handle
+
+
+@dataclass(frozen=True)
+class ImageClient:
+    endpoint: Endpoint
+
+    async def call(self, owner, op, **args):
+        return await request(self.endpoint, {'owner': owner, 'op': op, 'args': args})
+
+    async def reserve(self, owner, kind, product, quantity, *, generation_ref, idempotency_key, order_ref=None):
+        self._scope(kind, order_ref)
+        if type(quantity) is not int or quantity != 1:
+            raise InvalidOperation('One image reservation required')
+        outcome = await self.call(owner, 'reserve', product=product, generation=generation_ref, key=idempotency_key)
+        if outcome is None:
+            raise InsufficientRights('Недостаточно доступных прав.')
+        return Reservation(**outcome)
+
+    async def get_available(self, owner, kind, product, *, order_ref=None):
+        self._scope(kind, order_ref)
+        return await self.call(owner, 'available', product=product)
+
+    @staticmethod
+    def _scope(kind, order_ref):
+        if kind != 'image_credit' or order_ref is not None:
+            raise InvalidOperation('Image right required')
+
+    async def find(self, owner, generation_ref):
+        found = await self.call(owner, 'find', generation=generation_ref)
+        return found['id'] if found else None
+
+    async def get_reservation(self, owner, identifier):
+        found = await self.call(owner, 'find', identifier=identifier)
+        if found is None:
+            raise NotFound('Reservation missing')
+        return Reservation(**found)
+
+    async def _move(self, owner, identifier, target, key, verification=None):
+        args = {} if verification is None else {'verification': asdict(verification)}
+        return Reservation(**await self.call(owner, 'move', identifier=identifier, target=target, key=key, **args))
+
+    async def mark_submitting(self, owner, identifier, *, idempotency_key):
+        return await self._move(owner, identifier, 'submitting', idempotency_key)
+
+    async def mark_uncertain(self, owner, identifier, *, idempotency_key):
+        return await self._move(owner, identifier, 'uncertain', idempotency_key)
+
+    async def commit(self, owner, identifier, *, idempotency_key, verification):
+        return await self._move(owner, identifier, 'committed', idempotency_key, verification)
+
+    async def release(self, owner, identifier, *, idempotency_key, verification):
+        return await self._move(owner, identifier, 'released', idempotency_key, verification)
+
+
+async def max_reserve(client, owner, product, operation):
+    token(operation)
+    return await client.reserve(owner, 'image_credit', product, 1, generation_ref=operation,
+                                idempotency_key='max:' + operation + ':reserve')
+
+
+async def max_submit(client, owner, operation):
+    identifier = await client.find(owner, operation)
+    if identifier is None:
+        raise RegistryUnavailable('The MAX image reservation is missing')
+    # A lost reply is insufficient evidence to submit again.
+    return await client.call(owner, 'dispatch', identifier=identifier,
+                             key='max:' + operation + ':submit')
+
+
+async def max_commit(client, owner, operation, evidence):
+    identifier = await client.find(owner, operation)
+    if identifier is None:
+        raise RegistryUnavailable('The MAX image reservation is missing')
+    return await client.commit(owner, identifier, idempotency_key='max:' + operation + ':commit',
+                               verification=VerifiedOutcome('success', evidence))
+
+
+async def max_failure(client, owner, operation, *, definitive=False, before_dispatch=False):
+    identifier = await client.find(owner, operation)
+    if identifier is None:
+        return
+    reservation = await client.get_reservation(owner, identifier)
+    if reservation.state in ('committed', 'released'):
+        return
+    key = 'max:' + operation + ':failure'
+    if definitive or before_dispatch:
+        return await client.release(owner, identifier, idempotency_key=key,
+                                    verification=VerifiedOutcome('not_submitted' if before_dispatch else 'failed', operation))
+    if reservation.state == 'submitting':
+        return await client.mark_uncertain(owner, identifier, idempotency_key=key)

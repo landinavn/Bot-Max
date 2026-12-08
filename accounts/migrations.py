@@ -89,6 +89,13 @@ async def _validate(db):
     if (all_names-set(expected)).intersection(objects):
         raise SchemaCompatibilityError('Обнаружена частичная неприменённая миграция.')
     tables = {name for name, sql in expected.items() if sql.startswith('CREATE TABLE')}
+    if 'image_rights_cutover' in objects:
+        from entitlements.schema import IMAGE_CUTOVER_TRIGGER
+
+        fence = objects.get('image_rights_web_spend')
+        if not fence or canonical(fence['sql']) != canonical(IMAGE_CUTOVER_TRIGGER):
+            raise SchemaCompatibilityError('Image rights cutover fence is missing or changed.')
+        expected['image_rights_web_spend'] = IMAGE_CUTOVER_TRIGGER
     for obj in objects.values():
         if obj['tbl_name'] in tables and obj['type'] in ('index','trigger') and obj['sql'] and obj['name'] not in expected:
             raise SchemaCompatibilityError('Незарегистрированные ограничения/триггеры.')

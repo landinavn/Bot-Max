@@ -262,9 +262,10 @@ class Postcards:
         if row['state'] == 'ready':
             return row
         if row['reservation_id'] is None:
+            from entitlements.image_ipc import ImageClient
             from shared_image_wallet import SharedImageWallet
 
-            if isinstance(self.ledger, SharedImageWallet):
+            if isinstance(self.ledger, (SharedImageWallet, ImageClient)):
                 saved = await self.ledger.find(owner, self._key(row, 'generation'))
             else:
                 async with connect(self.store.path, 3, readonly=True) as db:

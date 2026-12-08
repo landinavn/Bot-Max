@@ -54,8 +54,9 @@ class LocalPayformReply:
         return Session()
 
 
-@pytest.mark.parametrize('broker', [False, True])
-async def test_production_shape_uses_common_form_signature_receipt_and_distinct_grants(tmp_path, monkeypatch, broker):
+@pytest.mark.parametrize(('broker', 'split_rights'), [(False, False), (True, False), (True, True)])
+async def test_production_shape_uses_common_form_signature_receipt_and_distinct_grants(
+        tmp_path, monkeypatch, broker, split_rights):
     cfg = SimpleNamespace(prodamus_domain='fixture.payform.ru', prodamus_secret_key='synthetic-form-key',
                           prodamus_return_url='https://max.ru/example_bot',
                           prodamus_webhook_url='https://app.wish-bot.ru/prodamus/webhook', bot_link='https://max.ru/example_bot')
@@ -90,6 +91,16 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
             await db.execute('INSERT INTO live_payment_scope VALUES (?)', (identifier,))
             await install_target_guard(db, identifier, audience, public, profile.public_pin)
             await db.commit()
+    if split_rights:
+        from entitlements.image_authority import ImageAuthority
+        from entitlements.image_cutover import Cutover, migrate_image_rights
+
+        path = tmp_path / 'independent-image-register.sqlite3'
+        path.touch(mode=0o600)
+        authority = ImageAuthority(path)
+        await authority.install()
+        await migrate_image_rights(authority, Cutover(max_db, web_db, scope.form.merchant_id, 'linux-rehearsal'))
+        scope.image_authority = authority
     signer = signer_action(scope.registry, private, scope.form.merchant_id)
 
     async def sign(self, reference, audience, operation, receipt, order_num, binding):
@@ -136,12 +147,37 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     assert (await scope.receive(receipt, 'invalid')).outcome == 'rejected'
     assert not await scope.ledger.get_available(owner, 'image_credit', 'postcard')
     receipt_signature = sign_payload(receipt, cfg.prodamus_secret_key)
+    if split_rights:
+        from payment_receipts.registry import RegistryUnavailable
+
+        async def offline(payment):
+            raise RegistryUnavailable('Simulated failure after the guarded target commit')
+
+        record = authority.record_purchase
+        monkeypatch.setattr(authority, 'record_purchase', offline)
+        with pytest.raises(RegistryUnavailable):
+            await scope.receive(receipt, receipt_signature)
+        assert await scope.registry.order_state(receipt['order_num']) == 'settlement_pending'
+        assert await authority.available('web', owner, 'postcard') == 0
+        monkeypatch.setattr(authority, 'record_purchase', record)
+        await scope.recover_pending()
     await scope.receive(receipt, receipt_signature)
     await scope.receive(receipt, receipt_signature)
     assert await scope.registry.order_state(receipt['order_num']) == 'settled'
     async with aiosqlite.connect(web_db) as db:
         assert await (await db.execute('SELECT source FROM entitlement_events')).fetchall() == [('payment.prodamus',)]
     assert await scope.ledger.get_available(owner, 'image_credit', 'postcard') == 3
+    if split_rights:
+        assert await authority.available('web', owner, 'postcard') == 3
+        reservation = await authority.reserve('web', owner, 'postcard', 'used', 'used:reserve')
+        await authority.move('web', owner, reservation.id, 'submitting', 'used:submit')
+        await authority.move('web', owner, reservation.id, 'committed', 'used:commit', VerifiedOutcome('success','saved'))
+        ticket = await authority.hold_refund('web', receipt['order_num'], 2, 'refund-order')
+        assert ticket['amount'] == 13266
+        assert await authority.available('web', owner, 'postcard') == 0
+        with pytest.raises(InvalidOperation):
+            await WebRefunds.at(web_db).hold(owner, receipt['order_num'], 2, str(uuid4()))
+        return
 
     if broker:
         split_projection = CoreCheckout(checkout_service, web_db)

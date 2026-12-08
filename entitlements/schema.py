@@ -90,3 +90,7 @@ DDL['entitlement_allocation_guard'] = """CREATE TRIGGER entitlement_allocation_g
             WHERE reservation_id=NEW.reservation_id),0)
             > (SELECT quantity FROM entitlement_reservations WHERE id=NEW.reservation_id)
     BEGIN SELECT RAISE(ABORT,'invalid_allocation'); END"""
+
+IMAGE_CUTOVER_TRIGGER = """CREATE TRIGGER image_rights_web_spend
+    BEFORE INSERT ON entitlement_reservations WHEN NEW.kind='image_credit'
+    BEGIN SELECT RAISE(ABORT,'image_rights_moved'); END"""

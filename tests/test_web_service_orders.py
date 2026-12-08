@@ -289,3 +289,51 @@ async def test_old_new_policy_service_draft_expires_and_cannot_create_a_late_cha
                 'SELECT id,details,discarded_at FROM web_service_drafts WHERE owner=?', (owner,))).fetchall()}
         assert rows[unpaid][0] == '' and rows[unpaid][1] is not None
         assert rows[bound] == ('Synthetic only', None)
+
+
+async def test_musical_card_can_approve_saved_song_without_another_provider_request(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from test_web_postcard_upload import prepared, rights
+
+    app = await make_preview(tmp_path, upload_enabled=True, provider_mock=True)
+    async with client(app) as customer, client(app) as guest:
+        owner, headers = await login(customer, app, 'empty@example.test')
+        _, guest_headers = await login(guest, app, 'guest@example.test')
+        song_path, _ = await purchase(customer, headers)
+        jobs = app.state.commerce.service_orders
+        assert await jobs.tick() and await jobs.tick()
+        song = (await customer.get(song_path)).json()['work_id']
+        initial_balance = await rights(app, owner)
+        photo = await prepared(customer, headers)
+        body = dict(idempotency_key=str(uuid4()), product='musical_direct', offer='direct',
+                    details='Музыкальная открытка с готовой песней', occasion='Поздравление', voice='female')
+        musical = (await customer.post(ROOT, headers=headers, json=body)).json()
+        path = ROOT + '/' + musical['id']
+        checkout = (await customer.post(path + '/checkout', headers=headers, json={
+            'idempotency_key': str(uuid4()),
+        })).json()['checkout']
+        assert (await simulate(customer, headers, checkout)).json()['state'] == 'paid'
+        error(await guest.post(path + '/approve-audio', headers=guest_headers, json={'audio_work': song}), 404, 'not_found')
+        error(await customer.post(path + '/approve-audio', headers=headers, json={'audio_work': song}),
+              409, 'material_unavailable')
+        media = await customer.post(path + '/media', headers=headers, json={'source_draft':photo['id'], 'audio_work':song})
+        assert media.status_code == 200 and media.json()['audio_work'] == song
+        error(await customer.post(path + '/approve-audio', headers=headers, json={'audio_work': str(uuid4())}),
+              409, 'material_unavailable')
+
+        unexpected = AsyncMock(side_effect=AssertionError('A saved song must not request another paid generation'))
+        jobs.provider.review = jobs.provider.submit = jobs.provider.poll = unexpected
+        for _ in range(2):
+            confirmed = await customer.post(path + '/approve-audio', headers=headers, json={'audio_work': song})
+            assert confirmed.status_code == 200 and confirmed.json()['stage'] == 'checkout'
+            assert confirmed.json()['checkout']['id'] == checkout['id']
+        assert (await customer.post(path + '/start', headers=headers, json={})).status_code == 202
+        assert await jobs.tick() and await jobs.tick()
+        result = (await customer.get(path)).json()
+        assert result['stage'] == 'ready'
+        assert result['checkout']['id'] == checkout['id']
+        download = await customer.get('/api/v1/account/works/' + result['work_id'] + '/download')
+        assert download.status_code == 200 and download.content[4:8] == b'ftyp'
+        assert await rights(app, owner) == initial_balance
+        unexpected.assert_not_awaited()

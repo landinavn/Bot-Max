@@ -220,6 +220,25 @@ class ServiceOrders:
                                 WHERE id=? AND owner=?""", (lyrics, self.store.now(), identifier, owner))
 
     @fenced
+    async def approve_saved_audio(self, owner, identifier, audio_work):
+        await self._require(owner)
+        async with self.store.write() as db:
+            row = await self._mutable(db, owner, identifier)
+        if row['product'] not in MUSICAL or row['stage'] not in ('review', 'checkout') or row['audio_work'] != audio_work:
+            raise APIError(409, 'material_unavailable')
+        async with self._paid_input(row, 'audio_work') as (asset, _):
+            if asset.kind != 'audio':
+                raise APIError(409, 'material_unavailable')
+        await self._require(owner)
+        async with self.store.write() as db:
+            current = await self._mutable(db, owner, identifier)
+            if current['audio_work'] != audio_work or current['stage'] not in ('review', 'checkout'):
+                raise APIError(409, 'draft_changed')
+            if current['stage'] == 'review':
+                await db.execute("""UPDATE web_service_drafts SET stage='checkout',updated=?
+                    WHERE owner=? AND id=?""", (self.store.now(), owner, identifier))
+
+    @fenced
     async def attach(self, owner, identifier, source, audio):
         async with self.store.write() as db:
             row = await self._mutable(db, owner, identifier)
@@ -296,7 +315,7 @@ class ServiceOrders:
                 'lyrics': None if expired else row['lyrics'],
                 'checkout': checkout, 'source_ready': source_ready,
                 'source_work': row['source_work'],
-                'audio_reused': bool(row['audio_work']), 'work_id': row['work'] if row['stage'] == 'ready' else None,
+                'audio_reused': bool(row['audio_work']), 'audio_work': row['audio_work'], 'work_id': row['work'] if row['stage'] == 'ready' else None,
                 'available_until': delivery['available_until'] if delivery is not None else
                 row['ready_at'] + self.audio_window if row['ready_at'] is not None else None}
 

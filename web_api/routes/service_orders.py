@@ -31,6 +31,10 @@ class LyricsReview(StrictSchema):
     lyrics: Lyrics
 
 
+class SavedAudio(StrictSchema):
+    audio_work: UUIDText
+
+
 class CheckoutCommand(StrictSchema):
     idempotency_key: UUIDText
 
@@ -85,6 +89,14 @@ async def approve(request: Request, identifier: UUIDText, body: LyricsReview):
     authenticated = await owner(request, change=True)
     service = backend(request)
     await service.approve(authenticated, identifier, body.lyrics)
+    return await service.status(authenticated, identifier)
+
+
+@router.post('/{identifier}/approve-audio')
+async def approve_audio(request: Request, identifier: UUIDText, body: SavedAudio):
+    authenticated = await owner(request, change=True)
+    service = backend(request)
+    await service.approve_saved_audio(authenticated, identifier, body.audio_work)
     return await service.status(authenticated, identifier)
 
 

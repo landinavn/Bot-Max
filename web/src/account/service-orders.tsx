@@ -4,6 +4,7 @@ import type { AccountApi } from "./api.ts";
 import { Notice, ProdamusLink, Status, WorkList } from "./panels.tsx";
 import type { PaymentLink } from "./panels.tsx";
 import { DataQuery } from "./query.tsx";
+import type { Work } from "./data.ts";
 
 export type ServiceOrder = {
   id: string;
@@ -13,6 +14,7 @@ export type ServiceOrder = {
   source_ready: boolean;
   source_work: string | null;
   audio_reused: boolean;
+  audio_work: string | null;
   work_id: string | null;
   available_until: number | null;
   checkout: (PaymentLink & { id: string; amount_kopecks: number; simulator: string | null }) | null;
@@ -42,6 +44,8 @@ export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: Ser
   const [photo, setPhoto] = useState("");
   const [imageDraft, setImageDraft] = useState<string>();
   const [audio, setAudio] = useState("");
+  const [songs, setSongs] = useState<Work[]>();
+  const [nextSongPage, setNextSongPage] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const command = useRef(crypto.randomUUID());
@@ -80,6 +84,14 @@ export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: Ser
   }
   async function post(suffix: string, value: Record<string, unknown> = {}) {
     update(await api.commercePost<ServiceOrder>(route + suffix, value));
+  }
+  function loadSongs(cursor?: string) {
+    return run(async () => {
+      const page = await api.works(cursor, "songs");
+      const available = page.items.filter(item => item.kind === "audio" && item.content_available);
+      setSongs(previous => cursor ? [...(previous ?? []), ...available] : available);
+      setNextSongPage(page.next_cursor ?? undefined);
+    });
   }
   const offer = offers.find(item => item.product === product);
   const musical = draft?.product.startsWith("musical_");
@@ -131,12 +143,29 @@ export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: Ser
         </div>
         {draft.source_ready ? <p>Фото привязано к заказу.</p> :
           <p>Загрузите фото в редакторе открытки. Можно использовать ранее скачанную открытку.</p>}
-        <label className="account-field">Номер готовой песни<input value={audio} onChange={event => setAudio(event.target.value)} /></label>
-        <button className="text-link" disabled={busy || !audio} onClick={() => void run(() => post("/media", { audio_work: audio }))}>
-          Использовать готовую песню
-        </button>
+        {songs === undefined
+          ? <button className="text-link" type="button" disabled={busy} onClick={() => void loadSongs()}>
+            Выбрать из готовых песен
+          </button>
+          : <>
+            {songs.length > 0
+              ? <label className="account-field">Готовая песня
+                <select value={audio} onChange={event => setAudio(event.target.value)} disabled={busy}>
+                  <option value="">Выберите песню</option>
+                  {songs.map(song => <option value={song.id} key={song.id}>{song.title}</option>)}
+                </select>
+              </label>
+              : <p>Пока нет доступных песен в разделе «Мои работы».</p>}
+            {nextSongPage && <button className="text-link" type="button" disabled={busy}
+              onClick={() => void loadSongs(nextSongPage)}>Показать ещё песни</button>}
+            <button className="text-link" type="button" disabled={busy || !audio} onClick={() => void run(() => post("/media", { audio_work: audio }))}>
+              Привязать готовую песню
+            </button>
+          </>}
       </>}
-      {canEdit && <>
+      {canEdit && draft.audio_work && <button className="button" disabled={busy}
+        onClick={() => void run(() => post("/approve-audio", { audio_work: draft.audio_work }))}>Подтвердить готовую песню</button>}
+      {canEdit && !draft.audio_reused && <>
         <button className="button secondary" disabled={busy || !!lyrics} onClick={() => void run(() => post("/lyrics"))}>
           Подготовить тестовый текст
         </button>

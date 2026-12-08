@@ -412,9 +412,10 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
 
     from accounts.storage import connect
     from config import Config
-    from entitlements.image_ipc import ImageClient
+    from entitlements.image_authority import ImageAuthority
+    from entitlements.image_ipc import ImageClient, wallet_action
     from web_payment_checkout import WebCheckoutStore
-    from payment_receipts.split import Endpoint
+    from payment_receipts.split import Endpoint, listen
     from payment_receipts.guard import install_target_guard
     from test_max_link_api import ORIGIN, logged
     from web_api.commerce.max_photos import MaxPhotoFulfillment
@@ -437,9 +438,11 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
         await db.commit()
     workspace = tmp_path / 'commerce'
     workspace.mkdir(mode=0o700)
-    from media_lifecycle_runtime import STATE, ensure_configured
+    from media_lifecycle_runtime import STATE, ManagedLedger, ensure_configured
 
-    monkeypatch.setenv(STATE, str(tmp_path / 'retention.sqlite3'))
+    ledger = tmp_path / 'retention.sqlite3'
+    ManagedLedger(ledger, initialize=True)
+    monkeypatch.setenv(STATE, str(ledger))
     ensure_configured()
     config = Config('local-test', tmp_path/'unused', image_api_key='wire-test', image_model='gpt-image-1',
                     private_media_registry=workspace/'provider-media.sqlite3', private_media_bucket='fixture-private',
@@ -448,6 +451,10 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
     profile = WorkingProfile(workspace, config, ('audio.example.test',),
         Endpoint(tmp_path/'links', os.getuid()), 'fixture.payform.ru', False)
     finance = ImageClient(Endpoint(tmp_path/'rights', os.getuid()))
+    rights_file = tmp_path / 'image-rights.sqlite3'
+    rights_file.touch(mode=0o600)
+    authority = ImageAuthority(rights_file, clock=link_env.clock)
+    await authority.install()
     working = WorkingCommerce(settings, privacy, finance, profile, approved_emails={'alice@example.test'},
                               clock=link_env.clock)
     from web_api.closed_runtime import ClosedSender
@@ -466,14 +473,32 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
         pytest.fail('Working workers must stay stopped while provider approval is absent')
 
     monkeypatch.setattr(working.worker, 'running', no_workers)
-    async with app.router.lifespan_context(app):
+    server = await listen(finance.endpoint.path, os.getuid(), wallet_action(authority, settings.database, 'web'))
+    async with server, app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app, client=('203.0.113.1', 17))
         async with httpx.AsyncClient(transport=transport, base_url=ORIGIN) as browser:
             assert (await browser.get('/api/v1/commerce/packages')).status_code == 401
-            await logged(browser, link_env)
+            headers = await logged(browser, link_env)
             offers = (await browser.get('/api/v1/commerce/packages')).json()
             assert offers['mode'] == 'working' and offers['editor_enabled'] and not offers['sales_open']
-            assert (await browser.get('/api/v1/account/orders')).json() == {'items': [], 'next_cursor': None}
+            editor_path = '/api/v1/commerce/editor'
+            options = await browser.get(editor_path)
+            assert options.status_code == 200, options.text
+            assert options.json()['builder']['templates']['newyear'] == [list(item) for item in builder_catalog()['templates']['newyear']]
+            draft = {'theme': 'builder', 'idempotency_key': str(uuid4()),
+                     'design': {'event': 'newyear', 'template': 'ny_stage_stars'}}
+            created = await browser.post(editor_path, headers=headers, json=draft)
+            assert created.status_code == 200, created.text
+            assert created.json()['title'] == 'Открытка · Сцена и золотые звёзды'
+            assert (await browser.post(editor_path, headers=headers, json=draft)).json() == created.json()
+            altered = {**draft, 'design': {'event': 'newyear', 'template': 'mode_ny'}}
+            assert (await browser.post(editor_path, headers=headers, json=altered)).status_code == 409
+            wrong_event = {**draft, 'design': {'event': 'birthday', 'template': 'ny_stage_stars'}}
+            assert (await browser.post(editor_path, headers=headers, json=wrong_event)).status_code == 422
+            custom = {**draft, 'design': {'event': 'newyear', 'subject': 'person',
+                                          'style': 'photo', 'details': 'Снежный лес'}}
+            assert (await browser.post(editor_path, headers=headers, json=custom)).json()['error']['code'] == 'design_consent_required'
+            assert (await browser.get('/api/v1/account/orders')).json()['items'][0]['id'] == created.json()['id']
             assert (await browser.get('/api/v1/commerce/postcards')).status_code == 404
             monkeypatch.setattr(working, 'approved_emails', frozenset({'someone-else@example.test'}))
             assert (await browser.get('/api/v1/commerce/packages')).status_code == 401

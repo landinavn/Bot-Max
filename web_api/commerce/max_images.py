@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 from io import BytesIO
+import unicodedata
 
 from PIL import Image
 
@@ -28,12 +29,14 @@ def _template(event, template):
 
 
 def _bounded(value, limit):
-    if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or '\x00' in value:
+    if (not isinstance(value, str) or not 1 <= len(value.strip()) <= limit
+            or any(char != '\n' and unicodedata.category(char).startswith('C') for char in value)):
         raise APIError(422, 'invalid_card_design')
     return value.strip()
 
 
-def card_design(event, *, has_photo, template=None, occasion=None, subject=None, style=None, details=None):
+def card_design(event, *, has_photo, template=None, occasion=None, subject=None, style=None, details=None,
+                subject_custom=None):
     if not isinstance(event, str) or event not in EVENTS:
         raise APIError(422, 'invalid_card_design')
     if template is not None:
@@ -45,7 +48,15 @@ def card_design(event, *, has_photo, template=None, occasion=None, subject=None,
     if not isinstance(subject, str) or subject not in SUBJECTS or not isinstance(style, str) or style not in STYLES:
         raise APIError(422, 'invalid_card_design')
     return build_prompt(dict(event_name=_bounded(occasion, 100) if event == 'custom' else EVENTS[event],
-                             subject=subject, style=style, details=_bounded(details, 2000), photo=has_photo))
+                             subject=subject, style=style, details=_bounded(details, 2000), photo=has_photo,
+                             **({'subject_custom': _bounded(subject_custom, 120)}
+                                if subject == 'custom' and subject_custom is not None else {})))
+
+
+def design_title(design):
+    template = design.get('template')
+    return next((title for title, key in TEMPLATE_GROUPS.get(design['event'], ()) if key == template),
+                EVENTS[design['event']])
 
 
 def _verified_bytes(asset):
@@ -105,8 +116,17 @@ class MaxImageProvider:
         return await self._editor_image(owner, order, operation, 'vision_board', photo, prompt, None, None, authorize)
 
     async def _editor_image(self, owner, order, operation, product, photo, prompt, text, mode, authorize):
+        return await self._editor_call(self._generate, owner, order, operation.key, product,
+                                       (photo,), prompt, text, mode, authorize)
+
+    async def generate_builder(self, design, photo, text, *, owner, order, operation, authorize):
+        return await self._editor_call(self.card, owner, order, operation.key, sources=(photo,),
+                                       people=1, age='adult_or_mixed', greeting=text, authorize=authorize, **design)
+
+    @staticmethod
+    async def _editor_call(call, *args, **kwargs):
         try:
-            return await self._generate(owner, order, operation.key, product, (photo,), prompt, text, mode, authorize)
+            return await call(*args, **kwargs)
         except image_service.ImageModerationError:
             raise ProviderFailure('provider_moderation', definitive=True) from None
         except image_service.UnsupportedPhotoFormatError:
@@ -117,14 +137,14 @@ class MaxImageProvider:
             raise ProviderFailure('provider_timeout') from None
 
     async def card(self, owner, order, operation, *, event, sources, people, age, greeting, authorize,
-                   template=None, occasion=None, subject=None, style=None, details=None):
+                   template=None, occasion=None, subject=None, style=None, details=None, subject_custom=None):
         group = CardGroup(people, age)
         if len(sources) > MAX_REFERENCES or len(sources) > people:
             raise APIError(422, 'invalid_card_design')
         if greeting is not None:
             image_service.validate_card_text(greeting)
         prompt = card_design(event, has_photo=bool(sources), template=template, occasion=occasion,
-                             subject=subject, style=style, details=details)
+                             subject=subject, style=style, details=details, subject_custom=subject_custom)
         mode, reference = 'postcard_builder', None
         if prompt is None:
             if not sources:

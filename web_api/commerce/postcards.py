@@ -1,6 +1,7 @@
 """Recoverable two-stage TEST generation with the shared EntitlementService."""
 import asyncio
 import hashlib
+import json
 from uuid import uuid4
 
 from accounts.storage import connect
@@ -201,7 +202,10 @@ class Postcards:
                 identifier = asset.identifier if row['private_provider'] else row['asset_id']
                 db.execute("""UPDATE web_postcards SET state='ready',ready_at=COALESCE(ready_at,?),asset_id=?
                     WHERE owner=? AND id=?""", (now, identifier, row['owner'], row['id']))
-                category, title = ('vision-board', 'Карта желаний · ' + VISION[row['theme']]) if row['product'] == 'vision_board' else ('postcards', 'Новогодняя открытка · ' + THEMES[row['theme']])
+                from .editor import editor_title
+
+                category = 'vision-board' if row['product'] == 'vision_board' else 'postcards'
+                title = editor_title(row)
                 db.execute("""INSERT INTO account_data_works VALUES (?,?,?,?,?,?,'ready','image',?,?)
                     ON CONFLICT(public_id) DO NOTHING""",
                     (row['work_id'], row['owner'], row['id'], now, category, title,
@@ -339,6 +343,11 @@ class Postcards:
                     result = await self.renderer.generate_vision(row['theme'], input_asset, corrected)
             elif not row['editor']:
                 result = await self.renderer.generate(row['theme'], row['photo'], corrected)
+            elif row.get('card_design'):
+                result = await self.editor_provider.generate_builder(
+                    json.loads(row['card_design']), input_asset, corrected,
+                    owner=owner, order=identifier, operation=image,
+                    authorize=lambda: self._authorize_dispatch(row, image, Stage.BEFORE_PROVIDER, recheck, 'submitting'))
             elif row['private_provider']:
                 result = await self.editor_provider.generate_editor(
                     row['theme'], input_asset, corrected, owner=owner, order=identifier, operation=image,

@@ -192,8 +192,13 @@ def minimize_unpaid_drafts(database, registry, *, now, products, held):
                                       (now, now - UNPAID_SERVICE_WINDOW, *approved)).rowcount
         if not {'web_postcards', 'web_postcard_jobs'} <= tables:
             return expired_services
-        expired_editors = db.execute('''UPDATE web_postcards AS c SET wish='',photo='',photo_sha256=NULL,photo_size=NULL
-              WHERE (wish!='' OR photo!='' OR photo_sha256 IS NOT NULL OR photo_size IS NOT NULL)
+        editor_fields = {row[1] for row in db.execute('PRAGMA table_info(web_postcards)')}
+        design_assign = ',card_design=NULL' if 'card_design' in editor_fields else ''
+        design_condition = ' OR card_design IS NOT NULL' if design_assign else ''
+        expired_editors = db.execute('''UPDATE web_postcards AS c SET wish='',photo='',photo_sha256=NULL,photo_size=NULL'''
+              + design_assign + '''
+              WHERE (wish!='' OR photo!='' OR photo_sha256 IS NOT NULL OR photo_size IS NOT NULL'''
+              + design_condition + ''')
                 AND (c.owner,c.id) IN (''' + EXPIRED_UNPAID_EDITOR + product_filter + ''')
                 AND NOT EXISTS(SELECT 1 FROM web_service_drafts d
                     WHERE d.owner=c.owner AND d.source_draft=c.id AND d.stage!='ready')''', (now, *approved)).rowcount

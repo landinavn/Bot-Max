@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from hashlib import sha256
+import json
 import unicodedata
 from uuid import UUID, uuid4
 
@@ -53,7 +54,20 @@ def source_entry(row):
 def binding(row, requirements):
     return digest(row['owner'], row['id'], 'web-postcard:' + row['id'] + ':generation',
                   row['material_id'], row['photo_sha256'], sha256(row['wish'].encode()).hexdigest(),
-                  row['theme'], POLICY_VERSION, requirements)
+                  row['theme'], POLICY_VERSION, requirements,
+                  *((row['card_design'],) if row.get('card_design') else ()))
+
+
+def editor_title(row):
+    if row.get('card_design'):
+        from .max_images import design_title
+
+        return 'Открытка · ' + design_title(json.loads(row['card_design']))
+    if row['theme'] == 'builder':
+        return 'Открытка'
+    if row['product'] == 'vision_board':
+        return 'Карта желаний · ' + VISION[row['theme']]
+    return 'Новогодняя открытка · ' + THEMES[row['theme']]
 
 
 async def editor_row(db, owner, identifier):
@@ -114,21 +128,34 @@ class Editor:
             state = 'expired'
         return {
             'id': row['id'], 'theme': row['theme'], 'product': row['product'], 'expires_at': row['expires'], 'state': state,
+            'title': editor_title(row),
             'slot': row['material_id'] if row['subject'] else None,
             'photo_ready': bool(row['photo_sha256']), 'wish_ready': bool(row['wish']),
             'locked': bool(job), 'work_id': row['work_id'] if row['state'] == 'ready' else None,
             'error': job['error'] if job else None,
         }
 
-    async def create(self, owner, command, theme, product='postcard'):
+    async def create(self, owner, command, theme, product='postcard', design=None):
         themes = VISION if product == 'vision_board' else (
             {'winter': THEMES['winter']} if self.private_media else THEMES)
-        if theme not in themes:
+        if theme == 'builder' and product == 'postcard' and self.store.working and design is not None:
+            from .max_images import card_design
+            from privacy.models import Actor, Permission, Scope
+
+            card_design(has_photo=True, **design)
+            if design.get('template'):
+                design = {key: design[key] for key in ('event', 'template')}
+            elif not await self.privacy.backend.run(lambda: self.privacy.service.has_permission(
+                    Actor.from_web(owner), Permission.PERSONAL_DATA, Scope())):
+                raise APIError(409, 'design_consent_required')
+            design = json.dumps(design, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        elif design is not None or theme not in themes:
             raise APIError(422, 'invalid_request')
         async with self.store.write() as db:
             prior = await one(db, 'SELECT * FROM web_postcards WHERE owner=? AND command=?', (owner, command))
             if prior:
-                if not prior['editor'] or prior['theme'] != theme or prior['product'] != product:
+                if (not prior['editor'] or prior['theme'] != theme or prior['product'] != product
+                        or prior['card_design'] != design):
                     raise APIError(409, 'idempotency_conflict')
                 return prior
             if self.store.working:
@@ -141,13 +168,15 @@ class Editor:
             identifier, material, work, asset = str(uuid4()), str(uuid4()), str(uuid4()), uuid4().hex
             now = self.store.now()
             await db.execute("""INSERT INTO web_postcards
-                (id,owner,command,theme,photo,wish,material_id,work_id,asset_id,created,state,editor,expires,private_provider,product)
-                VALUES (?,?,?,?,'','',?,?,?,?,'draft',1,?,?,?)""",
-                (identifier, owner, command, theme, material, work, asset, now, now + DRAFT_LIFETIME, int(self.private_media is not None), product))
+                (id,owner,command,theme,photo,wish,material_id,work_id,asset_id,created,state,editor,expires,private_provider,product,card_design)
+                VALUES (?,?,?,?,'','',?,?,?,?,'draft',1,?,?,?,?)""",
+                (identifier, owner, command, theme, material, work, asset, now, now + DRAFT_LIFETIME,
+                 int(self.private_media is not None), product, design))
             await self.store.admit_media_retention(db, identifier, owner, now, 'vision_board' if product == 'vision_board' else 'postcards')
-            category, title = ('vision-board', 'Карта желаний') if product == 'vision_board' else ('postcards', 'Новогодняя открытка')
-            await index_order(db, owner, identifier, 'web_postcards', title + ' · ' + themes[theme], now, product=category)
-            return await editor_row(db, owner, identifier)
+            category = 'vision-board' if product == 'vision_board' else 'postcards'
+            row = await editor_row(db, owner, identifier)
+            await index_order(db, owner, identifier, 'web_postcards', editor_title(row), now, product=category)
+            return row
 
     def active(self, row):
         if row['cancelled'] or self.expired(row):
@@ -371,5 +400,5 @@ class Editor:
             if job and job['state'] != 'queued':
                 raise APIError(409, 'draft_locked')
             await db.execute("UPDATE web_postcard_jobs SET state='cancelled' WHERE draft_id=?", (identifier,))
-            await db.execute("UPDATE web_postcards SET cancelled=1,wish='' WHERE id=?", (identifier,))
+            await db.execute("UPDATE web_postcards SET cancelled=1,wish='',card_design=NULL WHERE id=?", (identifier,))
             return await editor_row(db, owner, identifier)

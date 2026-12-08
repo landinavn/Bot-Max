@@ -31,13 +31,24 @@ router = APIRouter(prefix='/api/v1/commerce/editor', tags=['TEST postcard editor
 
 
 ImageProduct = Literal['postcard','vision_board']
-EditorTheme = Literal['winter','lights','travel','home','career','custom']
+EditorTheme = Literal['winter','lights','travel','home','career','custom','builder']
+
+
+class CardDesign(StrictSchema):
+    event: Annotated[str, Field(max_length=32)]
+    template: Annotated[str, Field(max_length=48)] | None = None
+    occasion: Annotated[str, Field(max_length=100)] | None = None
+    subject: Annotated[str, Field(max_length=32)] | None = None
+    subject_custom: Annotated[str, Field(max_length=120)] | None = None
+    style: Annotated[str, Field(max_length=32)] | None = None
+    details: Annotated[str, Field(max_length=2000)] | None = None
 
 
 class Create(StrictSchema):
     theme: EditorTheme
     product: ImageProduct = 'postcard'
     idempotency_key: UUIDText
+    design: CardDesign | None = None
 
 
 class PhotoScope(StrictSchema):
@@ -53,6 +64,7 @@ class Draft(StrictSchema):
     id: UUIDText
     theme: EditorTheme
     product: ImageProduct
+    title: str
     expires_at: int
     state: Literal['draft', 'queued', 'running', 'blocked', 'unknown', 'ready', 'expired', 'cancelled']
     slot: UUIDText | None
@@ -86,6 +98,14 @@ class Options(StrictSchema):
     available: int
     latest: Draft | None
     wish_limit: Literal[200, 300]
+    builder: 'BuilderOptions | None' = None
+
+
+class BuilderOptions(StrictSchema):
+    events: dict[str, str]
+    styles: dict[str, str]
+    subjects: dict[str, str]
+    templates: dict[str, list[tuple[str, str]]]
 
 
 def worker(request):
@@ -107,15 +127,24 @@ async def options(request: Request, product: ImageProduct = 'postcard'):
     editor = worker(request).editor
     row = await editor.postcards.latest(authenticated, editor=True, product=product)
     themes = VISION if product == 'vision_board' else ({'winter': THEMES['winter']} if editor.private_media else THEMES)
+    builder = None
+    if editor.store.working and product == 'postcard':
+        from web_api.commerce.max_images import builder_catalog
+
+        catalog = builder_catalog()
+        builder = {key: catalog[key] for key in ('events', 'styles', 'subjects')}
+        builder['templates'] = {event: list(templates) for event, templates in catalog['templates'].items()}
+        themes = {'builder': 'Конструктор открыток', **themes}
     return {'themes': themes, 'latest': await editor.status(row) if row else None, 'wish_limit': 200 if editor.private_media else 300,
-            'available': await editor.finance.get_available(authenticated, 'image_credit', product)}
+            'available': await editor.finance.get_available(authenticated, 'image_credit', product), 'builder': builder}
 
 
 @router.post('', response_model=Draft)
 async def create(request: Request, body: Create):
     authenticated = await owner(request, change=True)
     editor = worker(request).editor
-    return await editor.status(await editor.create(authenticated, body.idempotency_key, body.theme, body.product))
+    design = body.design.model_dump(exclude_none=True) if body.design else None
+    return await editor.status(await editor.create(authenticated, body.idempotency_key, body.theme, body.product, design))
 
 
 @router.get('/{identifier}', response_model=Draft)

@@ -60,6 +60,8 @@ class PostcardPrivacy:
         actor, scope = self.binding(row)
         material = (row['photo_sha256'], sha256(row['wish'].encode()).hexdigest(),
                     'TEST-postcard-editor-1') if row['editor'] else (row['photo'], row['wish'], 'TEST-postcard-privacy-1')
+        if row.get('card_design'):
+            material += (sha256(row['card_design'].encode()).hexdigest(),)
         return Operation.create('provider', f"web-postcard:{row['id']}:{lane}",
                                 actor.subject.identifier, scope.order_id, scope.material_id,
                                 row['theme'], *material, lane)

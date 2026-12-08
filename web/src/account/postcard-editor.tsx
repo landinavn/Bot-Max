@@ -48,12 +48,16 @@ const photoErrors: Record<string, string> = {
   provider_unknown: "Не удалось подтвердить результат запроса.",
   provider_invalid_response: "Сервис вернул неполный или повреждённый результат.",
   invalid_wish: "Проверьте длину пожелания и уберите управляющие символы.",
+  invalid_card_design: "Проверьте выбранные параметры оформления.",
+  design_consent_required: "Для собственного описания подтвердите обработку данных в разделе «Приватность».",
 };
 
 type Product = "postcard" | "vision_board";
 type Draft = { id: string; product: Product; theme: string; state: keyof typeof states; slot: string | null; expires_at: number;
-  photo_ready: boolean; wish_ready: boolean; locked: boolean; work_id: string | null; error: string | null };
-type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number };
+  photo_ready: boolean; wish_ready: boolean; locked: boolean; work_id: string | null; error: string | null; title: string };
+type Builder = { events: Record<string, string>; styles: Record<string, string>; subjects: Record<string, string>;
+  templates: Record<string, [string, string][]> };
+type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number; builder: Builder | null };
 type Offer = { code: string; credits: number; amount_kopecks: number };
 type Checkout = PaymentLink & { id: string; package: Offer; simulator: string | null };
 type Review = { draft: Draft; available: number; after_generation: number | null; trial_available: boolean;
@@ -76,7 +80,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
   const [product, setProduct] = useState<Product>(initialProduct ?? "postcard");
   const requestedDraft = useRef(initialDraft);
   const [theme, setTheme] = useState("winter");
-  const title = product === "vision_board" ? "Карта желаний" : "Новогодняя открытка";
+  const title = product === "vision_board" ? "Карта желаний" : working ? "Открытки" : "Новогодняя открытка";
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const command = useRef(crypto.randomUUID());
@@ -133,7 +137,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
         command.current = crypto.randomUUID();
         setProduct(event.target.value as Product);
       }}>
-        <option value="postcard">Новогодняя открытка</option>
+        <option value="postcard">{working ? "Открытки" : "Новогодняя открытка"}</option>
         <option value="vision_board">Карта желаний</option>
       </select>
     </label>
@@ -151,10 +155,11 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
             setDraft(null); setError(""); command.current = crypto.randomUUID();
           }}>Новый черновик</button>}
       </div>
-      {!draft ? <form className="account-form" onSubmit={event => {
+      {!draft ? <form className="account-form" onChange={() => { command.current = crypto.randomUUID(); }} onSubmit={event => {
         event.preventDefault();
+        const design = theme === "builder" ? Object.fromEntries(new FormData(event.currentTarget)) : undefined;
         if (!busy) void run("Создаём черновик…", async () => {
-          setDraft(await api.commercePost<Draft>(path, { product, theme, idempotency_key: command.current }));
+          setDraft(await api.commercePost<Draft>(path, { product, theme, design, idempotency_key: command.current }));
         });
       }}>
         <label className="account-field">{product === "vision_board" ? "Категория мечты" : "Оформление"}
@@ -162,10 +167,11 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
             setTheme(event.target.value); command.current = crypto.randomUUID();
           }}>{Object.entries(data.themes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select>
         </label>
+        {theme === "builder" && data.builder && <BuilderFields builder={data.builder} busy={!!busy} />}
         <button className="button" disabled={!!busy}>Создать черновик</button>
       </form> : <>
         <div><Status>{draft.product === "vision_board" && draft.state === "ready" ? "Карта желаний готова" : states[draft.state]}</Status></div>
-        <p>{data.themes[draft.theme]}</p>
+        <p>{draft.title ?? data.themes[draft.theme]}</p>
         {draft.error && <p role="alert" className="account-error">{message(new ApiError(draft.error))}</p>}
         {["queued", "running"].includes(draft.state) && <p>Можно закрыть страницу и позднее открыть заказ в кабинете.</p>}
         {draft.state === "unknown" && <button className="button secondary" disabled={!!busy}
@@ -185,17 +191,61 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
             setDraft(await api.commercePost<Draft>(ownerPath + "/cancel", {}));
           })}>Отменить черновик</button>}
         {!draft.slot && draft.state === "draft" &&
-          <Subject busy={!!busy} confirm={() => run("Готовим разрешения…", async () => {
+          <Subject busy={!!busy} working={working} confirm={() => run("Готовим разрешения…", async () => {
             setDraft(await api.commercePost<Draft>(ownerPath + "/photo-scope", { subject: "own_adult" }));
           })} />}
         {draft.slot && !["ready", "cancelled", "expired"].includes(draft.state) &&
-          <Editing key={draft.slot} api={api} draft={draft} setDraft={setDraft} available={data.available}
+          <Editing key={draft.slot} api={api} draft={draft} setDraft={setDraft} available={data.available} working={working}
             wishLimit={data.wish_limit} reloadRights={() => load(false)} />}
         {draft.slot && <WithdrawalHistory key={draft.id + draft.slot + draft.state} api={api} route={ownerPath}
           includeCurrent={draft.state === "ready" ? draft.slot : null} />}
       </>}
     </>}
   </section>;
+}
+
+function BuilderFields({ builder, busy }: { builder: Builder; busy: boolean }) {
+  const [event, setEvent] = useState(Object.keys(builder.events)[0]);
+  const [template, setTemplate] = useState(builder.templates[event]?.[0]?.[1] ?? "");
+  const [subject, setSubject] = useState(Object.keys(builder.subjects)[0]);
+  const templates = builder.templates[event] ?? [];
+  return <>
+    <label className="account-field">Повод
+      <select name="event" value={event} disabled={busy} onChange={change => {
+        const selected = change.target.value;
+        setEvent(selected);
+        setTemplate(builder.templates[selected]?.[0]?.[1] ?? "");
+      }}>{Object.entries(builder.events).map(([key, title]) => <option value={key} key={key}>{title}</option>)}</select>
+    </label>
+    {!!templates.length && <label className="account-field">Шаблон
+      <select name={template ? "template" : undefined} value={template} disabled={busy}
+        onChange={change => setTemplate(change.target.value)}>
+        {templates.map(([title, key]) => <option value={key} key={key}>{title}</option>)}
+        <option value="">Описать свой сюжет</option>
+      </select>
+    </label>}
+    {!template && <>
+      {event === "custom" && <label className="account-field">Ваш повод
+        <input name="occasion" required maxLength={100} disabled={busy} />
+      </label>}
+      <label className="account-field">Кто или что на открытке
+        <select name="subject" value={subject} disabled={busy} onChange={change => setSubject(change.target.value)}>
+          {Object.entries(builder.subjects).map(([key, title]) => <option value={key} key={key}>{title}</option>)}
+        </select>
+      </label>
+      {subject === "custom" && <label className="account-field">Главный персонаж или предмет
+        <input name="subject_custom" required maxLength={120} disabled={busy} />
+      </label>}
+      <label className="account-field">Стиль
+        <select name="style" disabled={busy}>
+          {Object.entries(builder.styles).map(([key, title]) => <option value={key} key={key}>{title}</option>)}
+        </select>
+      </label>
+      <label className="account-field">Сюжет и фон
+        <textarea name="details" rows={3} maxLength={2000} disabled={busy} required />
+      </label>
+    </>}
+  </>;
 }
 
 function WithdrawalHistory({ api, route, includeCurrent }: { api: AccountApi; route: string; includeCurrent: string | null }) {
@@ -250,7 +300,7 @@ function Withdrawal({ api, route, index }: { api: AccountApi; route: string; ind
   </details>;
 }
 
-function Subject({ busy, confirm }: { busy: boolean; confirm: () => void }) {
+function Subject({ busy, confirm, working }: { busy: boolean; confirm: () => void; working: boolean }) {
   const [choice, setChoice] = useState("");
   return <div className="account-stack">
     <label className="account-field">Чья фотография
@@ -262,14 +312,16 @@ function Subject({ busy, confirm }: { busy: boolean; confirm: () => void }) {
         <option value="mixed">Нескольких людей</option>
       </select>
     </label>
-    {choice && choice !== "own" && <Notice>В этом тесте доступен сценарий только для собственного фото совершеннолетнего.
-      Для чужих фотографий, детских фото и групповых снимков загрузка закрыта.</Notice>}
+    {choice && choice !== "own" && <Notice>{working
+      ? "Сейчас в кабинете можно загрузить своё фото, если вам 18 лет или больше. Для остальных фотографий оформите заказ в MAX."
+      : "В этом тесте доступен сценарий только для собственного фото совершеннолетнего. Для чужих фотографий, детских фото и групповых снимков загрузка закрыта."}</Notice>}
     <button className="button secondary" disabled={choice !== "own" || busy} onClick={confirm}>Показать документы</button>
   </div>;
 }
 
-function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
+function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, working }: {
   api: AccountApi; draft: Draft; setDraft: (value: Draft) => void; available: number; wishLimit: number; reloadRights: () => Promise<void>;
+  working: boolean;
 }) {
   const [perms, setPerms] = useState<Confirmation[]>();
   const [wish, setWish] = useState("");
@@ -400,7 +452,7 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights }: {
     {approved && !draft.photo_ready && canEdit && <form className="account-form" onSubmit={event => {
       event.preventDefault(); if (!busy) sendFile();
     }}>
-      <label className="account-field">Синтетическая фотография
+      <label className="account-field">{working ? "Фотография" : "Синтетическая фотография"}
         <input type="file" accept="image/jpeg,image/png,image/webp" required ref={fileInput} disabled={!!busy} />
       </label>
       <small>JPEG, PNG или WebP, до 8 МиБ и 16 мегапикселей.</small>

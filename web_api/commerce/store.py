@@ -11,7 +11,8 @@ from web_api.account_data.repository import SNAPSHOT_VERSION, one
 from web_api.security import APIError
 
 BASE_VERSION = 'TEST-web-commerce-core-1'
-SCHEMA_VERSION = 'TEST-web-commerce-core-2'
+SCHEMA_VERSION = 'web-commerce-core-3'
+IMAGE_PRODUCT_VERSION = 'TEST-web-commerce-core-2'
 EDITOR_VERSION = 'TEST-web-commerce-2'
 PREVIOUS_VERSION = 'TEST-web-commerce-1'
 SCHEMA = """
@@ -141,6 +142,10 @@ class Store:
                 marker = {'version': BASE_VERSION}
             if marker == {'version': BASE_VERSION}:
                 await db.execute("ALTER TABLE web_postcards ADD COLUMN product TEXT NOT NULL DEFAULT 'postcard' CHECK(product IN ('postcard','vision_board'))")
+                await db.execute('UPDATE web_commerce_format SET version=?', (IMAGE_PRODUCT_VERSION,))
+                marker = {'version': IMAGE_PRODUCT_VERSION}
+            if marker == {'version': IMAGE_PRODUCT_VERSION}:
+                await db.execute('ALTER TABLE web_postcards ADD COLUMN card_design TEXT')
                 await db.execute('UPDATE web_commerce_format SET version=?', (SCHEMA_VERSION,))
             elif marker != {'version': SCHEMA_VERSION}:
                 raise ValueError('Unexpected TEST commerce schema.')

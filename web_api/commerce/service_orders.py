@@ -175,6 +175,8 @@ class ServiceOrders:
 
     @fenced
     async def draft_lyrics(self, owner, identifier):
+        if self.store.working and not self.commerce.provider_approved:
+            raise APIError(409, 'generation_not_authorized')
         await self._require(owner)
         async with self.store.write() as db:
             row = await self._mutable(db, owner, identifier)
@@ -221,9 +223,9 @@ class ServiceOrders:
 
     @fenced
     async def approve_saved_audio(self, owner, identifier, audio_work):
-        await self._require(owner)
         async with self.store.write() as db:
             row = await self._mutable(db, owner, identifier)
+        await self._require(owner)
         if row['product'] not in MUSICAL or row['stage'] not in ('review', 'checkout') or row['audio_work'] != audio_work:
             raise APIError(409, 'material_unavailable')
         async with self._paid_input(row, 'audio_work') as (asset, _):

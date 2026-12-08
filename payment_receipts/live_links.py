@@ -14,17 +14,32 @@ from .split import request as request_role
 
 
 LINK_TIMEOUT = 40
+LINK_REPORT_LIMIT = 32 * 1024
 
 
 def _uuid(value):
     return isinstance(value, str) and str(UUID(value)) == value
 
 
-def link_action(scope, *, issue_enabled):
-    if type(scope) is not LiveSettlement or type(issue_enabled) is not bool:
+def link_action(scope, *, issue_enabled, report_accounts=()):
+    if (type(scope) is not LiveSettlement or type(issue_enabled) is not bool
+            or len(report_accounts) > 20 or any(not _uuid(owner) for owner in report_accounts)):
         raise ValueError('Expected the witnessed live payment authority')
 
     async def create(data):
+        if data.get('action') == 'report':
+            from web_api.routes.admin import period, snapshot
+            from web_api.security import APIError
+
+            if (set(data) != {'action', 'owner', 'start', 'end'} or not _uuid(data['owner'])
+                    or data['owner'] not in report_accounts
+                    or any(value is not None and (type(value) is not int or not 0 <= value <= 4102444800)
+                           for value in (data['start'], data['end']))):
+                raise ValueError('Commercial report access denied')
+            try:
+                return await snapshot(scope, *period(scope, data['start'], data['end']))
+            except APIError as error:
+                raise ValueError('Commercial report is unavailable') from error
         read_status = data.get('action') == 'status'
         fields = {'owner', 'order_num', 'action'} if read_status else {'owner', 'order_num'}
         if (set(data) != fields or not _uuid(data['owner'])
@@ -120,3 +135,10 @@ class SplitWebCheckout(WebCheckoutService):
         if state not in (None, 'settled', 'received', 'settlement_pending', 'reconciliation_required'):
             raise RegistryUnavailable('Unexpected checkout state')
         return state
+
+    async def commercial_report(self, owner, start, end):
+        data = await request_role(self.endpoint, {'action': 'report', 'owner': owner, 'start': start, 'end': end},
+                                  timeout=LINK_TIMEOUT, reply_limit=LINK_REPORT_LIMIT)
+        if not isinstance(data, dict) or not isinstance(data.get('sales'), list):
+            raise RegistryUnavailable('Unexpected commercial report')
+        return data

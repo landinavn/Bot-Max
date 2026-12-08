@@ -28,8 +28,11 @@ class PostcardPrivacy:
         self.backend = backend
         self.service = backend.service
         self.mapper = ScopeMapper(key)
-        self.gate = ProductGate(self.service._repository, POLICY)
-        self.vision_gate = ProductGate(self.service._repository, replace(POLICY, product=Product.VISION_BOARD))
+        from web_api.privacy_backend import WorkingWebPrivacy
+
+        policy = replace(POLICY, synthetic=False) if type(backend) is WorkingWebPrivacy else POLICY
+        self.gate = ProductGate(self.service._repository, policy)
+        self.vision_gate = ProductGate(self.service._repository, replace(policy, product=Product.VISION_BOARD))
         self.journal = DispatchJournal(self.service._repository)
 
     def product(self, row):

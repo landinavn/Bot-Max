@@ -121,41 +121,49 @@ class Boundary:
 def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=None, clock=time.time,
                privacy_backend=None, account_data_backend=None, commerce_backend=None, editor_backend=None):
     settings=settings or APISettings.from_env()
-    if account_data_backend is not None:
-        from .account_data.service import SyntheticAccountData
+    if settings.working_commerce:
+        from .commerce.working import WorkingCommerce
 
-        if (settings.environment != 'test' or not settings.web_account_data_enabled
-                or type(account_data_backend) is not SyntheticAccountData
-                or settings.database != account_data_backend.snapshot.path):
-            raise ValueError('Only an explicitly enabled TEST account data backend may be injected.')
-    if commerce_backend is not None:
-        from .commerce.service import SyntheticCommerce
+        if (type(commerce_backend) is not WorkingCommerce or account_data_backend is not commerce_backend.data
+                or privacy_backend is not commerce_backend.web_privacy or editor_backend is not commerce_backend.worker
+                or settings.database != commerce_backend.store.path):
+            raise ValueError('Working commerce requires the complete configured private cabinet')
+    else:
+        if account_data_backend is not None:
+            from .account_data.service import SyntheticAccountData
 
-        if (settings.environment != 'test' or not settings.web_commerce_enabled
-                or not settings.web_privacy_enabled or type(commerce_backend) is not SyntheticCommerce
-                or account_data_backend is not commerce_backend.data or privacy_backend is not commerce_backend.web_privacy):
-            raise ValueError('Only explicitly enabled and co-located TEST commerce authorities may be injected.')
-    if settings.web_postcard_upload_enabled or editor_backend is not None:
-        from .commerce.editor import Editor
-        from .commerce.worker import PostcardWorker
+            if (settings.environment != 'test' or not settings.web_account_data_enabled
+                    or type(account_data_backend) is not SyntheticAccountData
+                    or settings.database != account_data_backend.snapshot.path):
+                raise ValueError('Only an explicitly enabled TEST account data backend may be injected.')
+        if commerce_backend is not None:
+            from .commerce.service import SyntheticCommerce
 
-        if (not settings.web_postcard_upload_enabled or commerce_backend is None
-                or type(editor_backend) is not PostcardWorker or type(editor_backend.editor) is not Editor
-                or editor_backend.editor.postcards is not commerce_backend.postcards):
-            raise ValueError('An explicitly injected TEST postcard worker is required.')
-        postcards = commerce_backend.postcards
-        if settings.web_postcard_provider_mock:
-            from .commerce.provider import MockOpenAI
-            from .commerce.private_adapter import PrivatePostcardMedia
+            if (settings.environment != 'test' or not settings.web_commerce_enabled
+                    or not settings.web_privacy_enabled or type(commerce_backend) is not SyntheticCommerce
+                    or account_data_backend is not commerce_backend.data or privacy_backend is not commerce_backend.web_privacy):
+                raise ValueError('Only explicitly enabled and co-located TEST commerce authorities may be injected.')
+        if settings.web_postcard_upload_enabled or editor_backend is not None:
+            from .commerce.editor import Editor
+            from .commerce.worker import PostcardWorker
 
-            if (type(postcards.editor_provider) is not MockOpenAI or type(postcards.private_media) is not PrivatePostcardMedia
-                    or editor_backend.editor.private_media is not postcards.private_media
-                    or account_data_backend.private_postcards is not postcards.private_media):
-                raise ValueError('Explicitly linked TEST postcard provider and media adapters are required.')
-        elif postcards.editor_provider is not None or postcards.private_media is not None:
-            raise ValueError('Postcard provider fixture requires its explicit local setting.')
-    if bool(commerce_backend) != (settings.web_prodamus_enabled and settings.payment_receipt_enforcement):
-        raise ValueError('Commerce requires the canonical receipt-enforced TEST scope')
+            if (not settings.web_postcard_upload_enabled or commerce_backend is None
+                    or type(editor_backend) is not PostcardWorker or type(editor_backend.editor) is not Editor
+                    or editor_backend.editor.postcards is not commerce_backend.postcards):
+                raise ValueError('An explicitly injected TEST postcard worker is required.')
+            postcards = commerce_backend.postcards
+            if settings.web_postcard_provider_mock:
+                from .commerce.provider import MockOpenAI
+                from .commerce.private_adapter import PrivatePostcardMedia
+
+                if (type(postcards.editor_provider) is not MockOpenAI or type(postcards.private_media) is not PrivatePostcardMedia
+                        or editor_backend.editor.private_media is not postcards.private_media
+                        or account_data_backend.private_postcards is not postcards.private_media):
+                    raise ValueError('Explicitly linked TEST postcard provider and media adapters are required.')
+            elif postcards.editor_provider is not None or postcards.private_media is not None:
+                raise ValueError('Postcard provider fixture requires its explicit local setting.')
+        if bool(commerce_backend) != (settings.web_prodamus_enabled and settings.payment_receipt_enforcement):
+            raise ValueError('Commerce requires the canonical receipt-enforced TEST scope')
     if sender is None:
         from auth.smtp import SMTPEmailSender, SMTPSettings
         sender=SMTPEmailSender(SMTPSettings.from_env())
@@ -168,6 +176,7 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
     app=FastAPI(title='Wish browser auth API',version='1.2B',debug=False,
                 docs_url=None if settings.environment=='production' else '/docs',redoc_url=None,
                 openapi_url=None if settings.environment=='production' else '/openapi.json',
+                lifespan=commerce_backend.running if settings.working_commerce else None,
                 responses={status:{'model':ErrorResponse} for status in (400,401,403,409,413,415,422,429,503)})
     app.state.settings=settings
     app.state.auth=AuthService(settings.database,auth_settings,sender,clock=clock,timeout=settings.database_timeout)
@@ -176,7 +185,7 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
     if settings.environment == 'production':
         from account_linking.ipc import configured_image_wallet
 
-        app.state.image_wallet = configured_image_wallet()
+        app.state.image_wallet = commerce_backend.finance if settings.working_commerce else configured_image_wallet()
         if app.state.image_wallet is not None:
             from .routes import image_balance
 
@@ -273,6 +282,8 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
             app.include_router(fulfillment.router)
             if settings.fulfillment_operators:
                 app.include_router(fulfillment.operator_router)
+        if settings.web_postcard_generation_enabled or settings.working_commerce:
+            app.include_router(commerce.trials)
         if settings.web_postcard_generation_enabled:
             app.include_router(commerce.generation)
     if editor_backend is not None:

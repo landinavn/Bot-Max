@@ -63,8 +63,9 @@ CORE_ORDERS = f"""(SELECT * FROM account_data_orders
 
 
 class Snapshot:
-    def __init__(self, path, secret):
+    def __init__(self, path, secret, *, working=False):
         self.path = path
+        self.working = working
         self.cursor = Cursor(secret)
         self.core_orders = False
 
@@ -73,12 +74,18 @@ class Snapshot:
         async with connect(self.path, 1, readonly=True) as db:
             await db.execute('PRAGMA query_only=ON')
             await db.execute('BEGIN')
-            marker = await one(db, 'SELECT version FROM account_data_test_format')
-            if marker != {'version': SNAPSHOT_VERSION}:
-                raise APIError(503, 'account_data_unavailable')
-            identity = await one(db, '''SELECT s.native_owner FROM accounts a
-                LEFT JOIN account_data_owners s ON s.account_id=a.id WHERE a.id=?''', (owner,))
-            if identity is None:
+            if self.working:
+                from .workspace import WORKING_FORMAT
+
+                marker = await one(db, 'SELECT version FROM account_data_working_format')
+                identity = await one(db, 'SELECT NULL AS native_owner FROM accounts WHERE id=?', (owner,))
+                expected = WORKING_FORMAT
+            else:
+                marker = await one(db, 'SELECT version FROM account_data_test_format')
+                identity = await one(db, '''SELECT s.native_owner FROM accounts a
+                    LEFT JOIN account_data_owners s ON s.account_id=a.id WHERE a.id=?''', (owner,))
+                expected = SNAPSHOT_VERSION
+            if identity is None or marker != {'version': expected}:
                 raise APIError(503, 'account_data_unavailable')
             yield db, identity['native_owner']
 

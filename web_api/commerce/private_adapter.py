@@ -128,23 +128,17 @@ class StoredAsset:
     size: int
 
 
-class PrivatePostcardMedia:
-    def __init__(self, root, lifecycle, transport):
-        if type(transport) is not SyntheticS3 or transport.root != root / 'objects':
-            raise ValueError('Explicit isolated S3 TEST transport required')
+class AccountPostcardMedia:
+    def __init__(self, root, lifecycle, storage):
         self.cache = secure_directory(root / 'verified')
         self.lifecycle = lifecycle
-        config = SimpleNamespace(private_media_registry=root / 'registry.sqlite3', private_media_bucket=BUCKET,
-                                 storage_bucket=None, private_media_enabled=True,
-                                 private_media_principals=frozenset({PRINCIPAL}))
-        self.storage = PrivateMedia(config, client=transport, strict_content_type=True)
+        self.storage = storage
         self.downloads = asyncio.Semaphore(2)
         self.worker_read = asyncio.Semaphore(1)
 
     def clear_interrupted_buffers(self):
-        for parent, pattern in ((self.cache, 'asset-*'), (self.cache, 'result-*'),
-                                (self.storage.client.root, '.put-*')):
-            for path in parent.glob(pattern):
+        for prefix in ('asset-*', 'result-*'):
+            for path in self.cache.glob(prefix):
                 if path.is_dir() and not path.is_symlink():
                     shutil.rmtree(path)
 
@@ -225,3 +219,26 @@ class PrivatePostcardMedia:
             return await thread_call(digest_matches)
         except OSError:
             return False
+
+
+class PrivatePostcardMedia(AccountPostcardMedia):
+    def __init__(self, root, lifecycle, transport):
+        if type(transport) is not SyntheticS3 or transport.root != root / 'objects':
+            raise ValueError('Explicit isolated S3 TEST transport required')
+        config = SimpleNamespace(private_media_registry=root / 'registry.sqlite3', private_media_bucket=BUCKET,
+                                 storage_bucket=None, private_media_enabled=True,
+                                 private_media_principals=frozenset({PRINCIPAL}))
+        super().__init__(root, lifecycle, PrivateMedia(config, client=transport, strict_content_type=True))
+
+    def clear_interrupted_buffers(self):
+        super().clear_interrupted_buffers()
+        for path in self.storage.client.root.glob('.put-*'):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+
+
+class WorkingPostcardMedia(AccountPostcardMedia):
+    def __init__(self, root, lifecycle, config):
+        if not config.private_media_storage_verified or config.private_media_read_only:
+            raise ValueError('Working postcard storage has not been approved')
+        super().__init__(root, lifecycle, PrivateMedia(config, strict_content_type=True))

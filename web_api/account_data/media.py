@@ -45,16 +45,18 @@ def file_digest(path, expected):
         return digest
 
 
-class SyntheticMedia:
-    """Metadata comes from the private registry. Bytes come from TEST files only."""
-    def __init__(self, directory, registry, lifecycle):
+class LocalMedia:
+    """Metadata and bytes are read from the same owner-scoped private workspace."""
+
+    def __init__(self, directory, registry, lifecycle, *, bucket):
         if not directory.is_dir() or directory.is_symlink() or registry.parent != directory.parent:
-            raise ValueError('An isolated TEST media directory is required.')
+            raise ValueError('An isolated local media directory is required.')
         self.directory = directory.resolve()
+        self.bucket = bucket
         self.lifecycle = lifecycle
         # The detached storage client sentinel cannot perform any object operation.
         self.registry = PrivateMedia(SimpleNamespace(private_media_registry=registry,
-                                                     private_media_bucket='TEST-private',
+                                                     private_media_bucket=bucket,
                                                      storage_bucket=None), client=object())
 
     def _asset(self, owner, order, work):
@@ -88,6 +90,20 @@ class SyntheticMedia:
             return await asyncio.to_thread(self._asset, owner, entry['order_id'], entry)
         except (OSError, PrivacyAccessDenied, MediaError):
             raise APIError(409, 'material_unavailable') from None
+
+
+class SyntheticMedia(LocalMedia):
+    def __init__(self, directory, registry, lifecycle):
+        super().__init__(directory, registry, lifecycle, bucket='TEST-private')
+
+
+class WorkingMedia(LocalMedia):
+    def __init__(self, directory, registry, lifecycle):
+        from .working_retention import WorkingMediaAccess
+
+        if type(lifecycle) is not WorkingMediaAccess:
+            raise ValueError('Working media needs the existing lifecycle authority')
+        super().__init__(directory, registry, lifecycle, bucket='web-local')
 
 
 def bounds(size, headers):

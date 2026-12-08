@@ -403,3 +403,77 @@ async def test_kling_keeps_source_private_and_polls_saved_task(tmp_path):
         assert await adapter.poll(row, 1, task) == content
         assert submitted.call_count == 1 and downloaded.call_count == 1
         assert 'X-API-Key' not in downloaded.calls[0].request.headers
+
+
+async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, link_env, monkeypatch):
+    from dataclasses import replace
+    import httpx
+    import os
+
+    from accounts.storage import connect
+    from config import Config
+    from entitlements.image_ipc import ImageClient
+    from web_payment_checkout import WebCheckoutStore
+    from payment_receipts.split import Endpoint
+    from payment_receipts.guard import install_target_guard
+    from test_max_link_api import ORIGIN, logged
+    from web_api.commerce.max_photos import MaxPhotoFulfillment
+    from web_api.commerce.working import WorkingCommerce, WorkingProfile
+
+    consent = tmp_path / 'working'
+    consent.mkdir(mode=0o700)
+    settings = replace(approved_env(consent), database=link_env.path,
+        working_commerce=True, web_commerce_enabled=True, web_account_data_enabled=True,
+        web_postcard_upload_enabled=True, web_postcard_ai_enabled=True, web_postcard_private_media_enabled=True,
+        web_prodamus_enabled=True, payment_receipt_enforcement=True)
+    privacy = WorkingWebPrivacy(WorkingPrivacyRepository(settings.web_privacy_registry))
+    await WebCheckoutStore(settings.database, hostname='fixture.payform.ru').install()
+    async with connect(settings.database, 5) as db:
+        await db.execute('CREATE TABLE live_payment_scope(identity TEXT PRIMARY KEY)')
+        await db.execute("INSERT INTO live_payment_scope VALUES('synthetic-authority')")
+        await install_target_guard(db, 'synthetic-authority', 'web', '/unused-signing-key', 'ed25519:fixture')
+        await db.execute('CREATE TABLE image_rights_cutover(cohort TEXT PRIMARY KEY)')
+        await db.execute("INSERT INTO image_rights_cutover VALUES('synthetic')")
+        await db.commit()
+    workspace = tmp_path / 'commerce'
+    workspace.mkdir(mode=0o700)
+    from media_lifecycle_runtime import STATE, ensure_configured
+
+    monkeypatch.setenv(STATE, str(tmp_path / 'retention.sqlite3'))
+    ensure_configured()
+    config = Config('local-test', tmp_path/'unused', image_api_key='wire-test', image_model='gpt-image-1',
+                    private_media_registry=workspace/'provider-media.sqlite3', private_media_bucket='fixture-private',
+                    private_media_access_key_id='offline-test', private_media_secret_access_key='offline-test',
+                    private_media_storage_verified=True, private_media_enabled=True, ttapi_key='wire-test')
+    profile = WorkingProfile(workspace, config, ('audio.example.test',),
+        Endpoint(tmp_path/'links', os.getuid()), 'fixture.payform.ru', False)
+    finance = ImageClient(Endpoint(tmp_path/'rights', os.getuid()))
+    working = WorkingCommerce(settings, privacy, finance, profile, approved_emails={'alice@example.test'},
+                              clock=link_env.clock)
+    from web_api.closed_runtime import ClosedSender
+
+    app = create_app(settings, sender=ClosedSender(working.approved_emails, link_env.sender),
+                     clock=link_env.clock, privacy_backend=privacy, account_data_backend=working.data, commerce_backend=working, editor_backend=working.worker)
+    assert type(working.postcards.editor_provider) is MaxImageProvider
+    assert type(working.service_orders.provider) is MaxSongProvider
+    assert type(working.fulfillment.provider.photos) is MaxPhotoFulfillment
+
+    with pytest.raises(ValueError):
+        WorkingCommerce(settings, privacy, finance, replace(profile, issue_links=True),
+                        approved_emails={'alice@example.test'})
+
+    def no_workers():
+        pytest.fail('Working workers must stay stopped while provider approval is absent')
+
+    monkeypatch.setattr(working.worker, 'running', no_workers)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=('203.0.113.1', 17))
+        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN) as browser:
+            assert (await browser.get('/api/v1/commerce/packages')).status_code == 401
+            await logged(browser, link_env)
+            offers = (await browser.get('/api/v1/commerce/packages')).json()
+            assert offers['mode'] == 'working' and offers['editor_enabled'] and not offers['sales_open']
+            assert (await browser.get('/api/v1/account/orders')).json() == {'items': [], 'next_cursor': None}
+            assert (await browser.get('/api/v1/commerce/postcards')).status_code == 404
+            monkeypatch.setattr(working, 'approved_emails', frozenset({'someone-else@example.test'}))
+            assert (await browser.get('/api/v1/commerce/packages')).status_code == 401

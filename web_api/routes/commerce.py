@@ -19,6 +19,7 @@ from web_api.security import APIError
 
 router = APIRouter(prefix='/api/v1/commerce', tags=['TEST Web commerce'])
 generation = APIRouter(prefix='/api/v1/commerce/postcards', tags=['TEST Web postcards'])
+trials = APIRouter(prefix='/api/v1/commerce/postcards', tags=['Image rights'])
 PackageCode = Literal['one', 'three', 'five', 'fifteen']
 Theme = Literal['winter', 'lights']
 Photo = Literal['snow', 'paper']
@@ -35,11 +36,12 @@ class Package(StrictSchema):
 
 class Catalogue(StrictSchema):
     items: list[Package]
-    mode: Literal['TEST'] = 'TEST'
+    mode: Literal['TEST', 'working'] = 'TEST'
     terms_accepted: bool
     sales_open: bool
     generation_enabled: bool
     editor_enabled: bool
+    can_report: bool = False
 
 
 class CheckoutRequest(StrictSchema):
@@ -139,7 +141,9 @@ async def packages(request: Request):
     return {'items': [asdict(item) for item in image_offers(int(backend.payment.web.clock())).values()],
             'terms_accepted': await backend.consent.terms(authenticated),
             'sales_open': backend.payment.web.issue_enabled,
-            'generation_enabled': request.app.state.settings.web_postcard_generation_enabled,
+            'mode': 'working' if request.app.state.settings.working_commerce else 'TEST',
+            'can_report': authenticated in request.app.state.settings.admin_accounts,
+            'generation_enabled': request.app.state.settings.web_postcard_generation_enabled or request.app.state.settings.working_commerce,
             'editor_enabled': request.app.state.settings.web_postcard_upload_enabled}
 
 
@@ -186,7 +190,7 @@ async def options(request: Request):
             'available': await backend.finance.get_available(authenticated, 'image_credit', 'postcard')}
 
 
-@generation.post('/trial', response_model=OKResponse)
+@trials.post('/trial', response_model=OKResponse)
 async def trial(request: Request, body: EmptyRequest):
     authenticated = await owner(request, change=True)
     await request.app.state.commerce.trial(authenticated)

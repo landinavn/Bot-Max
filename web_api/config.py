@@ -25,6 +25,7 @@ class APISettings:
     web_privacy_enabled: bool = False
     web_account_data_enabled: bool = False
     web_commerce_enabled: bool = False
+    working_commerce: bool = False
     web_postcard_generation_enabled: bool = False
     web_postcard_upload_enabled: bool = False
     web_postcard_provider_mock: bool = False
@@ -87,21 +88,32 @@ class APISettings:
         if (type(self.web_postcard_provider_mock) is not bool
                 or self.web_postcard_provider_mock and not self.web_postcard_upload_enabled):
             raise ValueError('Postcard provider rehearsal requires the loopback TEST editor')
-        if (self.web_postcard_ai_enabled is not False or self.web_postcard_private_media_enabled is not False):
-            raise ValueError('Live Web postcard adapters are gated for a separate release')
+        if type(self.working_commerce) is not bool:
+            raise ValueError('Invalid working commerce flag')
         if type(self.web_prodamus_enabled) is not bool or type(self.payment_receipt_enforcement) is not bool:
             raise ValueError('Invalid payment feature flags')
-        if (self.web_prodamus_enabled or self.payment_receipt_enforcement) and (
-                self.environment != 'test' or any(urlsplit(origin).hostname not in ('127.0.0.1','::1') for origin in self.origins)):
-            raise ValueError('Payment rehearsal requires loopback TEST')
-        if self.web_prodamus_enabled and not all((self.payment_receipt_enforcement, self.web_commerce_enabled,
-                                                  self.web_account_data_enabled, self.web_privacy_enabled)):
-            raise ValueError('Web Prodamus requires the common receipt TEST authority')
-        if self.web_postcard_upload_enabled and (
-                self.environment != 'test' or not all((self.web_commerce_enabled, self.web_postcard_generation_enabled,
-                                                       self.web_privacy_enabled, self.web_account_data_enabled))
-                or any(urlsplit(origin).hostname not in ('127.0.0.1', '::1') for origin in self.origins)):
-            raise ValueError('Postcard upload requires the complete loopback TEST scenario')
+        if self.working_commerce:
+            if (self.environment != 'production' or self.web_postcard_provider_mock
+                    or not all((self.web_privacy_enabled, self.web_privacy_registry, self.web_account_data_enabled,
+                                self.web_commerce_enabled, self.web_postcard_upload_enabled, self.web_postcard_ai_enabled,
+                                self.web_postcard_private_media_enabled, self.web_prodamus_enabled,
+                                self.payment_receipt_enforcement))
+                    or self.web_postcard_generation_enabled):
+                raise ValueError('Working Web requires the private editor and the split payment profile')
+        else:
+            if self.web_postcard_ai_enabled is not False or self.web_postcard_private_media_enabled is not False:
+                raise ValueError('Live Web postcard adapters require the working commerce profile')
+            if (self.web_prodamus_enabled or self.payment_receipt_enforcement) and (
+                    self.environment != 'test' or any(urlsplit(origin).hostname not in ('127.0.0.1','::1') for origin in self.origins)):
+                raise ValueError('Payment rehearsal requires loopback TEST')
+            if self.web_prodamus_enabled and not all((self.payment_receipt_enforcement, self.web_commerce_enabled,
+                                                      self.web_account_data_enabled, self.web_privacy_enabled)):
+                raise ValueError('Web Prodamus requires the common receipt TEST authority')
+            if self.web_postcard_upload_enabled and (
+                    self.environment != 'test' or not all((self.web_commerce_enabled, self.web_postcard_generation_enabled,
+                                                           self.web_privacy_enabled, self.web_account_data_enabled))
+                    or any(urlsplit(origin).hostname not in ('127.0.0.1', '::1') for origin in self.origins)):
+                raise ValueError('Postcard upload requires the complete loopback TEST scenario')
         if self.max_linking_enabled:
             from account_linking.settings import LinkingSettings
             LinkingSettings(secret=self.linking_secret)
@@ -156,6 +168,9 @@ class APISettings:
             web_privacy_registry=Path(os.environ['WEB_PRIVACY_REGISTRY']) if os.getenv('WEB_PRIVACY_REGISTRY') else None,
             web_account_data_enabled=os.getenv('WEB_ACCOUNT_DATA_ENABLED', 'false') == 'true',
             web_commerce_enabled=os.getenv('WEB_COMMERCE_ENABLED', 'false') == 'true',
+            working_commerce=os.getenv('WEB_WORKING_COMMERCE', 'false') == 'true',
+            admin_accounts=tuple(filter(None, os.getenv('WEB_COMMERCE_ADMINS', '').split(','))),
+            fulfillment_operators=tuple(filter(None, os.getenv('WEB_FULFILLMENT_OPERATORS', '').split(','))),
             web_postcard_generation_enabled=os.getenv('WEB_POSTCARD_GENERATION_ENABLED', 'false') == 'true',
             web_postcard_upload_enabled=os.getenv('WEB_POSTCARD_UPLOAD_ENABLED', 'false') == 'true',
             web_postcard_ai_enabled=os.getenv('WEB_POSTCARD_AI_ENABLED', 'false') == 'true',

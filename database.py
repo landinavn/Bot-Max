@@ -51,7 +51,7 @@ AD_SOURCE_LABELS = {
 }
 
 
-async def prepare_bot_storage():
+async def prepare_bot_storage(*, initialize=None):
     """Use a provisioned split target without applying legacy startup migrations."""
     from accounts.storage import connect
     from entitlements.image_cutover import source_marker
@@ -75,7 +75,7 @@ async def prepare_bot_storage():
                 return True
     elif authority is not None:
         raise ValueError('Split MAX runtime requires an existing payment database')
-    await init_db()
+    await (init_db if initialize is None else initialize)()
     return False
 
 

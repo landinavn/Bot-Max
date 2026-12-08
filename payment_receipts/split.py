@@ -112,17 +112,17 @@ def _peer(stream):
     return struct.unpack('=iII', ucred)[1]
 
 
-def _wire(payload):
+def _wire(payload, *, limit=LIMIT):
     data = json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
-    if len(data) >= LIMIT:
+    if len(data) >= limit:
         raise ValueError('Payment request is too large')
     return data
 
 
-async def request(endpoint, payload, *, timeout=TIMEOUT):
+async def request(endpoint, payload, *, timeout=TIMEOUT, reply_limit=LIMIT):
     try:
         async with asyncio.timeout(timeout):
-            reader, writer = await asyncio.open_unix_connection(endpoint.path, limit=LIMIT)
+            reader, writer = await asyncio.open_unix_connection(endpoint.path, limit=reply_limit)
             try:
                 if _peer(writer) != endpoint.uid:
                     raise RegistryUnavailable('Unexpected payment service identity')
@@ -142,7 +142,7 @@ async def request(endpoint, payload, *, timeout=TIMEOUT):
     raise RegistryUnavailable('Split payment operation incomplete')
 
 
-async def listen(path, allowed_uid, action, *, timeout=TIMEOUT):
+async def listen(path, allowed_uid, action, *, timeout=TIMEOUT, reply_limit=LIMIT):
     async def handle(reader, writer):
         try:
             if _peer(writer) != allowed_uid:
@@ -157,7 +157,7 @@ async def listen(path, allowed_uid, action, *, timeout=TIMEOUT):
                     reply = {'error': 'refused'}
                 except (AccountStorageError, AccountStoreBusy, RegistryUnavailable, OSError, aiosqlite.Error):
                     reply = {'error': 'unavailable'}
-                writer.write(_wire(reply))
+                writer.write(_wire(reply, limit=reply_limit))
                 await writer.drain()
         except (OSError, TimeoutError):
             pass

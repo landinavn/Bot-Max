@@ -12,7 +12,7 @@ from maxapi.context.isolation import SimpleEventIsolation
 from config import Config
 import commercial_recovery as recovery
 from max_client import MaxAPIConnector, create_max_bot
-from database import prepare_bot_storage
+from database import init_db, prepare_bot_storage
 from emergency_hold import EmergencyHoldMiddleware, held
 from service_recovery import ServiceRecoveryMiddleware, enabled as selective_recovery
 from handlers import create_router
@@ -51,7 +51,7 @@ async def main() -> None:
         logger.event('preflight_failed', level=logging.ERROR, product='max', error=error)
     emergency_hold = held()
     pause_workers = emergency_hold or selective_recovery()
-    split_payment = await prepare_bot_storage()
+    split_payment = await prepare_bot_storage(initialize=init_db)
     from media_lifecycle_runtime import LifecycleFenceMiddleware, ensure_configured
 
     ensure_configured()

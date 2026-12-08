@@ -25,6 +25,7 @@ chmod 0644 "$tmp/owners.htpasswd"
 sed 's@/etc/nginx/botmax-web-closed/@/rehearsal/@g' "$root/ops/web-commercial/nginx-headers.inc" > "$tmp/headers.inc"
 sed -e 's@/etc/nginx/botmax-web-closed/@/rehearsal/@g' -e 's@/srv/botmax-web-closed/current/@/closed-account-build/current/@g' \
     "$root/ops/web-commercial/nginx-account.inc" > "$tmp/account.inc"
+sed 's@/etc/nginx/botmax-web-closed/@/rehearsal/@g'     "$root/ops/web-commercial/nginx-commerce.inc" > "$tmp/commerce.inc"
 cat > "$tmp/nginx.conf" <<'NGINX'
 pid /tmp/closed-nginx.pid;
 error_log stderr error;
@@ -36,6 +37,14 @@ http {
         listen 127.0.0.1:8080;
         server_name app.wish-bot.ru;
         include /rehearsal/account.inc;
+        location = /prodamus/webhook { return 200 webhook-fixture; }
+        location / { return 404; }
+    }
+    server {
+        listen 127.0.0.1:8081;
+        server_name app.wish-bot.ru;
+        include /rehearsal/account.inc;
+        include /rehearsal/commerce.inc;
         location = /prodamus/webhook { return 200 webhook-fixture; }
         location / { return 404; }
     }
@@ -72,6 +81,14 @@ check statistics_proxy 200 "$(status --header "$authorization" "$endpoint/api/v1
 check owner_access 200 "$(status --header "$authorization" "$endpoint/account")"
 check proxy_boundary 'app.wish-bot.ru|' "$(curl --noproxy '*' -fsS --header "$authorization" "$endpoint/api/v1/me")"
 check sales_closed 404 "$(status --header "$authorization" "$endpoint/api/v1/commerce/offers")"
+working=http://127.0.0.1:8081
+check working_customer_private 401 "$(status "$working/account/orders")"
+check working_customer_route 200 "$(status --header "$authorization" "$working/account/orders")"
+check working_api_private 401 "$(status "$working/api/v1/commerce/packages")"
+check working_api_proxy 'app.wish-bot.ru|' "$(curl --noproxy '*' -fsS --header "$authorization" "$working/api/v1/commerce/packages")"
+check working_admin_private 401 "$(status "$working/api/v1/admin/commerce.csv")"
+check working_admin_proxy 'app.wish-bot.ru|' "$(curl --noproxy '*' -fsS --header "$authorization" "$working/api/v1/admin/commerce.csv")"
+check working_webhook 'webhook-fixture' "$(curl --noproxy '*' -fsS "$working/prodamus/webhook")"
 check module_fixtures_hidden 404 "$(status --header "$authorization" "$endpoint/__account-test/inbox")"
 check unchanged_webhook 'webhook-fixture' "$(curl --noproxy '*' -fsS "$endpoint/prodamus/webhook")"
 asset=$(find /closed-account-build/current/assets -name '*.js' | head -1)

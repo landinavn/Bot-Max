@@ -13,7 +13,7 @@ import { MediaServices } from "./fulfillment.tsx";
 import type { FulfillmentOrder } from "./fulfillment.tsx";
 
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
-type Catalogue = { items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean };
+type Catalogue = { mode?: "TEST" | "working"; items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean };
 type Checkout = PaymentLink & { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null;
   draft_id: string | null; draft_product: "postcard" | "vision_board" | null };
 type Draft = {
@@ -166,13 +166,14 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     setOptions(data);
   }
 
+  const working = catalogue?.mode === "working";
   if (!loaded) return error
     ? <div className="account-stack"><p role="alert" className="account-error">{error}</p>
         <button className="button secondary" onClick={() => run("Загружаем…", load)}>Повторить загрузку</button></div>
-    : <p role="status">Загружаем тестовую витрину…</p>;
+    : <p role="status">Загружаем услуги…</p>;
 
   return <div className="account-stack">
-    <Notice><strong>TEST</strong> · Оплата, фото и генерация моделируются локально.</Notice>
+    {!working && <Notice><strong>TEST</strong> · Оплата, фото и генерация моделируются локально.</Notice>}
     <div className="account-actions">
       <button className={step === "shop" ? "button" : "button secondary"}
         disabled={!!busy} onClick={() => setStep("shop")}>Пакеты</button>
@@ -198,38 +199,39 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
           <strong>{price(offer.amount_kopecks)}</strong>
         </label>)}
       </div>
-      <p>Пакет начисляет общие права на изображения. В тестовом редакторе можно создать новогоднюю открытку или карту желаний.</p>
+      <p>Пакет содержит генерации для открыток и карт желаний.</p>
       {!catalogue.terms_accepted && <>
         {!terms ? <button className="button secondary" disabled={!!busy} onClick={() => run("Загружаем условия…", async () => {
           const doc = (await api.documents()).documents.find(item => item.permission === "terms_acceptance");
           if (!doc) throw new ApiError("document_changed");
           setTerms(await api.document(doc.id));
-        })}>Открыть условия TEST</button> : <div className="account-confirm account-stack">
-          <strong>Условия TEST · {terms.version}</strong>
+        })}>{working ? "Открыть условия" : "Открыть условия TEST"}</button> : <div className="account-confirm account-stack">
+          <strong>{working ? "Условия покупки" : "Условия TEST"} · {terms.version}</strong>
           <p>{terms.text}</p>
           <button className="button secondary" disabled={!!busy} onClick={() => run("Сохраняем решение…", async () => {
             const challenge = await api.challenge("terms_acceptance", "accept", terms);
             await api.decision(challenge.challenge, "accept");
             setCatalogue(await api.commerceGet<Catalogue>("/packages"));
-          })}>Принять условия тестовой покупки</button>
+          })}>{working ? "Принять условия покупки" : "Принять условия тестовой покупки"}</button>
         </div>}
       </>}
       {!catalogue.sales_open && <p>Оформление новых заказов приостановлено. Статус ранее созданных заказов доступен.</p>}
-      <button className="button" disabled={!!busy || !catalogue.terms_accepted || !catalogue.sales_open} onClick={() => run("Создаём тестовый заказ…", async () => {
+      <button className="button" disabled={!!busy || !catalogue.terms_accepted || !catalogue.sales_open} onClick={() => run(working ? "Создаём заказ…" : "Создаём тестовый заказ…", async () => {
         setCheckout(await api.commercePost<Checkout>("/checkout", { package: packageCode, idempotency_key: key.current }));
         setReturned(false);
         key.current = crypto.randomUUID();
         setStep("simulator");
-      })}>Оформить TEST</button>
+      })}>{working ? "К оплате" : "Оформить TEST"}</button>
       {checkout && <button className="text-link" disabled={!!busy} onClick={() => setStep("simulator")}>
-        Открыть последний тестовый заказ
+        {working ? "Открыть последний заказ" : "Открыть последний тестовый заказ"}
       </button>}
     </section>}
     {step === "simulator" && checkout && <section className="account-card account-stack">
       <h2>{checkout.payment_flow === "prodamus" ? "Оплата пакета" : "Тестовая оплата"}</h2>
       <p>{checkout.package.credits} ген. · <strong>{price(checkout.package.amount_kopecks)}</strong></p>
       <div><Status>{checkout.payment_flow === "prodamus" && checkout.state === "paid"
-        ? "Оплата подтверждена" : checkoutStates[checkout.state]}</Status></div>
+        ? "Оплата подтверждена" : checkout.payment_flow === "prodamus" && checkout.state === "expired"
+          ? "Срок оплаты истёк" : checkoutStates[checkout.state]}</Status></div>
       {returned && <p>Статус проверяется по уведомлению об оплате. Возврат с формы сам по себе права не начисляет.</p>}
       {checkout.state === "link_unknown" && <p>Ссылка требует сверки. Проверьте статус позже.</p>}
       <ProdamusLink checkout={checkout} />
@@ -249,13 +251,13 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
           await refreshOptions(); setStep("studio");
         })}>Перейти к созданию</button>}
     </section>}
-    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate}
+    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate} working={working}
       initialDraft={returnedImage?.id ?? (returned ? checkout?.draft_id ?? undefined : undefined)}
       initialProduct={returnedImage?.product ?? (returned ? checkout?.draft_product ?? undefined : undefined)} />}
     {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}
       refreshOptions={refreshOptions} navigate={navigate} />}
-    {step === "services" && catalogue?.editor_enabled && <ServiceStudio api={api} initial={returnedService} />}
-    {step === "fulfillment" && catalogue?.editor_enabled && <MediaServices api={api} initial={returnedFulfillment} />}
+    {step === "services" && catalogue?.editor_enabled && <ServiceStudio api={api} initial={returnedService} working={working} />}
+    {step === "fulfillment" && catalogue?.editor_enabled && <MediaServices api={api} initial={returnedFulfillment} working={working} />}
   </div>;
 }
 

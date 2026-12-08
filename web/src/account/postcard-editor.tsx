@@ -68,8 +68,8 @@ function message(error: unknown) {
     ? photoErrors[error.code] : errorMessage(error);
 }
 
-export function PostcardEditor({ api, navigate, initialDraft, initialProduct }: {
-  api: AccountApi; navigate: Navigate; initialDraft?: string; initialProduct?: Product;
+export function PostcardEditor({ api, navigate, initialDraft, initialProduct, working = false }: {
+  api: AccountApi; navigate: Navigate; initialDraft?: string; initialProduct?: Product; working?: boolean;
 }) {
   const [data, setData] = useState<Options>();
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -138,7 +138,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct }: 
       </select>
     </label>
     {data && <p>Доступные генерации: <strong>{data.available}</strong></p>}
-    <Notice>TEST · Используйте синтетическое изображение и текст без личных данных.</Notice>
+    {!working && <Notice>TEST · Используйте синтетическое изображение и текст без личных данных.</Notice>}
     {error && <p role="alert" className="account-error">{error}</p>}
     {busy && <p role="status">{busy}</p>}
     {!data && (error ? <button className="button secondary" disabled={!!busy}
@@ -176,7 +176,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct }: 
           <DataQuery load={loadWork}>{work => <WorkList api={api} works={[work]} />}</DataQuery>
           <a className="text-link" href="/account/works" onClick={navigate("/account/works")}>Открыть «Мои работы»</a>
           {draft.product === "postcard" && <a className="text-link"
-            href={"/account?test=postcard&service=musical_upsell&work=" + encodeURIComponent(draft.work_id)}>
+            href={(working ? "/account?" : "/account?test=postcard&") + "service=musical_upsell&work=" + encodeURIComponent(draft.work_id)}>
             Добавить персональную песню
           </a>}
         </>}

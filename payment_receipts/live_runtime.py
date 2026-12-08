@@ -16,7 +16,7 @@ from webhook import create_webhook_app
 
 from .ed25519 import sign, verify
 from .live import LiveSettlement
-from .live_links import LINK_TIMEOUT, link_action
+from .live_links import LINK_REPORT_LIMIT, LINK_TIMEOUT, link_action
 from .registry import RegistryUnavailable, verify_private_file
 from .split import listen, load_profile, signer_action, wait_for_stop, writer_action
 from .witness import IndependentWitness
@@ -125,7 +125,8 @@ async def run(args):
             if (not path or not path.is_absolute() or path != path.resolve()
                     or path in {profile.signer.path, profile.max.endpoint.path, profile.web.endpoint.path}):
                 raise ValueError('Use a distinct absolute Web link socket')
-            action = link_action(scope, issue_enabled=args.issue_links)
+            report_accounts = tuple(filter(None, os.getenv('WEB_COMMERCE_REPORT_ACCOUNTS', '').split(',')))
+            action = link_action(scope, issue_enabled=args.issue_links, report_accounts=report_accounts)
         else:
             if not args.private_key:
                 raise ValueError('Signer requires its private Ed25519 key')
@@ -137,7 +138,7 @@ async def run(args):
 
     if args.role == 'links':
         path, allowed_uid = args.link_socket, profile.web.endpoint.uid
-        server = await listen(path, allowed_uid, action, timeout=LINK_TIMEOUT)
+        server = await listen(path, allowed_uid, action, timeout=LINK_TIMEOUT, reply_limit=LINK_REPORT_LIMIT)
     else:
         path = endpoint.path
         server = await listen(path, profile.controller_uid, action)

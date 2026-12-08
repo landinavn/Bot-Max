@@ -102,7 +102,7 @@ def save_private(media, identifier, owner, order, operation, data, now, *, retry
     finally:
         os.close(fd)
     with registry_connection(media.registry.path, write=True) as db:
-        expected = (identifier, 'TEST-private', identifier, 'account', owner, order,
+        expected = (identifier, media.bucket, identifier, 'account', owner, order,
                     operation, digest, len(data), mime, 'ready')
         current = db.execute('SELECT * FROM media_objects WHERE id=?', (identifier,)).fetchone()
         if current is None:

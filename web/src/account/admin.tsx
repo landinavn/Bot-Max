@@ -25,6 +25,7 @@ type Report = {
   max_orders: { product: string; stage: string; count: number }[];
   open_payment_reviews: { source: string; count: number }[];
   web_refunds: { pending: number; confirmed: number; amount_kopecks: number } | null;
+  image_refunds?: { channel: string; pending: number; confirmed: number; amount_kopecks: number }[] | null;
   max_studio_costs: { jobs: number; reconciled: number; usd_micros: number | null } | null;
   media_lifecycle?: { files: number; deleted: number; manual_holds: number; errors: number; confirmed_freed_bytes: number;
     scheduler: { observed: number; mode: string; eligible: number; unsupported: number; main_verified: number; private_verified: number } | null } | null;
@@ -89,6 +90,10 @@ export function AdminReport({ api }: { api: AccountApi }) {
       {data.web_refunds && <><h3>Возвраты Web</h3>
         <p>Подтверждено за период — {data.web_refunds.confirmed} на {money.format(data.web_refunds.amount_kopecks / 100)}.
           Ожидают сверки — {data.web_refunds.pending}.</p></>}
+      {!!data.image_refunds?.length && <><h3>Возвраты пакетов изображений</h3>
+        {data.image_refunds.map(row => <p key={row.channel}>{row.channel === "max" ? "MAX" : "Web"} ·
+          Подтверждено за период — {row.confirmed} на {money.format(row.amount_kopecks / 100)}.
+          Ожидают сверки — {row.pending}.</p>)}</>}
       {data.max_studio_costs && <><h3>Расходы Мультстудии MAX</h3>
         <p>Сверено заданий — {data.max_studio_costs.reconciled} из {data.max_studio_costs.jobs}.
           {data.max_studio_costs.usd_micros === null ? " Сумма пока не подтверждена." :

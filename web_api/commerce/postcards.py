@@ -259,6 +259,8 @@ class Postcards:
 
     async def _run(self, owner, identifier, recheck, *, allow_new, input_asset):
         row = await self.store.read('postcard', owner, identifier)
+        if self.store.working and not (row['editor'] and row['private_provider']):
+            raise APIError(409, 'material_unavailable')
         if row['state'] == 'ready':
             return row
         if row['reservation_id'] is None:

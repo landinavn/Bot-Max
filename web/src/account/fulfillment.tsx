@@ -188,7 +188,7 @@ function ChildFields({ title, children, onChange, family }: {
   </fieldset>;
 }
 
-export function MediaServices({ api, initial }: { api: AccountApi; initial?: FulfillmentOrder }) {
+export function MediaServices({ api, initial, working = false }: { api: AccountApi; initial?: FulfillmentOrder; working?: boolean }) {
   const [order, setOrder] = useState(initial);
   const [brief, setBrief] = useState<Brief>(emptyBrief);
   const [items, setItems] = useState<Confirmation[]>([]);
@@ -219,7 +219,7 @@ export function MediaServices({ api, initial }: { api: AccountApi; initial?: Ful
     setBrief({ ...emptyBrief(), children: draft.product === "ded_family" ? [newChild(),newChild()] :
       draft.product === "ded_single" ? [newChild()] : [] });
     setOrder(draft);
-    history.replaceState(null, "", "/account?test=postcard&fulfillment=" + encodeURIComponent(draft.id));
+    history.replaceState(null, "", (working ? "/account?fulfillment=" : "/account?test=postcard&fulfillment=") + encodeURIComponent(draft.id));
   }
   const editable = order?.stage === "draft" && !order.checkout && !order.submitted;
   const photosAllowed = order?.subject !== "none" && items.length > 0 && items.every(item => item.allowed);
@@ -296,7 +296,7 @@ export function MediaServices({ api, initial }: { api: AccountApi; initial?: Ful
           await api.commerceGet<FulfillmentOrder>(path)))}>Обновить статус</button>
         <button className="text-link" disabled={request.busy} onClick={() => {
           setOrder(undefined); setItems([]); setBrief(emptyBrief());
-          history.replaceState(null, "", "/account?test=postcard&fulfillment=new");
+          history.replaceState(null, "", working ? "/account?fulfillment=new" : "/account?test=postcard&fulfillment=new");
         }}>Новый заказ</button>
       </div>
     </>}

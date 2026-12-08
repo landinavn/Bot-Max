@@ -27,10 +27,7 @@ async def administrator(request):
     account = await current_account(request, query_keys={'start', 'end'})
     if account.id not in request.app.state.settings.admin_accounts:
         raise APIError(404, 'not_found')
-    scope = request.app.state.commerce.payment.scope
-    if scope is None:
-        raise APIError(503, 'payment_report_unavailable')
-    return scope, account.id
+    return request.app.state.commerce.payment, account.id
 
 
 @asynccontextmanager
@@ -48,6 +45,7 @@ async def snapshot(scope, start, end):
     max_orders = []
     max_studio_costs = None
     refunds = None
+    image_authority = getattr(scope, 'image_authority', None)
 
     def add(channel, product, owner, amount):
         entry = amounts[channel, product]
@@ -122,10 +120,12 @@ async def snapshot(scope, start, end):
                 WHERE cancelled=0 GROUP BY product,state ORDER BY product,state'''))
         if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_verified_refunds'"):
             refunds = (await rows(db, '''SELECT
-                COUNT(CASE WHEN state='held' THEN 1 END) AS pending,
-                COUNT(CASE WHEN state='confirmed' AND resolved>=? AND resolved<? THEN 1 END) AS confirmed,
-                COALESCE(SUM(CASE WHEN state='confirmed' AND resolved>=? AND resolved<? THEN amount END),0) AS amount_kopecks
-                FROM web_verified_refunds''', (start,end,start,end)))[0]
+                COUNT(CASE WHEN f.state='held' THEN 1 END) AS pending,
+                COUNT(CASE WHEN f.state='confirmed' AND f.resolved>=? AND f.resolved<? THEN 1 END) AS confirmed,
+                COALESCE(SUM(CASE WHEN f.state='confirmed' AND f.resolved>=? AND f.resolved<? THEN f.amount END),0) AS amount_kopecks
+                FROM web_verified_refunds f JOIN entitlement_grants g ON g.id=f.grant_id
+                WHERE (? OR g.kind!='image_credit')''', (start,end,start,end,image_authority is None)))[0]
+    image_refunds = await image_authority.refund_summary(start, end) if image_authority is not None else None
     combined = defaultdict(int)
     for channel, owners in buyers.items():
         for owner, number in owners.items():
@@ -137,7 +137,7 @@ async def snapshot(scope, start, end):
     return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
             'web_accounts': registered_web, 'linked': len(links), 'service_jobs': jobs,
             'max_orders': max_orders, 'open_payment_reviews': reviews, 'web_refunds':refunds,
-            'max_studio_costs':max_studio_costs,
+            'max_studio_costs':max_studio_costs, 'image_refunds':image_refunds,
             'totals': purchase_summary(combined, sum(revenue.values())),
             'channels': [dict(channel=channel, **purchase_summary(owners, revenue[channel]))
                          for channel, owners in sorted(buyers.items())],
@@ -166,20 +166,34 @@ def period(scope, start, end):
 Epoch = Annotated[int | None, Query(ge=0, le=4102444800)]
 
 
+async def report_for(payment, owner, start, end):
+    if payment.scope is not None:
+        return await snapshot(payment.scope, *period(payment.scope, start, end))
+    from payment_receipts.guard import PaymentAuthorizationError
+    from payment_receipts.registry import RegistryUnavailable
+
+    if (start is not None or end is not None) and (start is None or end is None or not 0 < end - start <= PERIODS):
+        raise APIError(422, 'invalid_report_period')
+    try:
+        return await payment.web.commercial_report(owner, start, end)
+    except (PaymentAuthorizationError, RegistryUnavailable):
+        raise APIError(503, 'payment_report_unavailable') from None
+
+
 @router.get('/commerce')
 async def overview(request: Request, start: Epoch = None, end: Epoch = None):
     from media_lifecycle_runtime import operator_summary
 
-    scope, account = await administrator(request)
-    report = await snapshot(scope, *period(scope, start, end))
+    payment, account = await administrator(request)
+    report = await report_for(payment, account, start, end)
     return {**report, 'media_lifecycle': await asyncio.to_thread(operator_summary),
             'can_fulfill': account in request.app.state.settings.fulfillment_operators}
 
 
 @router.get('/commerce.csv')
 async def export(request: Request, start: Epoch = None, end: Epoch = None):
-    scope, _ = await administrator(request)
-    report = await snapshot(scope, *period(scope, start, end))
+    payment, account = await administrator(request)
+    report = await report_for(payment, account, start, end)
     output = StringIO()
     writer = csv.DictWriter(output, fieldnames=('channel', 'product', 'sales', 'amount_kopecks', 'buyers'))
     writer.writeheader()

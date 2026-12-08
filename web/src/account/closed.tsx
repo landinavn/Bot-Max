@@ -7,6 +7,11 @@ import type { ArticleCatalog } from "./articles.tsx";
 import { Linking } from "./linking.tsx";
 import { Permissions } from "./permissions.tsx";
 import { PublicStatsPanel } from "./public-stats.tsx";
+import { Commerce } from "./commerce.tsx";
+import { Grants, OrdersPanel, WorksPanel } from "./panels.tsx";
+import { DataQuery } from "./query.tsx";
+import { AdminReport } from "./admin.tsx";
+import "./commerce.css";
 import "../styles.css";
 import "./account.css";
 
@@ -16,6 +21,11 @@ function Cabinet() {
   const [articleCatalog, setArticleCatalog] = useState<ArticleCatalog>();
   const [linked, setLinked] = useState<boolean>();
   const [imageBalance, setImageBalance] = useState<number | null>();
+  const [working, setWorking] = useState(false);
+  const [operator, setOperator] = useState(false);
+  const accountMode = location.pathname;
+  const navigate = () => () => {};
+
   const [email, setEmail] = useState("");
   const [challenge, setChallenge] = useState<EmailChallenge>();
   const [code, setCode] = useState("");
@@ -26,6 +36,8 @@ function Cabinet() {
     setArticleCatalog(undefined);
     setLinked(undefined);
     setImageBalance(undefined);
+    setWorking(false);
+    setOperator(false);
     setChallenge(undefined);
     setCode("");
   }
@@ -72,6 +84,18 @@ function Cabinet() {
     return () => { present = false; };
   }, [api, session, linked]);
 
+  useEffect(() => {
+    if (!session) return;
+    let present = true;
+    api.commerceGet<{ mode: string; can_report: boolean }>("/packages").then(result => {
+      if (present) {
+        setWorking(result.mode === "working");
+        setOperator(result.can_report);
+      }
+    }).catch(() => { if (present) { setWorking(false); setOperator(false); } });
+    return () => { present = false; };
+  }, [api, session]);
+
   async function perform(action: () => Promise<void>) {
     if (busy) return;
     setError("");
@@ -97,8 +121,23 @@ function Cabinet() {
           <p>{imageBalance === null ? "Баланс временно недоступен." :
             `Доступно для открыток и карт желаний — ${imageBalance}.`}</p>
         </section>}
+        {working && <>
+          <nav className="account-actions" aria-label="Разделы кабинета">
+            <a className="text-link" href="/account">Услуги</a>
+            <a className="text-link" href="/account/orders">Заказы</a>
+            <a className="text-link" href="/account/works">Мои работы</a>
+            <a className="text-link" href="/account/balance">Баланс и права</a>
+            {operator && <a className="text-link" href="/account/admin">Продажи и заказы</a>}
+          </nav>
+          {accountMode === "/account/admin" && operator ? <AdminReport api={api} />
+            : accountMode === "/account/orders" ? <OrdersPanel api={api} working />
+            : accountMode === "/account/works" ? <WorksPanel api={api} />
+            : accountMode === "/account/balance" ? <DataQuery load={api.entitlements}>{entitlements =>
+              <Grants entitlements={entitlements} />}</DataQuery>
+            : <Commerce api={api} navigate={navigate} />}
+        </>}
         {articleCatalog && <ArticleEditor api={api} initial={articleCatalog} />}
-        <PublicStatsPanel api={api} key={session.id} />
+        {accountMode !== "/account/admin" && <PublicStatsPanel api={api} key={session.id} />}
         <Permissions api={api} />
         {linked !== undefined && <Linking api={api} linked={linked} refreshIdentity={refreshIdentity} />}
       </>

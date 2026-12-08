@@ -24,11 +24,9 @@ PRODUCTS = {
 }
 
 
-class SyntheticAccountData:
-    def __init__(self, path, secret, media):
-        if path.name != 'accounts.sqlite3' or type(media) is not SyntheticMedia:
-            raise ValueError('Explicit TEST account data sources are required.')
-        self.snapshot = Snapshot(path, secret)
+class AccountData:
+    def __init__(self, path, secret, media, *, working):
+        self.snapshot = Snapshot(path, secret, working=working)
         self.media = media
         self.private_postcards = None
         self.payment = None
@@ -283,7 +281,7 @@ class SyntheticAccountData:
                                    max_reference=None, shared_images=available)
         # The mirror still verifies the actual MAX identity and original native schema.
         # Bind the explicit policy to the committed linking operation, not merely an identity row.
-        allowed = await one(db, """
+        allowed = None if self.snapshot.working else await one(db, """
             SELECT p.max_user_id FROM account_data_max_policy p
             JOIN account_identities i ON i.account_id=p.account_id AND i.provider='max'
               AND i.provider_subject=CAST(p.max_user_id AS TEXT) AND i.verified_at IS NOT NULL
@@ -331,3 +329,19 @@ class SyntheticAccountData:
             rights = await self._entitlements(db, owner)
         return Overview(orders=order_views, works=[await self._work(owner, item, proof) for item, proof in owned],
                         entitlements=rights)
+
+
+class SyntheticAccountData(AccountData):
+    def __init__(self, path, secret, media):
+        if path.name != 'accounts.sqlite3' or type(media) is not SyntheticMedia:
+            raise ValueError('Explicit TEST account data sources are required.')
+        super().__init__(path, secret, media, working=False)
+
+
+class WorkingAccountData(AccountData):
+    def __init__(self, path, secret, media):
+        from .media import WorkingMedia
+
+        if type(media) is not WorkingMedia:
+            raise ValueError('Working media authority required')
+        super().__init__(path, secret, media, working=True)

@@ -373,6 +373,15 @@ class ImageAuthority:
                 WHERE r.id=? AND r.member=? AND r.state='committed' AND l.bucket='trial'""",
                 (identifier, actor)) is not None
 
+    async def refund_summary(self, start, end):
+        async with connect(self.path, 10, readonly=True) as db:
+            return await rows(db, """SELECT p.channel,
+                COUNT(CASE WHEN f.state='held' THEN 1 END) AS pending,
+                COUNT(CASE WHEN f.state='confirmed' AND f.resolved>=? AND f.resolved<? THEN 1 END) AS confirmed,
+                COALESCE(SUM(CASE WHEN f.state='confirmed' AND f.resolved>=? AND f.resolved<? THEN f.amount END),0) AS amount_kopecks
+                FROM image_refunds f JOIN image_purchases p ON p.id=f.purchase
+                GROUP BY p.channel ORDER BY p.channel""", (start, end, start, end))
+
     async def open_operations(self):
         async with connect(self.path, 10, readonly=True) as db:
             await db.execute('BEGIN')

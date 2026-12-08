@@ -3,6 +3,13 @@ from auth.errors import InvalidSession
 from .security import APIError, csrf_check, origin_check
 
 
+async def checked_account(request, token):
+    account = await service(request).get_current_account(token)
+    if request.app.state.settings.working_commerce and not await request.app.state.commerce.allows_account(account.id):
+        raise InvalidSession()
+    return account
+
+
 def service(request: Request):
     return request.app.state.auth
 
@@ -12,7 +19,7 @@ async def optional_account(request: Request):
     if not token:
         return None
     try:
-        return await service(request).get_current_account(token)
+        return await checked_account(request, token)
     except InvalidSession:
         return None
 
@@ -24,7 +31,7 @@ async def current_account(request: Request, *, query_keys=frozenset()):
     if len(keys) != len(set(keys)) or set(keys) - query_keys:
         raise APIError(422,'invalid_request')
     token=request.cookies.get(settings.session_cookie)
-    return await service(request).get_current_account(token)
+    return await checked_account(request, token)
 
 
 def mutation(request: Request, context):

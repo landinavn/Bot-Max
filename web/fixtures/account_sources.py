@@ -24,6 +24,7 @@ from privacy.models import Actor
 from privacy.errors import RegistryUnavailable
 from web_api.account_data.media import MIME, SyntheticMedia
 from web_api.account_data.repository import SNAPSHOT_VERSION
+from web_api.account_data.workspace import WORKSPACE_SCHEMA
 from web_api.account_data.service import SyntheticAccountData
 
 EMAILS = ('studio@example.test', 'guest@example.test', 'empty@example.test')
@@ -47,17 +48,7 @@ CREATE TABLE account_data_test_format(version TEXT PRIMARY KEY);
 CREATE TABLE account_data_owners(account_id TEXT PRIMARY KEY REFERENCES accounts(id), native_owner INTEGER UNIQUE NOT NULL);
 CREATE TABLE account_data_max_policy(account_id TEXT PRIMARY KEY REFERENCES account_data_owners(account_id),
                                     max_user_id INTEGER NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
-CREATE TABLE account_data_orders(
-  public_id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id),
-  ordinal INTEGER NOT NULL, source TEXT NOT NULL, source_ref TEXT NOT NULL, product TEXT NOT NULL,
-  title TEXT NOT NULL, created_at TEXT, UNIQUE(source,source_ref), UNIQUE(account_id,public_id));
-CREATE INDEX data_orders_page ON account_data_orders(account_id,ordinal DESC,public_id DESC);
-CREATE TABLE account_data_works(
-  public_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, order_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
-  product TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT,
-  asset_id TEXT UNIQUE, FOREIGN KEY(account_id,order_id) REFERENCES account_data_orders(account_id,public_id));
-CREATE INDEX data_works_page ON account_data_works(account_id,ordinal DESC,public_id DESC);
-CREATE INDEX data_works_filtered_page ON account_data_works(account_id,product,ordinal DESC,public_id DESC);
+""" + WORKSPACE_SCHEMA + """
 CREATE TABLE photo_results(order_id TEXT, slot INTEGER, delivered INTEGER, PRIMARY KEY(order_id,slot));
 CREATE TABLE animation_jobs(order_id TEXT, user_id INTEGER, slot INTEGER, status TEXT, task_id TEXT,
                             PRIMARY KEY(order_id,slot));

@@ -13,7 +13,7 @@ from privacy.dispatch import digest
 from privacy.errors import PrivacyAccessDenied
 from privacy.requirements import Stage
 from privacy.service import _scope_revision
-from web_api.account_data.media import SyntheticMedia
+from web_api.account_data.media import SyntheticMedia, WorkingMedia
 from web_api.security import APIError
 
 from .postcards import MAX_DRAFTS
@@ -69,10 +69,11 @@ class Editor:
         self.finance = commerce.finance
         self.postcards = commerce.postcards
         self.privacy = commerce.consent
-        self.images = IncomingImages(directory / 'upload-quarantine', directory / 'upload-private',
-                                     self.postcards.renderer.cpu)
+        cpu = self.postcards.renderer.cpu if not self.store.working else self.postcards.editor_provider.cpu
+        self.images = IncomingImages(directory / 'upload-quarantine', directory / 'upload-private', cpu)
         media = commerce.data.media
-        self.media = SyntheticMedia(self.images.source, media.registry.path, media.lifecycle)
+        backend = WorkingMedia if self.store.working else SyntheticMedia
+        self.media = backend(self.images.source, media.registry.path, media.lifecycle)
         self.private_media = private_media
 
     async def read(self, owner, identifier):
@@ -130,9 +131,13 @@ class Editor:
                 if not prior['editor'] or prior['theme'] != theme or prior['product'] != product:
                     raise APIError(409, 'idempotency_conflict')
                 return prior
-            count = await one(db, 'SELECT COUNT(*) AS count FROM web_postcards')
+            if self.store.working:
+                count = await one(db, """SELECT COUNT(*) AS count FROM web_postcards
+                    WHERE owner=? AND cancelled=0 AND state='draft' AND expires>?""", (owner, self.store.now()))
+            else:
+                count = await one(db, 'SELECT COUNT(*) AS count FROM web_postcards')
             if count['count'] >= MAX_DRAFTS:
-                raise APIError(429, 'fixture_capacity')
+                raise APIError(429, 'draft_capacity' if self.store.working else 'fixture_capacity')
             identifier, material, work, asset = str(uuid4()), str(uuid4()), str(uuid4()), uuid4().hex
             now = self.store.now()
             await db.execute("""INSERT INTO web_postcards

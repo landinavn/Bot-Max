@@ -69,9 +69,10 @@ def timestamp(value):
 
 
 class Store:
-    def __init__(self, path, *, clock=time.time):
+    def __init__(self, path, *, clock=time.time, working=False):
         self.path = path
         self.clock = clock
+        self.working = working
 
     def now(self):
         return int(self.clock())
@@ -109,8 +110,16 @@ class Store:
         from media_lifecycle_web import DELIVERY_SCHEMA
 
         async with self.write() as db:
-            if await one(db, 'SELECT version FROM account_data_test_format') != {'version': SNAPSHOT_VERSION}:
-                raise ValueError('The commerce adapter requires a detached Account Data TEST store.')
+            if self.working:
+                from web_api.account_data.workspace import WORKING_FORMAT
+
+                marker = await one(db, 'SELECT version FROM account_data_working_format')
+                expected = WORKING_FORMAT
+            else:
+                marker = await one(db, 'SELECT version FROM account_data_test_format')
+                expected = SNAPSHOT_VERSION
+            if marker != {'version': expected}:
+                raise ValueError('The commerce adapter requires its own account workspace')
             if await one(db, "SELECT 1 FROM sqlite_schema WHERE name='web_checkouts'"):
                 raise ValueError('RC1 checkout data requires offline reconciliation')
             found = await one(db, "SELECT name FROM sqlite_schema WHERE name='web_commerce_format'")

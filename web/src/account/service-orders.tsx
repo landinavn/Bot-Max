@@ -29,7 +29,7 @@ const captions: Record<ServiceOrder["stage"], string> = {
   expired: "Срок неоплаченного черновика истёк",
 };
 
-export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: ServiceOrder }) {
+export function ServiceStudio({ api, initial, working = false }: { api: AccountApi; initial?: ServiceOrder; working?: boolean }) {
   const params = new URLSearchParams(location.search);
   const preferred = params.get("service");
   const source = params.get("work");
@@ -100,7 +100,7 @@ export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: Ser
   const canEdit = draft?.stage === "review" && (!direct || paid);
   return <section className="account-card account-stack">
     <h2>Песни и музыкальные открытки</h2>
-    <Notice>Тестовый кабинет. Используйте синтетические данные.</Notice>
+    {!working && <Notice>Тестовый кабинет. Используйте синтетические данные.</Notice>}
     {error && <p role="alert" className="account-error">{error}</p>}
     {!draft && <form className="account-form" onSubmit={event => {
       event.preventDefault();
@@ -167,7 +167,7 @@ export function ServiceStudio({ api, initial }: { api: AccountApi; initial?: Ser
         onClick={() => void run(() => post("/approve-audio", { audio_work: draft.audio_work }))}>Подтвердить готовую песню</button>}
       {canEdit && !draft.audio_reused && <>
         <button className="button secondary" disabled={busy || !!lyrics} onClick={() => void run(() => post("/lyrics"))}>
-          Подготовить тестовый текст
+          {working ? "Подготовить текст" : "Подготовить тестовый текст"}
         </button>
         <label className="account-field">Текст песни
           <textarea maxLength={5000} rows={10} value={lyrics} onChange={event => setLyrics(event.target.value)} />

@@ -165,7 +165,8 @@ const orderDetails: Record<Order["state"], string> = {
   needs_review: "Состояние заказа требует ручной сверки.", cancelled: "Заказ отменён.",
 };
 
-function OrderItem({ api, order }: { api: AccountApi; order: Order }) {
+function OrderItem({ api, order, working }: { api: AccountApi; order: Order; working: boolean }) {
+  const accountUrl = working ? "/account?" : "/account?test=postcard&";
   const [expanded, setExpanded] = useState(false);
   const load = useCallback(() => api.order(order.id), [api, order.id]);
   const date = order.created_at ? new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", timeZone: "UTC" })
@@ -175,19 +176,19 @@ function OrderItem({ api, order }: { api: AccountApi; order: Order }) {
     {expanded && <div><DataQuery load={load}>{details => <>
       <p>{workTypes[details.product]} · {orderDetails[details.state]}</p>
       {details.resume_service && <a className="text-link"
-        href={`/account?test=postcard&service=order&draft=${encodeURIComponent(details.id)}`}>Открыть заказ</a>}
+        href={`${accountUrl}service=order&draft=${encodeURIComponent(details.id)}`}>Открыть заказ</a>}
       {details.resume_fulfillment && <a className="text-link"
-        href={`/account?test=postcard&fulfillment=${encodeURIComponent(details.id)}`}>Продолжить заказ</a>}
+        href={`${accountUrl}fulfillment=${encodeURIComponent(details.id)}`}>Продолжить заказ</a>}
       {details.resume_image && <a className="text-link"
-        href={`/account?test=postcard&image=${encodeURIComponent(details.id)}&product=${details.product === "vision-board" ? "vision_board" : "postcard"}`}>Открыть в редакторе</a>}
+        href={`${accountUrl}image=${encodeURIComponent(details.id)}&product=${details.product === "vision-board" ? "vision_board" : "postcard"}`}>Открыть в редакторе</a>}
     </>}</DataQuery></div>}
   </details>;
 }
 
-export function OrderList({ api, orders }: { api: AccountApi; orders: readonly Order[] }) {
+export function OrderList({ api, orders, working = false }: { api: AccountApi; orders: readonly Order[]; working?: boolean }) {
   if (!orders.length) return <Notice>В кабинете пока нет заказов.</Notice>;
   return <div className="account-orders">
-    {orders.map(order => <OrderItem key={order.id} api={api} order={order} />)}
+    {orders.map(order => <OrderItem key={order.id} api={api} order={order} working={working} />)}
   </div>;
 }
 
@@ -233,12 +234,12 @@ function Pager({ back, next }: { back?: () => void; next?: () => void }) {
   </div>;
 }
 
-export function OrdersPanel({ api }: { api: AccountApi }) {
+export function OrdersPanel({ api, working = false }: { api: AccountApi; working?: boolean }) {
   const [pages, setPages] = useState<string[]>([]);
   const cursor = pages.at(-1);
   const load = useCallback(() => api.orders(cursor), [api, cursor]);
   return <DataQuery load={load}>{page => <div className="account-stack">
-    <OrderList api={api} orders={page.items} />
+    <OrderList api={api} orders={page.items} working={working} />
     <Pager back={cursor ? () => setPages(pages.slice(0, -1)) : undefined}
       next={page.next_cursor ? () => setPages([...pages, page.next_cursor!]) : undefined} />
   </div>}</DataQuery>;

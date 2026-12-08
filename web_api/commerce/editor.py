@@ -17,6 +17,7 @@ from privacy.service import _scope_revision
 from web_api.account_data.media import SyntheticMedia, WorkingMedia
 from web_api.security import APIError
 
+from . import card_materials
 from .postcards import MAX_DRAFTS
 from .render import THEMES, VISION
 from .store import index_order, owned
@@ -55,7 +56,8 @@ def binding(row, requirements):
     return digest(row['owner'], row['id'], 'web-postcard:' + row['id'] + ':generation',
                   row['material_id'], row['photo_sha256'], sha256(row['wish'].encode()).hexdigest(),
                   row['theme'], POLICY_VERSION, requirements,
-                  *((row['card_design'],) if row.get('card_design') else ()))
+                  *((row['card_design'], bool(row['blank_caption']), card_materials.fingerprints(row))
+                    if row.get('card_design') else ()))
 
 
 def editor_title(row):
@@ -113,7 +115,7 @@ class Editor:
         return row
 
     def expired(self, row):
-        return self.store.now() >= row['expires'] and not row.get('verified_checkout')
+        return self.store.now() >= row['expires'] and not (row.get('verified_checkout') or row['reservation_id'])
 
     async def status(self, row):
         async with connect(self.store.path, 3, readonly=True) as db:
@@ -130,24 +132,40 @@ class Editor:
             'id': row['id'], 'theme': row['theme'], 'product': row['product'], 'expires_at': row['expires'], 'state': state,
             'title': editor_title(row),
             'slot': row['material_id'] if row['subject'] else None,
-            'photo_ready': bool(row['photo_sha256']), 'wish_ready': bool(row['wish']),
+            'photos': [{'id': item['slot'], 'subject': item['kind'], 'ready': bool(item['checksum'])}
+                       for item in row.get('card_materials', ())],
+            'photo_ready': bool(row['photo_sha256']), 'wish_ready': bool(row['wish'] or row['blank_caption']),
+            'blank_caption': bool(row['blank_caption']),
             'locked': bool(job), 'work_id': row['work_id'] if row['state'] == 'ready' else None,
             'error': job['error'] if job else None,
         }
 
     async def create(self, owner, command, theme, product='postcard', design=None):
+        photo_kinds = ()
         themes = VISION if product == 'vision_board' else (
             {'winter': THEMES['winter']} if self.private_media else THEMES)
         if theme == 'builder' and product == 'postcard' and self.store.working and design is not None:
-            from .max_images import card_design
+            from .max_images import ROLE_TEMPLATES, card_design
             from privacy.models import Actor, Permission, Scope
+            from newyear_cards import CardGroup, MAX_REFERENCES
 
-            card_design(has_photo=True, **design)
-            if design.get('template'):
-                design = {key: design[key] for key in ('event', 'template')}
-            elif not await self.privacy.backend.run(lambda: self.privacy.service.has_permission(
+            specs = {key: value for key, value in design.items() if key not in ('people', 'age', 'photos')}
+            group = CardGroup(design.get('people', 1), design.get('age', 'adult_or_mixed'))
+            photo_kinds = tuple(design.get('photos', ('own_adult',)))
+            if (not 1 <= len(photo_kinds) <= min(MAX_REFERENCES, group.people_count)
+                    or any(kind not in card_materials.SUBJECTS for kind in photo_kinds)
+                    or group.age_group != 'adult_or_mixed' and any(kind in ('own_adult', 'third_party', 'group_adults') for kind in photo_kinds)
+                    or group.people_count == 1 and any(kind.startswith('group_') for kind in photo_kinds)):
+                raise APIError(422, 'invalid_card_design')
+            card_design(has_photo=True, **specs)
+            template = specs.get('template')
+            if (not template or template in ROLE_TEMPLATES) and not await self.privacy.backend.run(lambda: self.privacy.service.has_permission(
                     Actor.from_web(owner), Permission.PERSONAL_DATA, Scope())):
                 raise APIError(409, 'design_consent_required')
+            if template:
+                kept = ('event', 'template', 'theme_info') if template in ROLE_TEMPLATES else ('event', 'template')
+                specs = {key: specs[key] for key in kept}
+            design = dict(specs, people=group.people_count, age=group.age_group, photos=photo_kinds)
             design = json.dumps(design, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         elif design is not None or theme not in themes:
             raise APIError(422, 'invalid_request')
@@ -157,7 +175,7 @@ class Editor:
                 if (not prior['editor'] or prior['theme'] != theme or prior['product'] != product
                         or prior['card_design'] != design):
                     raise APIError(409, 'idempotency_conflict')
-                return prior
+                return await card_materials.load(db, prior)
             if self.store.working:
                 count = await one(db, """SELECT COUNT(*) AS count FROM web_postcards
                     WHERE owner=? AND cancelled=0 AND state='draft' AND expires>?""", (owner, self.store.now()))
@@ -172,6 +190,11 @@ class Editor:
                 VALUES (?,?,?,?,'','',?,?,?,?,'draft',1,?,?,?,?)""",
                 (identifier, owner, command, theme, material, work, asset, now, now + DRAFT_LIFETIME,
                  int(self.private_media is not None), product, design))
+            if photo_kinds:
+                await db.execute("UPDATE web_postcards SET subject='own_adult' WHERE id=?", (identifier,))
+                await db.executemany('''INSERT INTO web_postcard_materials(slot,draft_id,created,position,kind)
+                    VALUES(?,?,?,?,?)''', ((material if position == 1 else str(uuid4()), identifier, now, position, kind)
+                                           for position, kind in enumerate(photo_kinds, 1)))
             await self.store.admit_media_retention(db, identifier, owner, now, 'vision_board' if product == 'vision_board' else 'postcards')
             category = 'vision-board' if product == 'vision_board' else 'postcards'
             row = await editor_row(db, owner, identifier)
@@ -198,6 +221,12 @@ class Editor:
         self.active(row)
         if db.execute('SELECT 1 FROM web_postcard_jobs WHERE draft_id=?', (identifier,)).fetchone():
             raise APIError(409, 'draft_locked')
+        return self.album_local(db, row)
+
+    @staticmethod
+    def album_local(db, row):
+        if row.get('card_design'):
+            row['card_materials'] = [dict(item) for item in db.execute(card_materials.ACTIVE, (row['id'],))]
         return row
 
     @fenced
@@ -205,6 +234,20 @@ class Editor:
         def rotate():
             with self.store.write_in_privacy_executor() as db:
                 row = self.editable_local(db, owner, identifier)
+                if row.get('card_materials'):
+                    if expected_slot is None:
+                        return row
+                    item = next((item for item in row['card_materials'] if item['slot'] == expected_slot), None)
+                    if item is None or not item['checksum']:
+                        raise APIError(409, 'photo_slot_changed')
+                    slot = str(uuid4())
+                    db.execute('UPDATE web_postcard_materials SET position=NULL WHERE slot=?', (expected_slot,))
+                    db.execute('''INSERT INTO web_postcard_materials(slot,draft_id,created,position,kind)
+                        VALUES(?,?,?,?,?)''', (slot, identifier, self.store.now(), item['position'], item['kind']))
+                    if item['position'] == 1:
+                        db.execute('UPDATE web_postcards SET material_id=?,photo_sha256=NULL,photo_size=NULL WHERE id=?',
+                                   (slot, identifier))
+                    return self.album_local(db, dict(db.execute('SELECT * FROM web_postcards WHERE id=?', (identifier,)).fetchone()))
                 if expected_slot is None and not row['subject']:
                     db.execute("UPDATE web_postcards SET subject='own_adult' WHERE id=?", (identifier,))
                     slot = row['material_id']
@@ -216,7 +259,7 @@ class Editor:
                     raise APIError(409, 'photo_slot_changed')
                 else:
                     return row
-                db.execute('INSERT INTO web_postcard_materials VALUES (?,?,?)', (slot, identifier, self.store.now()))
+                db.execute('INSERT INTO web_postcard_materials(slot,draft_id,created) VALUES (?,?,?)', (slot, identifier, self.store.now()))
                 return dict(db.execute('SELECT * FROM web_postcards WHERE id=?', (identifier,)).fetchone())
         return await self.store.after_privacy(self.privacy.backend, rotate)
 
@@ -227,29 +270,31 @@ class Editor:
         with closing(sqlite3.connect(self.store.path.as_uri()+'?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN')
-            row = db.execute("""SELECT p.* FROM web_postcards p JOIN web_postcard_materials m ON p.id=m.draft_id
+            row = db.execute("""SELECT p.*,m.kind AS slot_kind FROM web_postcards p JOIN web_postcard_materials m ON p.id=m.draft_id
                 WHERE p.owner=? AND p.id=? AND p.editor=1 AND p.subject IS NOT NULL AND m.slot=?""",
                 (owner, identifier, slot)).fetchone()
             if not row:
                 raise APIError(404, 'not_found')
             row = self.with_payment_local(db, dict(row))
+            row = self.album_local(db, row)
+        active_slots = {source['material_id'] for source in card_materials.source_rows(row)}
         if not withdrawal:
             self.check_slot(row, slot)
-        return {**row, 'withdrawal_only': slot != row['material_id'] or bool(row['cancelled']) or
-                self.expired(row), 'material_id': slot}
+        return {**row, 'withdrawal_only': slot not in active_slots or bool(row['cancelled']) or
+                self.expired(row), 'material_id': slot, 'subject': row['slot_kind']}
 
     async def withdrawal_slots(self, owner, identifier):
         row = await self.read(owner, identifier)
         async with connect(self.store.path, 3, readonly=True) as db:
             history = await rows(db, 'SELECT slot FROM web_postcard_materials WHERE draft_id=? ORDER BY created,rowid', (identifier,))
         if row['subject'] and not row['cancelled'] and not self.expired(row):
-            return [item['slot'] for item in history if item['slot'] != row['material_id']]
+            active = {source['material_id'] for source in card_materials.source_rows(row)} if row['state'] != 'ready' else set()
+            return [item['slot'] for item in history if item['slot'] not in active]
         return [item['slot'] for item in history]
 
     def check_slot(self, row, slot):
         self.active(row)
-        if not row['subject'] or row['material_id'] != slot:
-            raise APIError(409, 'photo_slot_changed')
+        return card_materials.select(row, slot)
 
     async def requirements(self, row):
         """Fresh snapshot of the permissions and exact synthetic documents."""
@@ -267,11 +312,11 @@ class Editor:
         actor, scope = self.privacy.binding(row)
         gate = self.privacy.gate_for(row)
         with gate.repository._transaction() as db:
-            if not gate.allows_in_transaction(db, self.privacy.context(row, Stage.BEFORE_PAID_OPERATION)):
+            if not self.privacy.allows_in_transaction(db, row, Stage.BEFORE_PAID_OPERATION):
                 return None
             return tuple((doc.reference.document_id, doc.reference.version, doc.reference.sha256,
                           _scope_revision(db, actor, permission, scope))
-                         for permission in sorted(dict(gate.approval.rules)[Stage.BEFORE_PAID_OPERATION])
+                         for permission in sorted(self.privacy.required(row))
                          if (doc := self.privacy.service._documents._current(db, permission, 'ru')) is not None)
 
     async def require(self, row):
@@ -279,11 +324,16 @@ class Editor:
             raise APIError(409, 'photo_permission_required')
         return requirements
 
+    async def require_all(self, row):
+        if not row.get('card_materials'):
+            return await self.require(row)
+        return tuple([await self.require(source) for source in card_materials.source_rows(row)])
+
     @fenced
     async def upload(self, owner, identifier, slot, request, length, mime, recheck):
         async with connect(self.store.path, 3, readonly=True) as db:
             row = await self.editable(db, owner, identifier)
-        self.check_slot(row, slot)
+        row = self.check_slot(row, slot)
         if row['photo_sha256']:
             raise APIError(409, 'photo_slot_used')
         initial = await self.require(row)
@@ -294,8 +344,7 @@ class Editor:
             raw = await self.images.receive(request, length, mime)
             if not await recheck():
                 raise APIError(401, 'unauthenticated')
-            fresh = await self.read(owner, identifier)
-            self.check_slot(fresh, slot)
+            fresh = self.check_slot(await self.read(owner, identifier), slot)
             if fresh['photo_sha256'] or initial != await self.require(fresh):
                 raise APIError(409, 'photo_slot_changed')
             try:
@@ -312,13 +361,18 @@ class Editor:
                 raise APIError(409, 'photo_slot_changed')
 
             def attach(db):
+                if fresh.get('card_materials'):
+                    updated = db.execute('UPDATE web_postcard_materials SET checksum=?,size=? WHERE slot=? AND checksum IS NULL',
+                                         (sha, length, slot)).rowcount
+                    if fresh['card_materials'][0]['slot'] != slot or not updated:
+                        return updated
                 return db.execute('UPDATE web_postcards SET photo_sha256=?,photo_size=? WHERE id=? AND photo_sha256 IS NULL',
                                   (sha, length, identifier)).rowcount
 
             return await self._mutate_slot(owner, identifier, slot, initial, attach)
 
     async def _mutate_slot(self, owner, identifier, slot, expected, update):
-        row = await self.read(owner, identifier)
+        row = self.check_slot(await self.read(owner, identifier), slot)
 
         def change():
             # The fixture's Privacy executor serializes consent decisions with this
@@ -332,7 +386,7 @@ class Editor:
                 self.check_slot(latest, slot)
                 if not update(db):
                     raise APIError(409, 'photo_slot_changed')
-                return dict(db.execute('SELECT * FROM web_postcards WHERE id=?', (identifier,)).fetchone())
+                return self.album_local(db, dict(db.execute('SELECT * FROM web_postcards WHERE id=?', (identifier,)).fetchone()))
 
         return await self.store.after_privacy(self.privacy.backend, change)
 
@@ -343,8 +397,7 @@ class Editor:
                             asset['operation_id'], raw, self.store.now(), retry=True)
 
     async def preview_row(self, owner, identifier, slot):
-        row = await self.read(owner, identifier)
-        self.check_slot(row, slot)
+        row = self.check_slot(await self.read(owner, identifier), slot)
         await self.require(row)
         if not row['photo_sha256']:
             raise APIError(404, 'not_found')
@@ -369,26 +422,31 @@ class Editor:
 
     async def wish(self, owner, identifier, slot, value):
         row = await self.read(owner, identifier)
-        self.check_slot(row, slot)
+        if row['material_id'] != slot:
+            raise APIError(409, 'photo_slot_changed')
+        row = self.check_slot(row, slot)
         expected = await self.require(row)
         if not row['photo_sha256']:
             raise APIError(409, 'draft_incomplete')
-        wish = normalized_wish(value)
-        if row['private_provider']:
+        blank = bool(row.get('card_design') and not value.strip())
+        wish = '' if blank else normalized_wish(value)
+        if row['private_provider'] and not blank:
             from image_service import validate_card_text
             try:
                 validate_card_text(wish)
             except ValueError:
                 raise APIError(422, 'invalid_wish') from None
         return await self._mutate_slot(owner, identifier, slot, expected, lambda db:
-            db.execute('UPDATE web_postcards SET wish=? WHERE id=? AND photo_sha256 IS NOT NULL',
-                       (wish, identifier)).rowcount)
+            db.execute('UPDATE web_postcards SET wish=?,blank_caption=? WHERE id=? AND photo_sha256 IS NOT NULL',
+                       (wish, int(blank), identifier)).rowcount)
 
     async def read_wish(self, owner, identifier, slot):
         row = await self.read(owner, identifier)
-        self.check_slot(row, slot)
+        if row['material_id'] != slot:
+            raise APIError(409, 'photo_slot_changed')
+        row = self.check_slot(row, slot)
         await self.require(row)
-        return row['wish']
+        return row['wish'] if row['wish'] or row['blank_caption'] else None
 
     @fenced
     async def cancel(self, owner, identifier):
@@ -400,5 +458,5 @@ class Editor:
             if job and job['state'] != 'queued':
                 raise APIError(409, 'draft_locked')
             await db.execute("UPDATE web_postcard_jobs SET state='cancelled' WHERE draft_id=?", (identifier,))
-            await db.execute("UPDATE web_postcards SET cancelled=1,wish='',card_design=NULL WHERE id=?", (identifier,))
+            await db.execute("UPDATE web_postcards SET cancelled=1,wish='',blank_caption=0,card_design=NULL WHERE id=?", (identifier,))
             return await editor_row(db, owner, identifier)

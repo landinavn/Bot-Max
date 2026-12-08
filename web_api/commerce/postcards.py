@@ -13,6 +13,7 @@ from privacy.dispatch import State
 from privacy.errors import PrivacyAccessDenied
 from privacy.requirements import Stage
 from web_api.security import APIError
+from . import card_materials
 from .render import PHOTOS, THEMES, VISION, WISHES
 from .provider import EditorProvider, ProviderFailure
 from .store import index_order, owned, timestamp
@@ -52,7 +53,8 @@ class Postcards:
 
     async def latest(self, owner, *, editor=False, product='postcard'):
         async with connect(self.store.path, 3, readonly=True) as db:
-            return await one(db, 'SELECT * FROM web_postcards WHERE owner=? AND editor=? AND product=? ORDER BY created DESC,rowid DESC LIMIT 1', (owner, editor, product))
+            row = await one(db, 'SELECT * FROM web_postcards WHERE owner=? AND editor=? AND product=? ORDER BY created DESC,rowid DESC LIMIT 1', (owner, editor, product))
+            return await card_materials.load(db, row) if row else None
 
     async def _set(self, row, state, *, reservation=None):
         async with self.store.write() as db:
@@ -89,7 +91,11 @@ class Postcards:
                 return False
         except PrivacyAccessDenied:
             return False
-        return await self.privacy.backend.run(lambda: self.privacy.gate_for(row).allows(self.privacy.context(row, stage)))
+        return await self.privacy.backend.run(lambda: self._sources_allowed(row, stage))
+
+    def _sources_allowed(self, row, stage):
+        with self.privacy.gate_for(row).repository._transaction() as db:
+            return self.privacy.permits_sources(db, row, stage)
 
     async def _states(self, text, image):
         def read():
@@ -118,9 +124,8 @@ class Postcards:
         return await self._set(row, 'blocked')
 
     def _permits(self, row, stage):
-        gate = self.privacy.gate_for(row)
-        return lambda db: (gate.allows_in_transaction(db, self.privacy.context(row, stage))
-                           and gate.allows_in_transaction(db, self.privacy.context(row, Stage.BEFORE_PAID_OPERATION)))
+        return lambda db: (self.privacy.permits_sources(db, row, stage)
+                           and self.privacy.permits_sources(db, row, Stage.BEFORE_PAID_OPERATION))
 
     async def _begin(self, row, operation, stage, recheck):
         if not await self._allowed(row, stage, recheck):
@@ -193,9 +198,10 @@ class Postcards:
         def publish():
             from media_lifecycle_web import PUBLISH_NOTICE, notice_values
 
-            context = self.privacy.context(row, Stage.BEFORE_PAID_OPERATION)
-            if (not self.privacy.gate_for(row).allows(context) or not self.media.lifecycle.processing_allowed_in_executor(
-                    context.actor, row['material_id'])):
+            actor, _ = self.privacy.binding(row)
+            if (not self._sources_allowed(row, Stage.BEFORE_PAID_OPERATION) or not all(
+                    self.media.lifecycle.processing_allowed_in_executor(actor, source['material_id'])
+                    for source in card_materials.source_rows(row))):
                 return None
             with self.store.write_in_privacy_executor() as db:
                 now = self.store.now()
@@ -291,9 +297,9 @@ class Postcards:
         if image_state in _IRREVERSIBLE:
             asset = await self._saved(row)
             return await self._settle(row, image, asset, recheck) if asset else await self._hold(row)
-        if not row['corrected'] and text_state in _IRREVERSIBLE:
+        if row['corrected'] is None and text_state in _IRREVERSIBLE:
             return await self._hold(row)
-        if row['corrected'] and not await self._record_text(row, text, row['corrected']):
+        if row['corrected'] is not None and not await self._record_text(row, text, row['corrected']):
             return await self._hold(row)
         if not allow_new:
             return row
@@ -303,14 +309,14 @@ class Postcards:
         if row['state'] != 'running':
             return row
 
-        if not row['corrected']:
+        if row['corrected'] is None:
             claim = await self._begin(row, text, Stage.BEFORE_TEXT_PROVIDER, recheck)
             if claim is None:
                 return await self._blocked(row, text, image)
             if not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
                 return await self._hold(row)
             try:
-                if row['product'] == 'vision_board':
+                if row['product'] == 'vision_board' or row.get('blank_caption'):
                     corrected = row['wish']
                 elif not row['editor']:
                     corrected = await self.renderer.correct(row['wish'])
@@ -345,7 +351,7 @@ class Postcards:
                 result = await self.renderer.generate(row['theme'], row['photo'], corrected)
             elif row.get('card_design'):
                 result = await self.editor_provider.generate_builder(
-                    json.loads(row['card_design']), input_asset, corrected,
+                    json.loads(row['card_design']), input_asset, corrected or None,
                     owner=owner, order=identifier, operation=image,
                     authorize=lambda: self._authorize_dispatch(row, image, Stage.BEFORE_PROVIDER, recheck, 'submitting'))
             elif row['private_provider']:

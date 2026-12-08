@@ -17,6 +17,8 @@ const labels: Partial<Record<Permission, string>> = {
   personal_data_processing: "Обработка данных для черновика",
   photo_processing: "Обработка фотографии",
   terms_acceptance: "Условия создания открытки",
+  third_party_photo_authorization: "Разрешение на фото других людей",
+  child_data_representative_confirmation: "Подтверждение законного представителя ребёнка",
 };
 
 const photoErrors: Record<string, string> = {
@@ -53,16 +55,22 @@ const photoErrors: Record<string, string> = {
 };
 
 type Product = "postcard" | "vision_board";
+type DraftPhoto = { id: string; subject: string; ready: boolean };
 type Draft = { id: string; product: Product; theme: string; state: keyof typeof states; slot: string | null; expires_at: number;
-  photo_ready: boolean; wish_ready: boolean; locked: boolean; work_id: string | null; error: string | null; title: string };
+  photos: DraftPhoto[]; photo_ready: boolean; wish_ready: boolean; blank_caption: boolean; locked: boolean;
+  work_id: string | null; error: string | null; title: string };
 type Builder = { events: Record<string, string>; styles: Record<string, string>; subjects: Record<string, string>;
-  templates: Record<string, [string, string][]> };
+  templates: Record<string, [string, string][]>; max_people: number; max_photos: number };
 type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number; builder: Builder | null };
 type Offer = { code: string; credits: number; amount_kopecks: number };
 type Checkout = PaymentLink & { id: string; package: Offer; simulator: string | null };
 type Review = { draft: Draft; available: number; after_generation: number | null; trial_available: boolean;
   sales_open: boolean; terms_accepted: boolean; offers: Offer[]; checkout: Checkout | null };
 const rubles = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
+const photoKinds: Record<string, string> = {
+  own_adult: "Моё фото, мне есть 18 лет", third_party: "Другой взрослый", child: "Ребёнок",
+  group_adults: "Несколько взрослых", group_children: "Несколько участников, среди них есть дети",
+};
 
 type Confirmation = { permission: Permission; allowed: boolean; last_action: Action | null;
   document: DocumentDetail | null; withdrawal_document: DocumentDetail | null };
@@ -70,6 +78,13 @@ type Confirmation = { permission: Permission; allowed: boolean; last_action: Act
 function message(error: unknown) {
   return error instanceof ApiError && Object.hasOwn(photoErrors, error.code)
     ? photoErrors[error.code] : errorMessage(error);
+}
+
+function cardDesign(form: HTMLFormElement) {
+  const values = new FormData(form);
+  const photos = values.getAll("photo_kind").map(String);
+  values.delete("photo_kind");
+  return { ...Object.fromEntries(values), people: Number(values.get("people")), photos };
 }
 
 export function PostcardEditor({ api, navigate, initialDraft, initialProduct, working = false }: {
@@ -157,7 +172,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
       </div>
       {!draft ? <form className="account-form" onChange={() => { command.current = crypto.randomUUID(); }} onSubmit={event => {
         event.preventDefault();
-        const design = theme === "builder" ? Object.fromEntries(new FormData(event.currentTarget)) : undefined;
+        const design = theme === "builder" ? cardDesign(event.currentTarget) : undefined;
         if (!busy) void run("Создаём черновик…", async () => {
           setDraft(await api.commercePost<Draft>(path, { product, theme, design, idempotency_key: command.current }));
         });
@@ -194,9 +209,16 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
           <Subject busy={!!busy} working={working} confirm={() => run("Готовим разрешения…", async () => {
             setDraft(await api.commercePost<Draft>(ownerPath + "/photo-scope", { subject: "own_adult" }));
           })} />}
-        {draft.slot && !["ready", "cancelled", "expired"].includes(draft.state) &&
+        {draft.slot && !draft.photos.length && !["ready", "cancelled", "expired"].includes(draft.state) &&
           <Editing key={draft.slot} api={api} draft={draft} setDraft={setDraft} available={data.available} working={working}
             wishLimit={data.wish_limit} reloadRights={() => load(false)} />}
+        {draft.photos.length > 0 && !["ready", "cancelled", "expired"].includes(draft.state) && <>
+          {draft.photos.map((item, index) => <details key={item.id} open={!item.ready || index === 0} className="account-confirm">
+            <summary>Фото {index + 1} · {photoKinds[item.subject]}{item.ready ? " · загружено" : ""}</summary>
+            <Editing api={api} draft={draft} item={item} setDraft={setDraft} available={data.available} working={working}
+              wishLimit={data.wish_limit} reloadRights={() => load(false)} />
+          </details>)}
+        </>}
         {draft.slot && <WithdrawalHistory key={draft.id + draft.slot + draft.state} api={api} route={ownerPath}
           includeCurrent={draft.state === "ready" ? draft.slot : null} />}
       </>}
@@ -208,7 +230,13 @@ function BuilderFields({ builder, busy }: { builder: Builder; busy: boolean }) {
   const [event, setEvent] = useState(Object.keys(builder.events)[0]);
   const [template, setTemplate] = useState(builder.templates[event]?.[0]?.[1] ?? "");
   const [subject, setSubject] = useState(Object.keys(builder.subjects)[0]);
+  const [people, setPeople] = useState(1);
+  const [age, setAge] = useState("adult_or_mixed");
+  const [photoCount, setPhotoCount] = useState(1);
   const templates = builder.templates[event] ?? [];
+  const allowedKinds = Object.entries(photoKinds).filter(([key]) =>
+    (people !== 1 || !key.startsWith("group_")) &&
+    (age === "adult_or_mixed" || key === "child" || key === "group_children"));
   return <>
     <label className="account-field">Повод
       <select name="event" value={event} disabled={busy} onChange={change => {
@@ -223,6 +251,10 @@ function BuilderFields({ builder, busy }: { builder: Builder; busy: boolean }) {
         {templates.map(([title, key]) => <option value={key} key={key}>{title}</option>)}
         <option value="">Описать свой сюжет</option>
       </select>
+    </label>}
+    {(template === "mode_teacher" || template === "mode_coach") && <label className="account-field">
+      {template === "mode_teacher" ? "Имя учителя и предмет" : "Имя тренера и вид спорта"}
+      <input name="theme_info" maxLength={500} disabled={busy} required />
     </label>}
     {!template && <>
       {event === "custom" && <label className="account-field">Ваш повод
@@ -245,6 +277,32 @@ function BuilderFields({ builder, busy }: { builder: Builder; busy: boolean }) {
         <textarea name="details" rows={3} maxLength={2000} disabled={busy} required />
       </label>
     </>}
+    <label className="account-field">Сколько участников будет на открытке
+      <select name="people" value={people} disabled={busy} onChange={change => {
+        const count = Number(change.target.value);
+        setPeople(count);
+        setPhotoCount(Math.min(count, photoCount));
+      }}>{Array.from({ length: builder.max_people }, (_, index) => <option key={index} value={index + 1}>{index + 1}</option>)}</select>
+    </label>
+    <label className="account-field">Возраст участников
+      <select name="age" value={age} disabled={busy} onChange={change => setAge(change.target.value)}>
+        <option value="adult_or_mixed">Взрослые или взрослые с детьми</option>
+        <option value="children">Дети</option>
+        <option value="teen">Подростки</option>
+      </select>
+    </label>
+    <label className="account-field">Сколько фотографий вы загрузите
+      <select value={photoCount} disabled={busy} onChange={change => setPhotoCount(Number(change.target.value))}>
+        {Array.from({ length: Math.min(people, builder.max_photos) }, (_, index) => <option key={index} value={index + 1}>{index + 1}</option>)}
+      </select>
+    </label>
+    {Array.from({ length: photoCount }, (_, index) => <label key={`${people}-${age}-${index}`} className="account-field">
+      Кто на фото {index + 1}
+      <select name="photo_kind" disabled={busy} required defaultValue="">
+        <option value="">Выберите вариант</option>
+        {allowedKinds.map(([key, title]) => <option key={key} value={key}>{title}</option>)}
+      </select>
+    </label>)}
   </>;
 }
 
@@ -319,9 +377,9 @@ function Subject({ busy, confirm, working }: { busy: boolean; confirm: () => voi
   </div>;
 }
 
-function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, working }: {
+function Editing({ api, draft, item, setDraft, available, wishLimit, reloadRights, working }: {
   api: AccountApi; draft: Draft; setDraft: (value: Draft) => void; available: number; wishLimit: number; reloadRights: () => Promise<void>;
-  working: boolean;
+  working: boolean; item?: DraftPhoto;
 }) {
   const [perms, setPerms] = useState<Confirmation[]>();
   const [wish, setWish] = useState("");
@@ -333,8 +391,11 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
   const upload = useRef<AbortController>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const route = path + "/" + draft.id;
-  const photo = route + "/photo/" + draft.slot;
-  const approved = perms?.length === 3 && perms.every(item => item.allowed);
+  const slot = item?.id ?? draft.slot!;
+  const photoReady = item?.ready ?? draft.photo_ready;
+  const main = slot === draft.slot;
+  const photo = route + "/photo/" + slot;
+  const approved = !!perms?.length && perms.every(item => item.allowed);
   const canEdit = !draft.locked && draft.state === "draft";
 
   useEffect(() => {
@@ -349,10 +410,10 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
   }, [api, photo]);
 
   useEffect(() => {
-    if (!approved || !draft.photo_ready) return;
+    if (!approved || !photoReady) return;
     const controller = new AbortController();
     let url: string | undefined;
-    api.editorPreview(draft.id, draft.slot!, controller.signal).then(blob => {
+    api.editorPreview(draft.id, slot, controller.signal).then(blob => {
       if (!controller.signal.aborted) {
         url = URL.createObjectURL(blob);
         setPreviewUrl(url);
@@ -363,16 +424,16 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
       if (url) URL.revokeObjectURL(url);
       setPreviewUrl(undefined);
     };
-  }, [api, approved, draft.id, draft.slot, draft.photo_ready]);
+  }, [api, approved, draft.id, slot, photoReady]);
 
   useEffect(() => {
-    if (!approved || !draft.wish_ready) return;
+    if (!main || !approved || !draft.wish_ready) return;
     let live = true;
     api.commerceGet<{ wish: string }>(photo + "/wish").then(data => {
       if (live) { setWish(data.wish); setSaved(data.wish); }
     }, error => { if (live) setError(message(error)); });
     return () => { live = false; };
-  }, [api, approved, draft.wish_ready, photo]);
+  }, [api, main, approved, draft.wish_ready, photo]);
 
   useEffect(() => () => upload.current?.abort(), []);
 
@@ -412,7 +473,7 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
       upload.current = controller;
       setProgress(0);
       try {
-        setDraft(await api.editorUpload<Draft>(draft.id, draft.slot!, file, controller.signal, setProgress));
+        setDraft(await api.editorUpload<Draft>(draft.id, slot, file, controller.signal, setProgress));
       } finally {
         upload.current = null;
         if (fileInput.current) fileInput.current.value = "";
@@ -435,7 +496,10 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
               <button className="button secondary" disabled={!!busy}
                 onClick={event => {
                   const panel = event.currentTarget.closest("details");
-                  void decision(item, item.permission === "terms_acceptance" ? "accept" : "grant", panel);
+                  const action = item.permission === "terms_acceptance" ? "accept" :
+                    item.permission === "third_party_photo_authorization" || item.permission === "child_data_representative_confirmation"
+                      ? "attest" : "grant";
+                  void decision(item, action, panel);
                 }}>Подтвердить</button>
               <button className="text-link" disabled={!!busy} onClick={() => decision(item, "decline")}>Отклонить</button>
             </div>}
@@ -449,7 +513,7 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
         </div>
       </details>)}
     </div>}
-    {approved && !draft.photo_ready && canEdit && <form className="account-form" onSubmit={event => {
+    {approved && !photoReady && canEdit && <form className="account-form" onSubmit={event => {
       event.preventDefault(); if (!busy) sendFile();
     }}>
       <label className="account-field">{working ? "Фотография" : "Синтетическая фотография"}
@@ -464,7 +528,7 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
         {upload.current && <button className="text-link" type="button" onClick={() => upload.current?.abort()}>Прервать загрузку</button>}
       </div>
     </form>}
-    {approved && draft.photo_ready && <>
+    {approved && photoReady && <>
       {previewUrl && <figure className={"account-postcard-preview " + draft.theme}>
         <figcaption>Предварительный просмотр</figcaption>
         <img src={previewUrl} alt="Нормализованная фотография для открытки" />
@@ -472,9 +536,9 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
       </figure>}
       {canEdit && <>
         <button className="text-link" disabled={!!busy} onClick={() => run("Готовим замену…", async () => {
-          setDraft(await api.commercePost<Draft>(route + "/photo-scope", { subject: "own_adult", previous_slot: draft.slot }));
+          setDraft(await api.commercePost<Draft>(route + "/photo-scope", { subject: "own_adult", previous_slot: slot }));
         })}>Заменить фото</button>
-        <form className="account-form" onSubmit={event => {
+        {main && <form className="account-form" onSubmit={event => {
           event.preventDefault();
           if (!busy) void run("Сохраняем пожелание…", async () => {
             setDraft(await api.commercePost<Draft>(photo + "/wish", { wish }));
@@ -487,9 +551,16 @@ function Editing({ api, draft, setDraft, available, wishLimit, reloadRights, wor
           <small>{Array.from(wish).length} / {wishLimit}</small>
           <button className="button secondary" disabled={!!busy || saved === wish || !wish.trim() ||
             Array.from(wish).length > wishLimit}>Сохранить пожелание</button>
-        </form>
+          {draft.theme === "builder" && !draft.blank_caption && <button type="button" className="text-link"
+            disabled={!!busy} onClick={() => run("Сохраняем открытку без надписи…", async () => {
+              setDraft(await api.commercePost<Draft>(photo + "/wish", { wish: "" }));
+              setSaved(""); setWish("");
+            })}>Оставить без надписи</button>}
+        </form>}
       </>}
-      {(canEdit || draft.error === "insufficient_image_credits") && draft.wish_ready && saved && saved === wish &&
+      {main && draft.photos.every(source => source.ready) &&
+        (canEdit || draft.error === "insufficient_image_credits") && draft.wish_ready &&
+        (saved || draft.blank_caption) && saved === wish &&
         <CheckoutReview api={api} route={route} available={available} product={draft.product} setDraft={setDraft} reloadRights={reloadRights} />}
 
     </>}

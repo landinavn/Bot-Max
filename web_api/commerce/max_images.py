@@ -8,6 +8,7 @@ import unicodedata
 from PIL import Image
 
 import image_service
+from config import POSTCARD_TEMPLATES
 from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt as newyear_prompt, load_style_reference
 from postcard_design import EVENTS, STYLES, SUBJECTS, TEMPLATE_GROUPS, build_prompt
 from web_api.security import APIError
@@ -17,15 +18,22 @@ from .render import VISION
 from .upload_storage import NORMAL_LIMIT, read_checked, thread_call
 
 OUTPUT_LIMIT = 2 * 1024**2
+DIRECT_TEMPLATES = {'morning': ('mode_goodmorning',), 'mother': ('mode_mother', 'mode_mother_bday'),
+                    'halloween': ('mode_halloween',), 'march': ('mode_8march',),
+                    'teacher': ('mode_teacher',), 'coach': ('mode_coach',)}
+TEMPLATE_OPTIONS = {**TEMPLATE_GROUPS, **{
+    event: tuple((POSTCARD_TEMPLATES[key]['name'], key) for key in keys) for event, keys in DIRECT_TEMPLATES.items()
+}}
+ROLE_TEMPLATES = frozenset({'mode_teacher', 'mode_coach'})
 
 
 def builder_catalog():
-    return dict(events=EVENTS, styles=STYLES, subjects=SUBJECTS, templates=TEMPLATE_GROUPS,
+    return dict(events=EVENTS, styles=STYLES, subjects=SUBJECTS, templates=TEMPLATE_OPTIONS,
                 max_people=MAX_REFERENCES, max_photos=MAX_REFERENCES)
 
 
 def _template(event, template):
-    return template in {name for _, name in TEMPLATE_GROUPS.get(event, ())}
+    return template in {name for _, name in TEMPLATE_OPTIONS.get(event, ())}
 
 
 def _bounded(value, limit):
@@ -36,7 +44,7 @@ def _bounded(value, limit):
 
 
 def card_design(event, *, has_photo, template=None, occasion=None, subject=None, style=None, details=None,
-                subject_custom=None):
+                subject_custom=None, theme_info=None):
     if not isinstance(event, str) or event not in EVENTS:
         raise APIError(422, 'invalid_card_design')
     if template is not None:
@@ -44,6 +52,9 @@ def card_design(event, *, has_photo, template=None, occasion=None, subject=None,
             raise APIError(422, 'invalid_card_design')
         if template.startswith('ny_'):
             return None
+        if template in DIRECT_TEMPLATES.get(event, ()):
+            info = _bounded(theme_info, image_service.MAX_THEME_INFO_LENGTH) if template in ROLE_TEMPLATES else None
+            return image_service.postcard_prompt(template, theme_info=info)
         return build_prompt({'template': template, 'photo': has_photo})
     if not isinstance(subject, str) or subject not in SUBJECTS or not isinstance(style, str) or style not in STYLES:
         raise APIError(422, 'invalid_card_design')
@@ -55,7 +66,7 @@ def card_design(event, *, has_photo, template=None, occasion=None, subject=None,
 
 def design_title(design):
     template = design.get('template')
-    return next((title for title, key in TEMPLATE_GROUPS.get(design['event'], ()) if key == template),
+    return next((title for title, key in TEMPLATE_OPTIONS.get(design['event'], ()) if key == template),
                 EVENTS[design['event']])
 
 
@@ -119,9 +130,11 @@ class MaxImageProvider:
         return await self._editor_call(self._generate, owner, order, operation.key, product,
                                        (photo,), prompt, text, mode, authorize)
 
-    async def generate_builder(self, design, photo, text, *, owner, order, operation, authorize):
-        return await self._editor_call(self.card, owner, order, operation.key, sources=(photo,),
-                                       people=1, age='adult_or_mixed', greeting=text, authorize=authorize, **design)
+    async def generate_builder(self, design, photos, text, *, owner, order, operation, authorize):
+        options = {'people': 1, 'age': 'adult_or_mixed', **design}
+        options.pop('photos', None)
+        return await self._editor_call(self.card, owner, order, operation.key, sources=photos,
+                                       greeting=text, authorize=authorize, **options)
 
     @staticmethod
     async def _editor_call(call, *args, **kwargs):
@@ -137,15 +150,17 @@ class MaxImageProvider:
             raise ProviderFailure('provider_timeout') from None
 
     async def card(self, owner, order, operation, *, event, sources, people, age, greeting, authorize,
-                   template=None, occasion=None, subject=None, style=None, details=None, subject_custom=None):
+                   template=None, occasion=None, subject=None, style=None, details=None, subject_custom=None,
+                   theme_info=None):
         group = CardGroup(people, age)
         if len(sources) > MAX_REFERENCES or len(sources) > people:
             raise APIError(422, 'invalid_card_design')
         if greeting is not None:
             image_service.validate_card_text(greeting)
         prompt = card_design(event, has_photo=bool(sources), template=template, occasion=occasion,
-                             subject=subject, style=style, details=details, subject_custom=subject_custom)
-        mode, reference = 'postcard_builder', None
+                             subject=subject, style=style, details=details, subject_custom=subject_custom, theme_info=theme_info)
+        mode = template if template in DIRECT_TEMPLATES.get(event, ()) else 'postcard_builder'
+        reference = None
         if prompt is None:
             if not sources:
                 raise APIError(422, 'photo_required')
@@ -155,6 +170,8 @@ class MaxImageProvider:
                 await thread_call(image_service._validate_newyear_style_reference, reference)
             prompt = newyear_prompt(name, group, len(sources), has_style_reference=reference is not None)
             mode = 'newyear_card'
+        elif sources and people > 1:
+            prompt += f' Show exactly {people} distinct participants from the supplied references. {group.composition}'
         prompt = image_service.finish_builder_prompt(prompt, has_photo=bool(sources))
         return await self._generate(owner, order, operation, 'postcards', sources, prompt, greeting, mode,
                                     authorize, reference=reference)

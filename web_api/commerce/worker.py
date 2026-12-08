@@ -12,7 +12,8 @@ from privacy.errors import PrivacyError
 from safe_logging import get_logger
 from web_api.security import APIError
 
-from .editor import binding, editor_row
+from . import card_materials
+from .editor import binding, editor_row, source_entry
 from .upload_storage import regular
 
 POLL_SECONDS = 0.35
@@ -36,11 +37,12 @@ class PostcardWorker:
         if previous is not None and previous['error'] != 'insufficient_image_credits':
             return row
         editor.active(row)
-        if not row['wish'] or not row['photo_sha256']:
+        if not card_materials.complete(row):
             raise APIError(409, 'draft_incomplete')
-        requirements = await editor.require(row)
-        async with editor.open_source(row):
-            pass
+        requirements = await editor.require_all(row)
+        for source in card_materials.source_rows(row):
+            async with editor.open_source(source):
+                pass
         frozen = binding(row, requirements)
         async with editor.store.write() as db:
             row = await editor.with_payment(db, await editor_row(db, owner, identifier))
@@ -130,28 +132,39 @@ class PostcardWorker:
         editor = self.editor
         owner, identifier = job['owner'], job['draft_id']
         row = await editor.read(owner, identifier)
-        asset, stored = None, None
+        sources = []
 
         async def allowed():
             fresh = await editor.read(owner, identifier)
-            permissions = await editor.requirements(fresh)
-            if (permissions is None or fresh['cancelled'] or editor.expired(fresh)
-                    or binding(fresh, permissions) != job['binding'] or asset is None):
-                return False
             try:
-                return await editor.check_source(fresh, asset, stored)
+                if fresh['cancelled'] or editor.expired(fresh) or not sources:
+                    return False
+                rows = card_materials.source_rows(fresh)
+                requirements = await editor.require_all(fresh)
+                if binding(fresh, requirements) != job['binding'] or len(rows) != len(sources):
+                    return False
+                for source, (asset, stored) in zip(rows, sources, strict=True):
+                    if not await editor.check_source(source, asset, stored):
+                        return False
+                return True
             except (APIError, PrivacyError):
                 return False
 
         error = None
         async with AsyncExitStack() as resources:
             try:
-                asset, stored = await resources.enter_async_context(editor.open_source(row, worker=True))
+                if row.get('card_materials'):
+                    entries = [source_entry(source) for source in card_materials.source_rows(row)]
+                    sources = await resources.enter_async_context(editor.private_media.open_sources(owner, entries))
+                else:
+                    sources = [await resources.enter_async_context(editor.open_source(row, worker=True))]
             except (APIError, PrivacyError):
                 # A missing input does not remove a started operation's dispatch fence.
                 pass
             try:
-                result = await editor.postcards.run(owner, identifier, allowed, allow_new=allow_new, input_asset=asset)
+                assets = tuple(asset for asset, _ in sources)
+                result = await editor.postcards.run(owner, identifier, allowed, allow_new=allow_new,
+                    input_asset=(assets if row.get('card_design') else assets[0] if assets else None))
             except APIError as exc:
                 if exc.code == 'generation_busy':
                     raise

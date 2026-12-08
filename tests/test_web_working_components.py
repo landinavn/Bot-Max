@@ -73,14 +73,23 @@ def test_production_privacy_uses_working_registry_without_enabling_commerce(tmp_
 
 
 def test_shared_card_design_uses_actual_max_prompts():
+    from config import POSTCARD_TEMPLATES
     from postcard_builder import build_prompt
+    from web_api.commerce.max_images import DIRECT_TEMPLATES, ROLE_TEMPLATES
 
     assert builder_catalog()['max_photos'] == 6
+    assert {name for group in builder_catalog()['templates'].values() for _, name in group} == set(POSTCARD_TEMPLATES)
     for event, group in builder_catalog()['templates'].items():
         for _, name in group:
             data = {'template': name, 'photo': True}
-            actual = card_design(event, template=name, has_photo=True)
-            assert actual is None if name.startswith('ny_') else actual == build_prompt(data)
+            details = 'Имя и занятие' if name in ROLE_TEMPLATES else None
+            actual = card_design(event, template=name, has_photo=True, theme_info=details)
+            if name.startswith('ny_'):
+                assert actual is None
+            elif name in DIRECT_TEMPLATES.get(event, ()):
+                assert actual == image_service.postcard_prompt(name, theme_info=details)
+            else:
+                assert actual == build_prompt(data)
     with pytest.raises(APIError):
         card_design('mother', template='mode_ny', has_photo=True)
 
@@ -406,7 +415,9 @@ async def test_kling_keeps_source_private_and_polls_saved_task(tmp_path):
 
 
 async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, link_env, monkeypatch):
+    import base64
     from dataclasses import replace
+    from datetime import datetime, timezone
     import httpx
     import os
 
@@ -418,7 +429,9 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
     from payment_receipts.split import Endpoint, listen
     from payment_receipts.guard import install_target_guard
     from test_max_link_api import ORIGIN, logged
+    from test_web_postcard_upload import action, consent_all, grant, upload, url, WISH
     from web_api.commerce.max_photos import MaxPhotoFulfillment
+    from web_api.commerce.private_adapter import BUCKET, PRINCIPAL, SyntheticS3
     from web_api.commerce.working import WorkingCommerce, WorkingProfile
 
     consent = tmp_path / 'working'
@@ -427,7 +440,13 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
         working_commerce=True, web_commerce_enabled=True, web_account_data_enabled=True,
         web_postcard_upload_enabled=True, web_postcard_ai_enabled=True, web_postcard_private_media_enabled=True,
         web_prodamus_enabled=True, payment_receipt_enforcement=True)
-    privacy = WorkingWebPrivacy(WorkingPrivacyRepository(settings.web_privacy_registry))
+    registry = WorkingPrivacyRepository(settings.web_privacy_registry)
+    bundle = []
+    for permission in Permission:
+        body = f'Синтетический документ {permission.value}.'
+        bundle.append((permission, 'synthetic-photo-tests-1', 'ru', sha256(body.encode()).hexdigest(), body))
+    DocumentRegistry(registry).install_approved(bundle, activate=True)
+    privacy = WorkingWebPrivacy(registry)
     await WebCheckoutStore(settings.database, hostname='fixture.payform.ru').install()
     async with connect(settings.database, 5) as db:
         await db.execute('CREATE TABLE live_payment_scope(identity TEXT PRIMARY KEY)')
@@ -445,9 +464,10 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
     monkeypatch.setenv(STATE, str(ledger))
     ensure_configured()
     config = Config('local-test', tmp_path/'unused', image_api_key='wire-test', image_model='gpt-image-1',
-                    private_media_registry=workspace/'provider-media.sqlite3', private_media_bucket='fixture-private',
+                    private_media_registry=workspace/'provider-media.sqlite3', private_media_bucket=BUCKET,
                     private_media_access_key_id='offline-test', private_media_secret_access_key='offline-test',
-                    private_media_storage_verified=True, private_media_enabled=True, ttapi_key='wire-test')
+                    private_media_storage_verified=True, private_media_enabled=True, ttapi_key='wire-test',
+                    private_media_principals=frozenset({PRINCIPAL}))
     profile = WorkingProfile(workspace, config, ('audio.example.test',),
         Endpoint(tmp_path/'links', os.getuid()), 'fixture.payform.ru', False)
     finance = ImageClient(Endpoint(tmp_path/'rights', os.getuid()))
@@ -457,6 +477,32 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
     await authority.install()
     working = WorkingCommerce(settings, privacy, finance, profile, approved_emails={'alice@example.test'},
                               clock=link_env.clock)
+    def storage_response(stage, value):
+        if stage == 'head':
+            return {**value, 'ETag': '"' + value['Metadata']['sha256'][:32] + '"',
+                    'LastModified': datetime.fromtimestamp(link_env.clock(), timezone.utc)}
+        return value
+
+    working.worker.editor.private_media.storage.client = SyntheticS3(workspace / 'fixture-objects', fault=storage_response)
+    raw_output = base64.b64encode(png((1024, 1536), 'navy')).decode()
+    reply = SimpleNamespace(status_code=200, json=lambda: {'data': [{'b64_json': raw_output}]})
+    edit = AsyncMock(return_value=SimpleNamespace(http_response=reply))
+    correct = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason='stop', message=SimpleNamespace(content=WISH))]))
+
+    @asynccontextmanager
+    async def image_client(cfg):
+        assert cfg is config
+        yield SimpleNamespace(images=SimpleNamespace(with_raw_response=SimpleNamespace(edit=edit)))
+
+    @asynccontextmanager
+    async def text_client(**kwargs):
+        assert kwargs['api_key'] == config.image_api_key and kwargs['max_retries'] == 0
+        yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=correct)))
+
+    monkeypatch.setattr(image_service, '_image_api_client', image_client)
+    monkeypatch.setattr(image_service, 'AsyncOpenAI', text_client)
+    monkeypatch.setattr('web_api.commerce.max_images.load_style_reference', lambda scene: None)
     from web_api.closed_runtime import ClosedSender
 
     app = create_app(settings, sender=ClosedSender(working.approved_emails, link_env.sender),
@@ -485,8 +531,10 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
             options = await browser.get(editor_path)
             assert options.status_code == 200, options.text
             assert options.json()['builder']['templates']['newyear'] == [list(item) for item in builder_catalog()['templates']['newyear']]
-            draft = {'theme': 'builder', 'idempotency_key': str(uuid4()),
-                     'design': {'event': 'newyear', 'template': 'ny_stage_stars'}}
+            draft = {'theme': 'builder', 'idempotency_key': str(uuid4()), 'design': {
+                'event': 'newyear', 'template': 'ny_stage_stars', 'people': 3,
+                'photos': ['own_adult', 'group_children'],
+            }}
             created = await browser.post(editor_path, headers=headers, json=draft)
             assert created.status_code == 200, created.text
             assert created.json()['title'] == 'Открытка · Сцена и золотые звёзды'
@@ -500,5 +548,34 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
             assert (await browser.post(editor_path, headers=headers, json=custom)).json()['error']['code'] == 'design_consent_required'
             assert (await browser.get('/api/v1/account/orders')).json()['items'][0]['id'] == created.json()['id']
             assert (await browser.get('/api/v1/commerce/postcards')).status_code == 404
+            first = created.json()
+            assert len(first['photos']) == 2 and first['photos'][0]['id'] == first['slot']
+            second = {**first, 'slot': first['photos'][1]['id']}
+            assert (await action(browser, headers, first)).json()['error']['code'] == 'draft_incomplete'
+            await consent_all(browser, headers, first)
+            transferred = await upload(browser, headers, first, png((160, 240), 'brown'))
+            assert transferred.status_code == 200, transferred.text
+            assert (await browser.post(url(first, '/wish'), headers=headers, json={'wish': WISH})).status_code == 200
+            await consent_all(browser, headers, second)
+            denied = await upload(browser, headers, second, png((160, 240), 'green'))
+            assert denied.json()['error']['code'] == 'photo_permission_required'
+            await grant(browser, headers, second, 'third_party_photo_authorization', 'attest')
+            await grant(browser, headers, second, 'child_data_representative_confirmation', 'attest')
+            transferred = await upload(browser, headers, second, png((160, 240), 'green'))
+            assert transferred.status_code == 200, transferred.text
+            assert all(photo['ready'] for photo in transferred.json()['photos'])
+            assert (await browser.get(url(second, '/preview'))).status_code == 200
+            owner = (await browser.get('/api/v1/me')).json()['id']
+            assert await authority.trial('web', owner, claim=True)
+            queued = await action(browser, headers, first)
+            assert queued.status_code == 202, queued.text
+            assert await working.worker.tick()
+            result = (await browser.get(editor_path + '/' + first['id'])).json()
+            assert result['state'] == 'ready', result
+            assert (await browser.get('/api/v1/account/works/' + result['work_id'] + '/download')).status_code == 200
+            assert await authority.available('web', owner, 'postcard') == 0
+            assert edit.await_count == 1 and correct.await_count == 1
+            assert 'exactly 3 distinct people' in edit.await_args.kwargs['prompt']
+            assert len(edit.await_args.kwargs['image']) == 2
             monkeypatch.setattr(working, 'approved_emails', frozenset({'someone-else@example.test'}))
             assert (await browser.get('/api/v1/commerce/packages')).status_code == 401

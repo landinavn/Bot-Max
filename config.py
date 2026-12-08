@@ -237,6 +237,8 @@ for _key, _title in {
     'mode_bday_young':'Детский / Молодым','mode_bday_old':'Для старших',
     'mode_bday_old_elegant':'Элегантный','mode_ny':'Классика','mode_ny_family':'Семейный',
     'mode_ny_cozy':'Уютный','mode_ny_fairytale':'Зимняя сказка','mode_ny_elegant':'Элегантный Новый год',
+    'mode_goodmorning':'С добрым утром','mode_mother':'Для мамы','mode_mother_bday':'На день рождения маме',
+    'mode_halloween':'Хэллоуин','mode_8march':'8 Марта','mode_teacher':'Учителям','mode_coach':'Тренерам',
 }.items():
     POSTCARD_TEMPLATES[_key]['name'] = _title
 from newyear_cards import TEMPLATES as _NEWYEAR_SCENES

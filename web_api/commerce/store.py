@@ -11,7 +11,8 @@ from web_api.account_data.repository import SNAPSHOT_VERSION, one
 from web_api.security import APIError
 
 BASE_VERSION = 'TEST-web-commerce-core-1'
-SCHEMA_VERSION = 'web-commerce-core-3'
+SCHEMA_VERSION = 'web-commerce-core-4'
+CARD_DESIGN_VERSION = 'web-commerce-core-3'
 IMAGE_PRODUCT_VERSION = 'TEST-web-commerce-core-2'
 EDITOR_VERSION = 'TEST-web-commerce-2'
 PREVIOUS_VERSION = 'TEST-web-commerce-1'
@@ -146,6 +147,21 @@ class Store:
                 marker = {'version': IMAGE_PRODUCT_VERSION}
             if marker == {'version': IMAGE_PRODUCT_VERSION}:
                 await db.execute('ALTER TABLE web_postcards ADD COLUMN card_design TEXT')
+                await db.execute('UPDATE web_commerce_format SET version=?', (CARD_DESIGN_VERSION,))
+                marker = {'version': CARD_DESIGN_VERSION}
+            if marker == {'version': CARD_DESIGN_VERSION}:
+                await db.execute('ALTER TABLE web_postcards ADD COLUMN blank_caption INTEGER NOT NULL DEFAULT 0 CHECK(blank_caption IN (0,1))')
+                await db.execute('ALTER TABLE web_postcard_materials ADD COLUMN position INTEGER CHECK(position BETWEEN 1 AND 6)')
+                await db.execute("ALTER TABLE web_postcard_materials ADD COLUMN kind TEXT NOT NULL DEFAULT 'own_adult' "
+                                 "CHECK(kind IN ('own_adult','third_party','child','group_adults','group_children'))")
+                await db.execute('ALTER TABLE web_postcard_materials ADD COLUMN checksum TEXT')
+                await db.execute('ALTER TABLE web_postcard_materials ADD COLUMN size INTEGER')
+                await db.execute('CREATE UNIQUE INDEX web_card_material_position ON web_postcard_materials(draft_id,position)')
+                await db.execute('''UPDATE web_postcard_materials AS m SET position=1,
+                    checksum=(SELECT photo_sha256 FROM web_postcards p WHERE p.id=m.draft_id),
+                    size=(SELECT photo_size FROM web_postcards p WHERE p.id=m.draft_id)
+                    WHERE EXISTS(SELECT 1 FROM web_postcards p WHERE p.id=m.draft_id
+                        AND p.card_design IS NOT NULL AND p.material_id=m.slot)''')
                 await db.execute('UPDATE web_commerce_format SET version=?', (SCHEMA_VERSION,))
             elif marker != {'version': SCHEMA_VERSION}:
                 raise ValueError('Unexpected TEST commerce schema.')
@@ -171,11 +187,13 @@ class Store:
 
 
 async def owned(db, table, owner, identifier):
+    from .card_materials import load
+
     table = {'postcard': 'web_postcards'}[table]
     row = await one(db, f'SELECT * FROM {table} WHERE owner=? AND id=?', (owner, identifier))
     if row is None:
         raise APIError(404, 'not_found')
-    return row
+    return await load(db, row)
 
 
 async def index_order(db, owner, identifier, source, title, created, *, product='postcards'):

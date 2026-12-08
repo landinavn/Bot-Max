@@ -11,6 +11,7 @@ from privacy.product_gate import ApprovedPolicy, ProductContext, ProductGate
 from privacy.requirements import Input, Stage
 from privacy.scope_mapping import MaterialSource, OrderSource, ScopeMapper
 from web_api.privacy_backend import document_summary
+from . import card_materials
 
 PRODUCT = Product.POSTCARDS
 REQUIRED = (Permission.PERSONAL_DATA, Permission.PHOTO, Permission.TERMS)
@@ -52,16 +53,37 @@ class PostcardPrivacy:
 
     def context(self, row, stage):
         actor, material = self.binding(row)
+        photo_inputs = IMAGE_INPUTS
+        if row.get('subject') in card_materials.SUBJECTS:
+            kind, extra = card_materials.SUBJECTS[row['subject']]
+            photo_inputs = TEXT_INPUTS | {kind}
+            if Permission.CHILD_REPRESENTATIVE in extra:
+                photo_inputs |= {Input.CHILD_PHOTO}
         return ProductContext(actor, self.product(row), material.order_id, material,
-                              TEXT_INPUTS if stage is Stage.BEFORE_TEXT_PROVIDER else IMAGE_INPUTS,
+                              TEXT_INPUTS if stage is Stage.BEFORE_TEXT_PROVIDER else photo_inputs,
                               stage, True, True)
+
+    def required(self, row):
+        return REQUIRED + card_materials.SUBJECTS.get(row.get('subject'), (None, ()))[1]
+
+    def allows_in_transaction(self, db, row, stage):
+        context = self.context(row, stage)
+        if not self.gate_for(row).allows_in_transaction(db, context):
+            return False
+        extras = self.required(row)[len(REQUIRED):]
+        return all(self.service.allows_in_transaction(db, context.actor, permission, context.scope)
+                   for permission in extras)
+
+    def permits_sources(self, db, row, stage):
+        return all(self.allows_in_transaction(db, source, stage) for source in card_materials.source_rows(row))
 
     def operation(self, row, lane):
         actor, scope = self.binding(row)
         material = (row['photo_sha256'], sha256(row['wish'].encode()).hexdigest(),
                     'TEST-postcard-editor-1') if row['editor'] else (row['photo'], row['wish'], 'TEST-postcard-privacy-1')
         if row.get('card_design'):
-            material += (sha256(row['card_design'].encode()).hexdigest(),)
+            material += (sha256(row['card_design'].encode()).hexdigest(), bool(row['blank_caption']),
+                         card_materials.fingerprints(row))
         return Operation.create('provider', f"web-postcard:{row['id']}:{lane}",
                                 actor.subject.identifier, scope.order_id, scope.material_id,
                                 row['theme'], *material, lane)
@@ -73,11 +95,12 @@ class PostcardPrivacy:
     def permissions(self, row):
         actor, scope = self.binding(row)
         result = []
-        for permission in REQUIRED:
+        for permission in self.required(row):
             latest, active, allowed = self.service.consent_status(actor, permission, scope)
             document = self.service.current_document(permission) if active else None
             withdrawal = (self.service.material_withdrawal_document(actor, permission, scope)
-                          if permission is not Permission.TERMS and latest and latest.action is Action.GRANT else None)
+                          if permission is not Permission.TERMS and latest
+                          and latest.action in (Action.GRANT, Action.ATTEST) else None)
             result.append({
                 'permission': permission, 'allowed': allowed,
                 'last_action': latest.action if latest else None,
@@ -89,9 +112,12 @@ class PostcardPrivacy:
 
     def challenge(self, row, permission, action, reference):
         actor, scope = self.binding(row)
-        allowed_actions = (Action.ACCEPT, Action.DECLINE) if permission is Permission.TERMS else (
-            Action.GRANT, Action.DECLINE, Action.REVOKE)
-        if permission not in REQUIRED or action not in allowed_actions:
+        if permission is Permission.TERMS:
+            allowed_actions = (Action.ACCEPT, Action.DECLINE)
+        else:
+            positive = Action.GRANT if permission in REQUIRED else Action.ATTEST
+            allowed_actions = (positive, Action.DECLINE, Action.REVOKE)
+        if permission not in self.required(row) or action not in allowed_actions:
             raise PrivacyAccessDenied('Invalid TEST postcard permission action.')
         document = (self.service.material_withdrawal_document(actor, permission, scope) if action is Action.REVOKE
                     else self.service.current_document(permission))
@@ -104,7 +130,7 @@ class PostcardPrivacy:
     def decide(self, row, token, *, withdrawal):
         actor, scope = self.binding(row)
         result = self.service.consume_challenge_token(actor, token, permits=lambda permission, bound, action:
-            permission in REQUIRED and bound == scope
+            permission in self.required(row) and bound == scope
             and (action is Action.REVOKE) == withdrawal
             and not (permission is Permission.TERMS and withdrawal))
         if result.event.scope != scope:

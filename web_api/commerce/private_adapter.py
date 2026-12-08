@@ -1,7 +1,7 @@
 """Account-scoped TEST PrivateMedia through an isolated S3-compatible client."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -177,18 +177,32 @@ class AccountPostcardMedia:
 
     @asynccontextmanager
     async def open_asset(self, owner, entry, *, worker=False):
-        stored = await self.metadata(owner, entry)
         async with (self.worker_read if worker else self.downloads):
-            with tempfile.TemporaryDirectory(prefix='asset-', dir=self.cache) as directory:
-                path = Path(directory) / 'webp'
-                try:
-                    await thread_call(self.storage.download_file, PREFIX+stored.identifier,
-                                      self.access(owner, entry['order_id']), path, limit=NORMAL_LIMIT)
-                    if not await self.still_allowed(owner, entry, stored):
-                        raise APIError(409, 'material_unavailable')
-                    yield Asset(path, 'image', stored.size, version(path.stat()), stored.sha256), stored
-                except (MediaError, OSError):
-                    raise APIError(409, 'material_unavailable') from None
+            async with self._buffer_asset(owner, entry) as pair:
+                yield pair
+
+    @asynccontextmanager
+    async def open_sources(self, owner, entries):
+        from newyear_cards import MAX_REFERENCES
+
+        if not 1 <= len(entries) <= MAX_REFERENCES:
+            raise APIError(409, 'material_unavailable')
+        async with self.worker_read, AsyncExitStack() as buffers:
+            yield [await buffers.enter_async_context(self._buffer_asset(owner, entry)) for entry in entries]
+
+    @asynccontextmanager
+    async def _buffer_asset(self, owner, entry):
+        stored = await self.metadata(owner, entry)
+        with tempfile.TemporaryDirectory(prefix='asset-', dir=self.cache) as directory:
+            path = Path(directory) / 'webp'
+            try:
+                await thread_call(self.storage.download_file, PREFIX+stored.identifier,
+                                  self.access(owner, entry['order_id']), path, limit=NORMAL_LIMIT)
+                if not await self.still_allowed(owner, entry, stored):
+                    raise APIError(409, 'material_unavailable')
+                yield Asset(path, 'image', stored.size, version(path.stat()), stored.sha256), stored
+            except (MediaError, OSError):
+                raise APIError(409, 'material_unavailable') from None
 
     async def still_allowed(self, owner, entry, stored):
         return await self.metadata(owner, entry) == stored

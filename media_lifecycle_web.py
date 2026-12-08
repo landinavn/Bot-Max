@@ -195,19 +195,24 @@ def minimize_unpaid_drafts(database, registry, *, now, products, held):
         editor_fields = {row[1] for row in db.execute('PRAGMA table_info(web_postcards)')}
         design_assign = ',card_design=NULL' if 'card_design' in editor_fields else ''
         design_condition = ' OR card_design IS NOT NULL' if design_assign else ''
+        if 'blank_caption' in editor_fields:
+            design_assign += ',blank_caption=0'
         expired_editors = db.execute('''UPDATE web_postcards AS c SET wish='',photo='',photo_sha256=NULL,photo_size=NULL'''
               + design_assign + '''
               WHERE (wish!='' OR photo!='' OR photo_sha256 IS NOT NULL OR photo_size IS NOT NULL'''
               + design_condition + ''')
                 AND (c.owner,c.id) IN (''' + EXPIRED_UNPAID_EDITOR + product_filter + ''')
                 AND NOT EXISTS(SELECT 1 FROM web_service_drafts d
-                    WHERE d.owner=c.owner AND d.source_draft=c.id AND d.stage!='ready')''', (now, *approved)).rowcount
+                    WHERE d.owner=c.owner AND d.source_draft=c.id AND d.stage!='ready') RETURNING id''',
+            (now, *approved)).fetchall()
+        if expired_editors and 'checksum' in {row[1] for row in db.execute('PRAGMA table_info(web_postcard_materials)')}:
+            db.executemany('UPDATE web_postcard_materials SET checksum=NULL,size=NULL WHERE draft_id=?', expired_editors)
         expired_fulfillment = 0
         if {'web_fulfillment_orders','web_fulfillment_slots'} <= tables:
             expired_fulfillment = db.execute('''UPDATE web_fulfillment_orders SET stage='expired',details=''
                 WHERE stage='draft' AND (owner,id) IN (''' + EXPIRED_UNPAID_FULFILLMENT + product_filter + ')',
                                              (now, *approved)).rowcount
-        return expired_editors + expired_services + expired_fulfillment
+        return len(expired_editors) + expired_services + expired_fulfillment
 
 
 def pending_web_refs(database, registry, *, now, image_seconds=RESULT_WINDOW, audiovisual_seconds=LEGACY_WEB_AUDIO_WINDOW):

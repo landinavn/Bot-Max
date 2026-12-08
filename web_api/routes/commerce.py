@@ -91,9 +91,10 @@ class PostcardOptions(StrictSchema):
 
 
 class ScopedPermission(StrictSchema):
-    permission: Literal['personal_data_processing', 'photo_processing', 'terms_acceptance']
+    permission: Literal['personal_data_processing', 'photo_processing', 'terms_acceptance',
+                        'third_party_photo_authorization', 'child_data_representative_confirmation']
     allowed: bool
-    last_action: Literal['grant', 'accept', 'decline', 'revoke'] | None
+    last_action: Literal['grant', 'accept', 'attest', 'decline', 'revoke'] | None
     document: DocumentDetail | None
     withdrawal_document: DocumentDetail | None
 

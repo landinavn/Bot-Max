@@ -13,6 +13,7 @@ from auth.errors import InvalidSession
 from privacy.errors import PrivacyError
 from privacy.models import Action, DocumentRef, Permission
 from web_api.account_data.media import stream
+from web_api.commerce.card_materials import complete
 from web_api.commerce.render import THEMES, VISION
 from web_payment_checkout import image_offers
 from web_api.commerce.trial import eligible_for_trial
@@ -32,6 +33,7 @@ router = APIRouter(prefix='/api/v1/commerce/editor', tags=['TEST postcard editor
 
 ImageProduct = Literal['postcard','vision_board']
 EditorTheme = Literal['winter','lights','travel','home','career','custom','builder']
+PhotoKind = Literal['own_adult','third_party','child','group_adults','group_children']
 
 
 class CardDesign(StrictSchema):
@@ -42,6 +44,10 @@ class CardDesign(StrictSchema):
     subject_custom: Annotated[str, Field(max_length=120)] | None = None
     style: Annotated[str, Field(max_length=32)] | None = None
     details: Annotated[str, Field(max_length=2000)] | None = None
+    theme_info: Annotated[str, Field(max_length=500)] | None = None
+    people: Annotated[int, Field(ge=1, le=6)] | None = None
+    age: Literal['children','teen','adult_or_mixed'] | None = None
+    photos: Annotated[list[PhotoKind], Field(min_length=1, max_length=6)] | None = None
 
 
 class Create(StrictSchema):
@@ -57,7 +63,13 @@ class PhotoScope(StrictSchema):
 
 
 class Wish(StrictSchema):
-    wish: Annotated[str, Field(min_length=1, max_length=600)]
+    wish: Annotated[str, Field(max_length=600)]
+
+
+class DraftPhoto(StrictSchema):
+    id: UUIDText
+    subject: PhotoKind
+    ready: bool
 
 
 class Draft(StrictSchema):
@@ -68,8 +80,10 @@ class Draft(StrictSchema):
     expires_at: int
     state: Literal['draft', 'queued', 'running', 'blocked', 'unknown', 'ready', 'expired', 'cancelled']
     slot: UUIDText | None
+    photos: list[DraftPhoto]
     photo_ready: bool
     wish_ready: bool
+    blank_caption: bool
     locked: bool
     work_id: UUIDText | None
     error: Literal['insufficient_image_credits', 'reconciliation_required', 'provider_blocked',
@@ -106,6 +120,8 @@ class BuilderOptions(StrictSchema):
     styles: dict[str, str]
     subjects: dict[str, str]
     templates: dict[str, list[tuple[str, str]]]
+    max_people: int
+    max_photos: int
 
 
 def worker(request):
@@ -132,7 +148,7 @@ async def options(request: Request, product: ImageProduct = 'postcard'):
         from web_api.commerce.max_images import builder_catalog
 
         catalog = builder_catalog()
-        builder = {key: catalog[key] for key in ('events', 'styles', 'subjects')}
+        builder = {key: catalog[key] for key in ('events', 'styles', 'subjects', 'max_people', 'max_photos')}
         builder['templates'] = {event: list(templates) for event, templates in catalog['templates'].items()}
         themes = {'builder': 'Конструктор открыток', **themes}
     return {'themes': themes, 'latest': await editor.status(row) if row else None, 'wish_limit': 200 if editor.private_media else 300,
@@ -273,7 +289,7 @@ async def preview(request: Request, identifier: UUIDText, slot: UUIDText):
 async def read_wish(request: Request, identifier: UUIDText, slot: UUIDText):
     authenticated = await owner(request)
     wish = await worker(request).editor.read_wish(authenticated, identifier, slot)
-    if not wish:
+    if wish is None:
         raise APIError(404, 'not_found')
     return {'wish': wish}
 
@@ -318,9 +334,9 @@ async def _draft_checkout(request, identifier, body):
     editor = worker(request).editor
     row = await editor.read(authenticated, identifier)
     editor.active(row)
-    if not row['wish'] or not row['photo_sha256']:
+    if not complete(row):
         raise APIError(409, 'draft_incomplete')
-    await editor.require(row)
+    await editor.require_all(row)
     backend = request.app.state.commerce
     if not await backend.consent.terms(authenticated):
         raise APIError(409, 'terms_required')

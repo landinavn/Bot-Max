@@ -110,6 +110,36 @@ async def test_unknown_provider_submission_is_not_replayed(tmp_path):
         assert calls == 1
 
 
+async def test_song_reuses_durable_audio_after_interrupted_publication(tmp_path, monkeypatch):
+    now = [1796385600]
+    app = await make_preview(tmp_path, upload_enabled=True, clock=lambda: now[0])
+    async with client(app) as c:
+        _, headers = await login(c, app, 'empty@example.test')
+        path, checkout = await purchase(c, headers)
+        jobs = app.state.commerce.service_orders
+        assert await jobs.tick()
+        finish = jobs._finish
+
+        async def interrupted(*args):
+            raise OSError('synthetic interruption after saving')
+
+        monkeypatch.setattr(jobs, '_finish', interrupted)
+        with pytest.raises(OSError, match='synthetic interruption'):
+            await jobs.tick()
+        monkeypatch.setattr(jobs, '_finish', finish)
+
+        async def no_provider_calls(*args):
+            pytest.fail('A verified saved file must be reused')
+
+        monkeypatch.setattr(jobs.provider, 'poll', no_provider_calls)
+        monkeypatch.setattr(jobs.provider, 'submit', no_provider_calls)
+        now[0] += 4
+        assert await jobs.tick()
+        result = (await c.get(path)).json()
+        assert result['stage'] == 'ready' and result['checkout']['id'] == checkout['id']
+        assert (await c.get('/api/v1/account/works/' + result['work_id'] + '/download')).status_code == 200
+
+
 @pytest.mark.parametrize('mode,amount,expiry', [('direct', 29900, None), ('upsell', 14900, None),
                                                ('upsell', 14900, 'legacy'), ('upsell', 14900, 'retained')])
 async def test_musical_card_owned_input_and_paid_video(tmp_path, monkeypatch, mode, amount, expiry):
@@ -175,6 +205,7 @@ async def test_musical_card_owned_input_and_paid_video(tmp_path, monkeypatch, mo
             resumed = (await c.get(path)).json()
             assert resumed['stage'] == 'checkout' and not resumed['source_ready']
             assert resumed['checkout']['id'] == checkout_id and resumed['checkout']['state'] == 'paid'
+            jobs.provider.poll = no_second_song
             replacement = await prepared(c, headers)
             attach = await c.post(path + '/media', headers=headers, json={'source_draft':replacement['id']})
             assert attach.status_code == 200 and attach.json()['source_ready'], attach.text

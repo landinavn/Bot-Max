@@ -178,6 +178,12 @@ try {
       await button(page, "Подтвердить TEST-оплату").click();
       await page.getByText("Оплата подтверждена. Фото и пожелание сохранены.").waitFor();
       assert.equal(await page.getByLabel("Ваше пожелание").inputValue(), wishes);
+      await page.goto(base + "/account/orders");
+      const saved = page.getByText(`Новогодняя открытка · ${themeChoice === "winter" ? "Морозное утро" : "Тепло зимних огней"}`, { exact: true });
+      await saved.click();
+      await page.getByRole("link", { name: "Открыть в редакторе", exact: true }).click();
+      await page.getByText("Оплата подтверждена. Фото и пожелание сохранены.").waitFor();
+      assert.equal(await page.getByLabel("Ваше пожелание").inputValue(), wishes);
       credit = 1;
     } else {
       await page.reload();

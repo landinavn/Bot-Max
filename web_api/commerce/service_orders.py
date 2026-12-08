@@ -20,6 +20,7 @@ from media_retention_policy import LEGACY_WEB_AUDIO_WINDOW
 from media_scratch import temporary_media
 from media_service import render_musical_files
 from personal_song import build_request, validate_lyrics
+from private_media import MediaError
 from privacy.models import Actor, Permission, Scope
 from song_review import VOICES
 from web_api.security import APIError
@@ -392,12 +393,18 @@ class ServiceOrders:
                 await db.execute("UPDATE web_service_drafts SET stage='polling',provider_job=?,updated=? WHERE id=? AND stage='submitting'",
                                  (job, self.store.now() - 3, identifier))
             return True
+        kind = 'video' if row['product'] in MUSICAL else 'audio'
+        saved = await self._verified_output(row, row['asset'], kind, key)
+        if saved is not None:
+            if await self.allowed(owner):
+                await self._finish(row, saved.sha256, saved.size)
+            return True
         try:
             if row['audio_work']:
                 async with self._paid_input(row, 'audio_work') as (asset, _):
                     data = await thread_call(self._read_bytes, asset)
             else:
-                data = await self.provider.poll(row, lambda: self.allowed(owner))
+                data = await self._provider_audio(row)
         except SongRejected:
             async with self.store.write() as db:
                 current = await self._read(db, owner, identifier)
@@ -433,6 +440,35 @@ class ServiceOrders:
     def _read_bytes(asset):
         with read_checked(asset.path, asset.version) as file:
             return file.read(24 * 1024 * 1024 + 1)
+
+    async def _provider_audio(self, row):
+        owner, identifier = row['owner'], row['id']
+        authorize = lambda: self.allowed(owner)
+        if row['product'] not in MUSICAL:
+            return await self.provider.poll(row, authorize)
+        # A paid card can await a replacement photo after the provider's original
+        # download URL expires. Reuse an owner-scoped copy in the existing registry.
+        key = f'web-service:{identifier}:provider-audio'
+        asset_id = sha256(key.encode()).hexdigest()[:32]
+        media = self.commerce.data.media
+        asset = await self._verified_output(row, asset_id, 'audio', key)
+        if asset is None:
+            data = await self.provider.poll(row, authorize)
+            if data is None or not await authorize():
+                return None
+            if not isinstance(data, bytes) or not 0 < len(data) <= 24 * 1024 * 1024:
+                raise ValueError('Invalid provider audio')
+            await thread_call(save_private, media, asset_id, owner, identifier,
+                              key, data, self.store.now(), retry=True, kind='audio')
+            return data
+        return await thread_call(self._read_bytes, asset) if await authorize() else None
+
+    async def _verified_output(self, row, asset, kind, key):
+        try:
+            return await thread_call(self.commerce.data.media._asset, row['owner'], row['id'],
+                                     {'asset_id': asset, 'kind': kind, 'operation_id': key})
+        except (APIError, MediaError, OSError):
+            return None
 
     async def _render_music(self, row, data):
         with temporary_media(prefix='web-music-') as directory:
@@ -487,14 +523,23 @@ class ServiceOrders:
         if not isinstance(data, bytes) or not 0 < len(data) <= (32 if musical else 24) * 1024 * 1024:
             raise ValueError('Invalid song result')
         owner, identifier = row['owner'], row['id']
-        key, now = f'web-service:{identifier}', self.store.now()
         checksum, size = await thread_call(save_private, self.commerce.data.media, row['asset'], owner, identifier,
-                                           key, data, now, kind=kind, retry=True)
+                                           f'web-service:{identifier}', data, self.store.now(), kind=kind, retry=True)
+        if not await self.allowed(owner):
+            await self._hold(row)
+            return
+        await self._finish(row, checksum, size)
+
+    async def _finish(self, row, checksum, size):
+        musical = row['product'] in MUSICAL
+        kind = 'video' if musical else 'audio'
+        owner, identifier = row['owner'], row['id']
+        key, now = f'web-service:{identifier}', self.store.now()
         async with self.store.write() as db:
             current = await self._read(db, owner, identifier)
             if current['stage'] == 'ready':
                 return
-            if current['stage'] != 'polling':
+            if current['stage'] != 'polling' or current['reservation'] != row['reservation']:
                 raise APIError(409, 'reconciliation_required')
             await self.ledger._transition_in(db, owner, row['reservation'], 'committed', key + ':commit',
                                              VerifiedOutcome('success', checksum))

@@ -11,6 +11,11 @@ from entitlements.models import Reservation, VerifiedOutcome, token
 from entitlements.repository import one, rows
 
 ACTIVE = "('reserved','submitting','uncertain')"
+CONFIRMED_MAX = '''SELECT i.account_id,i.provider_subject AS subject FROM account_identities i
+    WHERE i.provider='max' AND i.verified_at IS NOT NULL AND EXISTS (
+        SELECT 1 FROM account_link_operations o WHERE o.account_id=i.account_id
+        AND CAST(o.max_user_id AS TEXT)=i.provider_subject AND o.state='completed'
+        AND o.max_claimed_at IS NOT NULL AND o.max_confirmed_at IS NOT NULL AND o.completed_at IS NOT NULL)'''
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS shared_max_image_reservations (
     id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, max_user INTEGER NOT NULL,
@@ -38,7 +43,7 @@ async def install(db):
 
 
 async def max_link(db, owner):
-    match = await one(db, "SELECT provider_subject AS subject FROM account_identities WHERE account_id=? AND provider='max' AND verified_at IS NOT NULL", (owner,))
+    match = await one(db, CONFIRMED_MAX + ' AND i.account_id=?', (owner,))
     if not match:
         return None
     value = match['subject']
@@ -48,7 +53,7 @@ async def max_link(db, owner):
 
 
 async def account_for_max(db, user):
-    match = await one(db, "SELECT account_id FROM account_identities WHERE provider='max' AND provider_subject=? AND verified_at IS NOT NULL", (str(user),))
+    match = await one(db, CONFIRMED_MAX + ' AND i.provider_subject=?', (str(user),))
     return match['account_id'] if match else None
 
 
@@ -75,6 +80,11 @@ async def verified_web_lots(repo, db, owner):
 
     events = await rows(db, 'SELECT id,source,external_id FROM entitlement_events WHERE account_id=?', (owner,))
     claimed = await one(db, 'SELECT 1 FROM web_trial_claims WHERE owner=?', (owner,))
+    linked = await max_link(db, owner)
+    if linked is not None and claimed:
+        trial = await one(db, 'SELECT free_trial_used FROM users WHERE user_id=?', (linked,))
+        if trial is None or trial['free_trial_used']:
+            claimed = None
     guarded = await one(db, "SELECT 1 FROM sqlite_schema WHERE name='payment_target_events'")
     proven = set()
     for event in events:

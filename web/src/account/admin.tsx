@@ -24,6 +24,8 @@ type Report = {
   service_jobs: { product: string; stage: string; count: number }[];
   max_orders: { product: string; stage: string; count: number }[];
   open_payment_reviews: { source: string; count: number }[];
+  web_refunds: { pending: number; confirmed: number; amount_kopecks: number } | null;
+  max_studio_costs: { jobs: number; reconciled: number; usd_micros: number | null } | null;
   media_lifecycle?: { files: number; deleted: number; manual_holds: number; errors: number; confirmed_freed_bytes: number;
     scheduler: { observed: number; mode: string; eligible: number; unsupported: number; main_verified: number; private_verified: number } | null } | null;
 };
@@ -84,6 +86,13 @@ export function AdminReport({ api }: { api: AccountApi }) {
         Покупателей — {channel.buyers}, повторно купили за период — {channel.repeat_buyers}.
         Средний чек — {money.format((channel.average_kopecks ?? 0) / 100)}.</p>)}
       <a className="text-link" href={"/api/v1/admin/commerce.csv" + (query ? "?" + query : "")} download>Скачать CSV</a>
+      {data.web_refunds && <><h3>Возвраты Web</h3>
+        <p>Подтверждено за период — {data.web_refunds.confirmed} на {money.format(data.web_refunds.amount_kopecks / 100)}.
+          Ожидают сверки — {data.web_refunds.pending}.</p></>}
+      {data.max_studio_costs && <><h3>Расходы Мультстудии MAX</h3>
+        <p>Сверено заданий — {data.max_studio_costs.reconciled} из {data.max_studio_costs.jobs}.
+          {data.max_studio_costs.usd_micros === null ? " Сумма пока не подтверждена." :
+            ` По сверенным заданиям — ${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 6 }).format(data.max_studio_costs.usd_micros / 1e6)} USD.`}</p></>}
       <h3>Открытые платёжные сверки</h3>
       {data.open_payment_reviews.length ? <ul>{data.open_payment_reviews.map(entry => <li key={entry.source}>
         {entry.source === "unknown" ? "Канал уточняется" : entry.source === "max" ? "MAX" : "Web"} · {entry.count}

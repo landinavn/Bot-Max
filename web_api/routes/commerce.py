@@ -136,9 +136,9 @@ def draft_view(row):
 async def packages(request: Request):
     authenticated = await owner(request)
     backend = request.app.state.commerce
-    return {'items': [asdict(item) for item in image_offers(int(backend.payment.scope.web.clock())).values()],
+    return {'items': [asdict(item) for item in image_offers(int(backend.payment.web.clock())).values()],
             'terms_accepted': await backend.consent.terms(authenticated),
-            'sales_open': backend.payment.scope.web.issue_enabled,
+            'sales_open': backend.payment.web.issue_enabled,
             'generation_enabled': request.app.state.settings.web_postcard_generation_enabled,
             'editor_enabled': request.app.state.settings.web_postcard_upload_enabled}
 

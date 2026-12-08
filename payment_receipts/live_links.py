@@ -25,7 +25,9 @@ def link_action(scope, *, issue_enabled):
         raise ValueError('Expected the witnessed live payment authority')
 
     async def create(data):
-        if (set(data) != {'owner', 'order_num'} or not _uuid(data['owner'])
+        read_status = data.get('action') == 'status'
+        fields = {'owner', 'order_num', 'action'} if read_status else {'owner', 'order_num'}
+        if (set(data) != fields or not _uuid(data['owner'])
                 or not isinstance(data['order_num'], str) or not data['order_num'].startswith('web-')
                 or not _uuid(data['order_num'][4:])):
             raise ValueError('Invalid Web link request')
@@ -33,6 +35,10 @@ def link_action(scope, *, issue_enabled):
         owner, order_num = data['owner'], data['order_num']
         now = int(scope.clock())
         view = await scope.web.store.checkout_view(owner, order_num, now)
+        if read_status:
+            if view is None:
+                raise ValueError('No saved order for this Web owner')
+            return await scope.registry.order_state(order_num)
         intent = await scope.web.store.issued_intent(order_num, paid_at=now)
         if not intent or not view or view.intent != intent:
             raise ValueError('No valid stored attempt for this Web owner')
@@ -107,3 +113,10 @@ class SplitWebCheckout(WebCheckoutService):
         if not self.issue_enabled:
             return await self.return_status(owner, order_num)
         return await issue_link(self.store, self.endpoint, owner, order_num, now=self.clock)
+
+    async def order_state(self, owner, order_num):
+        state = await request_role(self.endpoint, {'action': 'status', 'owner': owner, 'order_num': order_num},
+                                   timeout=LINK_TIMEOUT)
+        if state not in (None, 'settled', 'received', 'settlement_pending', 'reconciliation_required'):
+            raise RegistryUnavailable('Unexpected checkout state')
+        return state

@@ -43,6 +43,8 @@ async def snapshot(scope, start, end):
     buyers = defaultdict(lambda: defaultdict(int))
     paid_max = set()
     max_orders = []
+    max_studio_costs = None
+    refunds = None
 
     def add(channel, product, owner, amount):
         entry = amounts[channel, product]
@@ -69,6 +71,11 @@ async def snapshot(scope, start, end):
                 paid_max.add(receipt)
                 add('max', product, item['user_id'], item['amount_kopecks'])
         registered_max = (await rows(db, 'SELECT COUNT(*) AS count FROM users'))[0]['count']
+        if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='cartoon_jobs'"):
+            max_studio_costs = (await rows(db, '''SELECT COUNT(*) AS jobs, COUNT(actual) AS reconciled,
+                SUM(actual) AS usd_micros FROM cartoon_jobs WHERE status IN ('done','manual','failed')
+                AND CAST(strftime('%s',created_at) AS INTEGER)>=? AND CAST(strftime('%s',created_at) AS INTEGER)<?''',
+                                          (start,end)))[0]
 
     def receipt_snapshot(db, _):
         paid = [tuple(item) for item in db.execute('''SELECT order_num,receipt,product FROM receipts
@@ -110,6 +117,12 @@ async def snapshot(scope, start, end):
         if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_postcards'"):
             jobs.extend(await rows(db, '''SELECT product,state AS stage,COUNT(*) AS count FROM web_postcards
                 WHERE cancelled=0 GROUP BY product,state ORDER BY product,state'''))
+        if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='web_verified_refunds'"):
+            refunds = (await rows(db, '''SELECT
+                COUNT(CASE WHEN state='held' THEN 1 END) AS pending,
+                COUNT(CASE WHEN state='confirmed' AND resolved>=? AND resolved<? THEN 1 END) AS confirmed,
+                COALESCE(SUM(CASE WHEN state='confirmed' AND resolved>=? AND resolved<? THEN amount END),0) AS amount_kopecks
+                FROM web_verified_refunds''', (start,end,start,end)))[0]
     combined = defaultdict(int)
     for channel, owners in buyers.items():
         for owner, number in owners.items():
@@ -120,7 +133,8 @@ async def snapshot(scope, start, end):
                             if source == channel) for channel in buyers}
     return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
             'web_accounts': registered_web, 'linked': len(links), 'service_jobs': jobs,
-            'max_orders': max_orders, 'open_payment_reviews': reviews,
+            'max_orders': max_orders, 'open_payment_reviews': reviews, 'web_refunds':refunds,
+            'max_studio_costs':max_studio_costs,
             'totals': purchase_summary(combined, sum(revenue.values())),
             'channels': [dict(channel=channel, **purchase_summary(owners, revenue[channel]))
                          for channel, owners in sorted(buyers.items())],

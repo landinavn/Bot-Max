@@ -9,12 +9,15 @@ import pytest
 import database
 from accounts import AccountRepository
 from accounts.migrations import migrate
+from entitlements.errors import InsufficientRights, InvalidOperation
+from entitlements.models import VerifiedOutcome
 from payment_receipts.ed25519 import public_pin
 from payment_receipts.guard import install_target_guard
 from payment_receipts.live import LiveSettlement
 from payment_receipts.live_links import SplitWebCheckout, link_action
 from payment_receipts.split import Endpoint, SplitPayment, Writer, signer_action, writer_action
 from payment_receipts.witness import IndependentWitness
+from payment_receipts.web_refunds import WebRefunds
 from prodamus import ProdamusPayments, sign_payload
 from web_api.commerce.core_checkout import CoreCheckout
 from web_payment_checkout import ProdamusPayform
@@ -141,6 +144,31 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     assert await scope.ledger.get_available(owner, 'image_credit', 'postcard') == 3
 
     if broker:
+        split_projection = CoreCheckout(checkout_service, web_db)
+        assert await split_projection.display(checkout) == 'paid'
+        with pytest.raises(ValueError):
+            await dispatch({'action':'status','owner':str(uuid4()),'order_num':receipt['order_num']})
+
+        repository = WebRefunds.at(web_db)
+        grant = await scope.ledger.reserve(owner,'image_credit','postcard',1,generation_ref='used',idempotency_key='used:reserve')
+        await scope.ledger.commit(owner,grant.id,verification=VerifiedOutcome('success','saved'),idempotency_key='used:commit')
+        refund_id = str(uuid4())
+        with pytest.raises(InvalidOperation,match='использованы'):
+            await repository.hold(owner,receipt['order_num'],3,refund_id)
+        hold = await repository.hold(owner,receipt['order_num'],2,refund_id)
+        assert (hold['state'],hold['amount']) == ('held',13266)
+        assert await scope.ledger.get_available(owner,'image_credit','postcard') == 0
+        with pytest.raises(InsufficientRights):
+            await scope.ledger.reserve(owner,'image_credit','postcard',1,generation_ref='after',idempotency_key='after:reserve')
+        with pytest.raises(InvalidOperation,match='Сумма'):
+            await repository.complete(refund_id,confirmation=True,evidence='verified-refund',amount=13265)
+        assert await repository.hold(owner,receipt['order_num'],2,refund_id) == hold
+        confirmed = await repository.complete(refund_id,confirmation=True,evidence='verified-refund',amount=13266)
+        assert confirmed['state'] == 'confirmed'
+        assert await WebRefunds.at(web_db).complete(refund_id,confirmation=True,evidence='verified-refund',amount=13266) == confirmed
+        await scope.receive(receipt, receipt_signature)
+        assert await scope.ledger.get_available(owner,'image_credit','postcard') == 0
+
         original = LocalPayformReply.content
 
         async def lost(self, size):

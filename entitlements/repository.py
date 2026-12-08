@@ -156,12 +156,24 @@ class EntitlementRepository:
         return tuple(r['id'] for r in await rows(db, 'SELECT id FROM entitlement_grants WHERE event_id=? ORDER BY rowid', (eid,)))
 
     async def _lots(self, db, owner):
-        return await rows(db, '''SELECT g.*,
+        lots = await rows(db, '''SELECT g.*,
             COALESCE(SUM(CASE WHEN r.state IN ('reserved','submitting','uncertain') THEN a.quantity ELSE 0 END),0) AS reserved,
             COALESCE(SUM(CASE WHEN r.state='committed' THEN a.quantity ELSE 0 END),0) AS consumed
             FROM entitlement_grants g LEFT JOIN entitlement_allocations a ON a.grant_id=g.id
             LEFT JOIN entitlement_reservations r ON r.id=a.reservation_id
             WHERE g.account_id=? GROUP BY g.id ORDER BY g.expires_at IS NULL,g.expires_at,g.created_at,g.id''', (owner,))
+        if await one(db, "SELECT 1 FROM sqlite_schema WHERE name='web_verified_refunds'"):
+            adjustments = await rows(db, '''SELECT grant_id,
+                SUM(CASE WHEN state='held' THEN units ELSE 0 END) AS refund_held,
+                SUM(CASE WHEN state='confirmed' THEN units ELSE 0 END) AS refunded
+                FROM web_verified_refunds WHERE owner=? AND state IN ('held','confirmed') GROUP BY grant_id''', (owner,))
+            by_grant = {row['grant_id']: row for row in adjustments}
+            for lot in lots:
+                adjustment = by_grant.get(lot['id'])
+                if adjustment is not None:
+                    lot['quantity'] -= adjustment['refunded']
+                    lot['reserved'] += adjustment['refund_held']
+        return lots
 
     def _eligible(self, grant, kind, product, order_ref, now):
         return (grant['kind'] == kind and product in json.loads(grant['products'])

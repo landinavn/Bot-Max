@@ -8,6 +8,8 @@ from weakref import WeakValueDictionary
 from accounts.storage import connect
 from entitlements.repository import one
 from payment_receipts.live import LiveSettlement
+from payment_receipts.live_links import SplitWebCheckout
+from payment_receipts.registry import RegistryUnavailable
 from payment_receipts.settlement import SyntheticSettlement
 from web_payment_checkout import CheckoutConflict
 from web_api.security import APIError
@@ -15,10 +17,13 @@ from web_api.security import APIError
 
 class CoreCheckout:
     def __init__(self, scope, cabinet_path):
-        if (type(scope) not in (SyntheticSettlement, LiveSettlement) or not scope.web_accounts
-                or scope.witness is None or cabinet_path != scope.rights_path):
+        if type(scope) is SplitWebCheckout and cabinet_path == scope.store.path:
+            self.web, self.scope = scope, None
+        elif (type(scope) in (SyntheticSettlement, LiveSettlement) and scope.web_accounts
+              and scope.witness is not None and cabinet_path == scope.rights_path):
+            self.web, self.scope = scope.web, scope
+        else:
             raise ValueError('The cabinet requires a guarded Payment Core scope')
-        self.scope = scope
         self.path = cabinet_path
         self._issue_locks = WeakValueDictionary()
 
@@ -26,16 +31,29 @@ class CoreCheckout:
     def synthetic(self):
         return type(self.scope) is SyntheticSettlement
 
+    async def verify(self):
+        if self.scope is not None:
+            await self.scope._verify_scope()
+
+    async def order_state(self, owner, order_num):
+        if self.scope is not None:
+            await self.verify()
+            return await self.scope.registry.order_state(order_num)
+        try:
+            return await self.web.order_state(owner, order_num)
+        except RegistryUnavailable:
+            raise APIError(503, 'payment_status_unavailable') from None
+
     async def create(self, owner, package, command, *, draft=None):
-        await self.scope._verify_scope()
+        await self.verify()
         try:
             # Same-process retries should see the completed attempt. The durable
             # checkout claim remains the authority across processes and crashes.
             lock = self._issue_locks.setdefault((owner, draft or command), Lock())
             async with lock:
-                return await self.scope.web.create(owner, package=package, command=command, draft=draft)
+                return await self.web.create(owner, package=package, command=command, draft=draft)
         except CheckoutConflict as error:
-            code = 'idempotency_conflict' if self.scope.web.issue_enabled else 'web_sales_paused'
+            code = 'idempotency_conflict' if self.web.issue_enabled else 'web_sales_paused'
             raise APIError(409, code) from error
 
     async def latest(self, owner):
@@ -46,7 +64,7 @@ class CoreCheckout:
         return await self.read(owner, row['order_num'][4:]) if row else None
 
     async def read(self, owner, identifier, *, product=None):
-        view = await self.scope.web.return_status(owner, 'web-' + str(identifier))
+        view = await self.web.return_status(owner, 'web-' + str(identifier))
         if view is None or (product is not None and view.intent.order.product != product):
             raise APIError(404, 'not_found')
         return view
@@ -60,9 +78,8 @@ class CoreCheckout:
                 WHERE c.order_num=? AND c.owner=?""", (order.order_num, order.owner))
 
     async def display(self, view):
-        await self.scope._verify_scope()
         order = view.intent.order
-        state = await self.scope.registry.order_state(order.order_num)
+        state = await self.order_state(order.owner, order.order_num)
         if state is None:
             return 'pending' if view.state in ('awaiting_link', 'link_ready') else view.state
         return {'settled': 'paid', 'received': 'confirmed', 'settlement_pending': 'confirmed',

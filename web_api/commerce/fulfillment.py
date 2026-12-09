@@ -23,6 +23,8 @@ from web_payment_checkout import CheckoutConflict
 from .store import index_order, one, timestamp
 from .studio_review import SCHEMA as STUDIO_SCHEMA, StudioReview
 from .upload_storage import read_checked, save_private, thread_call
+from .ded_moroz_review import DedMorozReview, SCHEMA as DED_SCHEMA, freeze as freeze_ded
+from .max_ded_moroz import PRODUCTS as DED_PRODUCTS
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS web_fulfillment_orders (
@@ -86,9 +88,9 @@ def output_kind(product):
     return 'image' if product in ('photosession', 'custom_order') else 'video'
 
 
-def required_photos(row, expected):
+def required_photos(row, expected, *, ded_working=False):
     family = FULFILLMENT_PRODUCTS[row['product']]
-    if row['product'] in PHOTOS_OPTIONAL:
+    if row['product'] in PHOTOS_OPTIONAL or (ded_working and row['product'] == 'ded_family'):
         return 0
     return 2 if family == 'photosession' and expected == 7 else 1
 
@@ -111,16 +113,17 @@ class CompletedMediaJob:
 
 
 class Fulfillment:
-    def __init__(self, commerce, editor, provider):
+    def __init__(self, commerce, editor, provider, *, ded_provider=None):
         self.commerce, self.editor, self.provider = commerce, editor, provider
         self.store, self.ledger = commerce.store, commerce.data.ledger
         self.privacy = commerce.consent
         self.media = commerce.data.media
         self.studio = StudioReview(self)
+        self.ded = DedMorozReview(self, ded_provider) if ded_provider else None
 
     async def install(self):
         async with self.store.write() as db:
-            for ddl in SCHEMA:
+            for ddl in (*SCHEMA, *DED_SCHEMA):
                 await db.execute(ddl)
             fields = await db.execute('PRAGMA table_info(web_fulfillment_slots)')
             if not any(row['name'] == 'attempt' for row in await fields.fetchall()):
@@ -132,15 +135,24 @@ class Fulfillment:
 
     def offers(self):
         offers = service_offers(self.store.now(), prefix=self.commerce.payment.web.offer_prefix)
-        return {key:offer for key,offer in offers.items() if self.provider.offer_enabled(offer)}
+        return {key:offer for key,offer in offers.items()
+                if self.provider.offer_enabled(offer) or self.ded and offer.product in DED_PRODUCTS}
+
+    def themes(self, product, *, offer=None):
+        if self.ded and product in DED_PRODUCTS:
+            return choices(product)
+        return self.provider.themes(product, offer=offer)
+
+    def _ded_order(self, row):
+        return self.ded is not None and row['product'] in DED_PRODUCTS
 
     def catalog(self):
         offers = [dict(product=offer.product, code=offer.code, title=offer.name, quantity=offer.credits,
-                       amount_kopecks=offer.amount_kopecks, themes=self.provider.themes(offer.product, offer=offer.code))
+                       amount_kopecks=offer.amount_kopecks, themes=self.themes(offer.product, offer=offer.code))
                   for offer in self.offers().values() if offer.product in FULFILLMENT_PRODUCTS]
         offers.extend(dict(product=product, code='quote', title=title, quantity=1, amount_kopecks=None)
                       for product, title in QUOTED_PRODUCTS.items())
-        return {'offers': offers, 'themes': {product: self.provider.themes(product) for product in FULFILLMENT_PRODUCTS}}
+        return {'offers': offers, 'themes': {product: self.themes(product) for product in FULFILLMENT_PRODUCTS}}
 
     async def _owned(self, db, owner, identifier):
         row = await one(db, 'SELECT * FROM web_fulfillment_orders WHERE id=? AND owner=?', (identifier, owner))
@@ -219,7 +231,7 @@ class Fulfillment:
         fixed = self.offers().get((product, offer))
         if product not in FULFILLMENT_PRODUCTS or (fixed is None and (product not in QUOTED_PRODUCTS or offer != 'quote')):
             raise APIError(422, 'invalid_service_offer')
-        themes = self.provider.themes(product, offer=offer)
+        themes = self.themes(product, offer=offer)
         if (theme not in themes or (bool(second_theme) != (product == 'photosession' and fixed.credits == 7))
                 or (second_theme and (second_theme not in themes or second_theme == theme))
                 or (subject == 'none' and product not in PHOTOS_OPTIONAL)
@@ -264,13 +276,15 @@ class Fulfillment:
                            simulator=self.commerce.payment.link_token(view))
             amount, quantity = view.intent.order.amount_kopecks, view.intent.credits
         stage = 'expired' if row['stage'] == 'draft' and not order and self.store.now() >= row['expires'] else row['stage']
+        ded_working = self._ded_order(row)
         return dict(id=identifier, product=row['product'], offer=row['offer'], subject=row['subject'], theme=row['theme'],
                     stage=stage, submitted=bool(row['submitted']), amount_kopecks=amount,
                     studio_review=bool(row['studio_review']),
+                    ded_review=ded_working,
                     quote_revision=row['quote_revision'], quantity=quantity, photos=photos,
                     photo_limit=(0 if row['subject'] == 'none' else quantity if row['product'] == 'animation'
                                  else 6 if row['product'] in PHOTOS_OPTIONAL else required_photos(row, quantity)),
-                    required_photos=required_photos(row, quantity), slots=[dict(slot=item['slot'], state=item['state'],
+                    required_photos=required_photos(row, quantity, ded_working=ded_working), slots=[dict(slot=item['slot'], state=item['state'],
                         work=item['work'] if item['state'] == 'ready' else None) for item in slots], checkout=payment)
 
     async def _editable(self, db, owner, identifier, *, pending=False):
@@ -321,6 +335,7 @@ class Fulfillment:
         row = await self.read(owner, identifier)
         await self._require(row)
         children = details['children']
+        saved = freeze_ded(row['product'], details) if self._ded_order(row) else json.dumps(details, ensure_ascii=False)
         if row['product'] == 'ded_single' and len(children) != 1 or row['product'] == 'ded_family' and not 2 <= len(children) <= 6:
             raise APIError(422, 'invalid_service_options')
         if children and row['subject'] != 'child':
@@ -330,7 +345,7 @@ class Fulfillment:
             offer = self._offer(row)
             if offer is None and row['product'] not in QUOTED_PRODUCTS:
                 raise APIError(409, 'checkout_unavailable')
-            minimum = required_photos(row, offer.credits if offer else 1)
+            minimum = required_photos(row, offer.credits if offer else 1, ded_working=self._ded_order(row))
             cursor = await db.execute('SELECT slot FROM web_fulfillment_inputs WHERE order_id=? ORDER BY slot', (identifier,))
             if [r[0] for r in await cursor.fetchall()][:minimum] != list(range(1, minimum + 1)):
                 raise APIError(409, 'photo_required')
@@ -339,7 +354,7 @@ class Fulfillment:
             if row['quote_revision'] is not None:
                 raise APIError(409, 'draft_locked')
             await db.execute('UPDATE web_fulfillment_orders SET details=?,submitted=1 WHERE id=?',
-                             (json.dumps(details, ensure_ascii=False), identifier))
+                             (saved, identifier))
 
     @fenced
     async def checkout(self, owner, identifier, command, revision):
@@ -401,6 +416,8 @@ class Fulfillment:
             except InsufficientRights:
                 raise APIError(409, 'payment_required') from None
             if positions:
+                if self._ded_order(row):
+                    await self.ded.open(db, row)
                 await db.execute('UPDATE web_fulfillment_orders SET stage=? WHERE id=?', (stage, identifier))
 
     async def operator_queue(self):
@@ -527,8 +544,11 @@ class Fulfillment:
             return True
         if job['state'] == 'queued':
             try:
-                provider_job = await self.provider.submit(row, job['slot'], await self._inputs(row, job['slot']),
-                    authorize=lambda: self._authorize_submission(row, job), earlier_frame=lambda slot: self._earlier_frame(row, slot))
+                if self._ded_order(row):
+                    provider_job = 'ded-moroz:' + row['id']
+                else:
+                    provider_job = await self.provider.submit(row, job['slot'], await self._inputs(row, job['slot']),
+                        authorize=lambda: self._authorize_submission(row, job), earlier_frame=lambda slot: self._earlier_frame(row, slot))
                 if isinstance(provider_job, CompletedMediaJob):
                     await self._publish(row, job, provider_job.data, source='submitting')
                     return True
@@ -550,7 +570,8 @@ class Fulfillment:
                 await self._finish(row, job, saved.sha256, saved.size)
             return True
         try:
-            result = await self.provider.poll(row, job['slot'], job['provider_job'])
+            result = await self.ded.tick(row, job) if self._ded_order(row) else await self.provider.poll(
+                row, job['slot'], job['provider_job'])
         except RejectedMediaJob:
             await self._reject(job, 'polling')
             return True
@@ -585,6 +606,8 @@ class Fulfillment:
             job = await one(db, 'SELECT * FROM web_fulfillment_slots WHERE order_id=? AND slot=?', (identifier, slot))
             if job is None or job['state'] != 'failed' or job['attempt'] >= 3:
                 raise APIError(409, 'reconciliation_required')
+            if self._ded_order(row):
+                await self.ded.retry_video(db, identifier)
             payment = await self._checkout(db, row)
             order = payment['order_num']
             kind = SERVICE_RIGHTS[row['product']]
@@ -617,6 +640,12 @@ class Fulfillment:
             saved = await self._saved_output(row, job)
             if saved is not None and await self.allowed(row):
                 await self._finish(row, job, saved.sha256, saved.size, source='submitting')
+            elif self._ded_order(row) and await self.allowed(row):
+                async with self.store.write() as db:
+                    await db.execute('''UPDATE web_fulfillment_slots SET state='polling',provider_job=?,updated=?
+                        WHERE order_id=? AND slot=? AND state='submitting' AND EXISTS(
+                          SELECT 1 FROM web_ded_moroz_takes t WHERE t.order_id=web_fulfillment_slots.order_id)''',
+                        ('ded-moroz:' + row['id'], self.store.now(), row['id'], job['slot']))
             else:
                 await self._hold(job)
 
@@ -636,6 +665,8 @@ class Fulfillment:
             return
         async with connect(self.store.path, 3, readonly=True) as db:
             await self.studio.allow_publish(db, row, sha256(data).hexdigest())
+            if self._ded_order(row) and not await one(db, 'SELECT 1 FROM web_ded_moroz_takes WHERE order_id=? AND approved=1', (identifier,)):
+                raise APIError(409, 'ded_approval_unavailable')
         await self._publish(row, job, data, operator=operator)
 
     async def _publish(self, row, job, data, *, operator=None, source='polling'):
@@ -678,6 +709,8 @@ class Fulfillment:
                 await db.execute(PUBLISH_NOTICE, notice_values(now, row['id'], row['owner']))
                 if row['studio_review']:
                     await self.studio.minimize(db, row['id'])
+                if self._ded_order(row):
+                    await self.ded.minimize(db, row['id'])
             if operator:
                 await self._audit(db, operator, row['id'], 'publish', job['slot'])
 

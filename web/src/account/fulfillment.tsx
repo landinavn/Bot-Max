@@ -14,6 +14,7 @@ export type FulfillmentOrder = {
   stage: "draft" | "processing" | "manual" | "ready" | "expired";
   submitted: boolean;
   studio_review: boolean;
+  ded_review: boolean;
   amount_kopecks: number | null;
   quote_revision: string | null;
   quantity: number;
@@ -30,8 +31,11 @@ type Catalog = { offers: Offer[]; themes: Record<string, Record<string, string>>
 type Confirmation = {
   permission: Permission; allowed: boolean; document: DocumentDetail | null; withdrawal_document: DocumentDetail | null;
 };
-type Child = { name: string; age: number; facts: string };
-type Brief = { note: string; caption: string; children: Child[] };
+type Child = { name: string; age: number; facts: string; gender?: string; wish?: string };
+type Brief = { note: string; caption: string; children: Child[]; ded_achievement?: string;
+  ded_quality?: string; ded_task?: string; ded_common?: string };
+type DedTake = { revision: number; state: string; checksum: string | null; duration: number | null };
+type DedReview = { script: string | null; max_seconds: number; takes: DedTake[]; can_revise: boolean; can_approve: boolean };
 type OperatorOrder = FulfillmentOrder & { details: Brief | null };
 type Queue = { id: string; product: string; stage: string; held: number };
 
@@ -166,26 +170,107 @@ function Confirmations({ api, order, beforeUpload, items, setItems, request }: {
   })}</>;
 }
 
-function ChildFields({ title, children, onChange, family }: {
-  title: string; children: Child[]; onChange: (children: Child[]) => void; family: boolean;
+function ChildFields({ title, children, onChange, family, exact = false }: {
+  title: string; children: Child[]; onChange: (children: Child[]) => void; family: boolean; exact?: boolean;
 }) {
   function update(index: number, patch: Partial<Child>) {
     onChange(children.map((child, at) => at === index ? { ...child, ...patch } : child));
   }
   return <fieldset className="account-stack"><legend>{title}</legend>
     {children.map((child, index) => <div key={index} className="account-stack">
-      <label className="account-field">Имя ребёнка {family ? index+1 : ""}<input required maxLength={64} value={child.name}
+      <label className="account-field">Имя ребёнка {family ? index+1 : ""}<input required maxLength={exact && family ? 24 : 64} value={child.name}
         onChange={event => update(index, { name: event.target.value })} /></label>
       <label className="account-field">Возраст<input type="number" min={0} max={17} required value={child.age}
         onChange={event => update(index, { age: event.target.valueAsNumber })} /></label>
-      <label className="account-field">Чем увлекается ребёнок<textarea maxLength={280} value={child.facts}
+      {exact && family && <label className="account-field">Обращение
+        <select required value={child.gender ?? ""} onChange={event => update(index, { gender: event.target.value })}>
+          <option value="">Выберите вариант</option><option value="мальчик">Мальчик</option>
+          <option value="девочка">Девочка</option>
+        </select>
+      </label>}
+      <label className="account-field">Чем увлекается ребёнок<textarea required={exact} maxLength={exact && family ? (children.length < 4 ? 45 : 28) : 280} value={child.facts}
         onChange={event => update(index, { facts: event.target.value })} /></label>
+      {exact && family && <label className="account-field">Пожелание ребёнку
+        <input required maxLength={children.length < 4 ? 45 : 28} value={child.wish ?? ""}
+          onChange={event => update(index, { wish: event.target.value })} />
+      </label>}
     </div>)}
     {family && children.length < 6 && <button type="button" className="button secondary"
       onClick={() => onChange([...children,newChild()])}>Добавить ребёнка</button>}
     {family && children.length > 2 && <button type="button" className="text-link"
       onClick={() => onChange(children.slice(0,-1))}>Убрать последнего ребёнка</button>}
   </fieldset>;
+}
+
+function DedFields({ brief, family, onChange }: { brief: Brief; family: boolean; onChange: (brief: Brief) => void }) {
+  const children = brief.children.length ? brief.children : family ? [newChild(), newChild()] : [newChild()];
+  return <>
+    <ChildFields title="Данные для поздравления" family={family} exact children={children}
+      onChange={values => onChange({ ...brief, children: values })} />
+    {family ? <label className="account-field">Что дети делают вместе
+      <input required maxLength={children.length < 4 ? 45 : 30} value={brief.ded_common ?? ""}
+        onChange={event => onChange({ ...brief, ded_common: event.target.value })} />
+    </label> : <>
+      <label className="account-field">Чему ребёнок научился
+        <input required maxLength={300} value={brief.ded_achievement ?? ""}
+          onChange={event => onChange({ ...brief, ded_achievement: event.target.value })} />
+      </label>
+      <label className="account-field">Какое качество отметить
+        <input required maxLength={300} value={brief.ded_quality ?? ""}
+          onChange={event => onChange({ ...brief, ded_quality: event.target.value })} />
+      </label>
+      <label className="account-field">Какое задание дать в новом году
+        <input required maxLength={300} value={brief.ded_task ?? ""}
+          onChange={event => onChange({ ...brief, ded_task: event.target.value })} />
+      </label>
+    </>}
+  </>;
+}
+
+function DedVoiceReview({ api, order, request }: { api: AccountApi; order: FulfillmentOrder; request: ReturnType<typeof useRequest> }) {
+  const path = `${root}/${order.id}/ded-review`;
+  const family = order.product === "ded_family";
+  const [data, setData] = useState<DedReview>();
+  const [edit, setEdit] = useState(false);
+  const [brief, setBrief] = useState<Brief>(emptyBrief);
+  useEffect(() => {
+    let active = true;
+    const refresh = () => api.commerceGet<DedReview>(path).then(value => { if (active) setData(value); }, () => {});
+    void refresh();
+    const timer = order.stage === "processing" ? window.setInterval(() => { if (!document.hidden) void refresh(); }, 3000) : undefined;
+    return () => { active = false; window.clearInterval(timer); };
+  }, [api, path, order.stage]);
+  if (!data) return null;
+  return <section className="account-stack">
+    {data.script && <details open className="account-confirm"><summary>Текст поздравления</summary><p>{data.script}</p></details>}
+    {data.takes.length > 0 && <h3>Озвучка Деда Мороза</h3>}
+    {data.takes.map(take => <div key={take.revision} className="account-order">
+      <p>Вариант {take.revision}{take.duration !== null ? ` · ${take.duration.toLocaleString("ru-RU", { maximumFractionDigits: 2 })} с` : ""}</p>
+      {take.checksum && take.state !== "archived" && take.state !== "published" &&
+        <audio controls preload="none" src={`/api/v1/commerce${path}/${take.revision}/audio`} />}
+      {take.duration !== null && take.duration > data.max_seconds &&
+        <p>Лимит озвучки {data.max_seconds} с. Сократите данные или выберите другой вариант.</p>}
+      {take.state === "held" && <p>Результат уточняет поддержка.</p>}
+      {take.state === "speech_rejected" && <p>Сервис отклонил запрос озвучки. Доступную попытку можно использовать после изменения текста.</p>}
+      {["speech_queued", "speech_submitting"].includes(take.state) && <p>Готовим озвучку.</p>}
+      {take.state.startsWith("video_") && take.state !== "video_failed" && <p>Вариант подтверждён для видео.</p>}
+      {data.can_approve && take.state === "speech_ready" && take.checksum && take.duration !== null &&
+        take.duration <= data.max_seconds && <button className="button" disabled={request.busy} type="button"
+        onClick={() => void request.run(async () => setData(await api.commercePost<DedReview>(
+          `${path}/${take.revision}/approve`, { checksum: take.checksum })))}>Оставить эту озвучку и создать видео</button>}
+    </div>)}
+    {data.can_revise && !edit && <button className="text-link" type="button" onClick={() => setEdit(true)}>
+      Изменить данные и подготовить второй вариант</button>}
+    {data.can_revise && edit && <form className="account-form" onSubmit={event => {
+      event.preventDefault();
+      void request.run(async () => {
+        setData(await api.commercePost<DedReview>(`${path}/1/revise`, brief)); setEdit(false);
+      });
+    }}>
+      <DedFields brief={brief} family={family} onChange={setBrief} />
+      <button className="button secondary" disabled={request.busy}>Подготовить озвучку без доплаты</button>
+    </form>}
+  </section>;
 }
 
 export function MediaServices({ api, initial, working = false }: { api: AccountApi; initial?: FulfillmentOrder; working?: boolean }) {
@@ -252,17 +337,19 @@ export function MediaServices({ api, initial, working = false }: { api: AccountA
         void request.run(async () => setOrder(await api.commercePost<FulfillmentOrder>(path + "/submit", { ...brief, children: offspring })));
       }}>
         <a className="text-link" href="/account/privacy">Условия заказа и обработка данных</a>
-        {offspring.length > 0 && photosAllowed && <ChildFields title="Данные для поздравления" children={offspring}
+        {order.ded_review && photosAllowed && <DedFields brief={brief} family={order.product === "ded_family"} onChange={setBrief} />}
+        {!order.ded_review && offspring.length > 0 && photosAllowed && <ChildFields title="Данные для поздравления" children={offspring}
           family={order.product === "ded_family"} onChange={children => setBrief({ ...brief, children })} />}
-        <label className="account-field">{assisted(order.product) ? "Опишите задачу" : "Пожелания к заказу"}
+        {!order.ded_review && <label className="account-field">{assisted(order.product) ? "Опишите задачу" : "Пожелания к заказу"}
           <textarea maxLength={1600} required={assisted(order.product)} value={brief.note}
-            onChange={event => setBrief({ ...brief, note: event.target.value })} /></label>
-        {(order.product.startsWith("cartoon") || order.product.startsWith("mother") || offspring.length > 0) &&
+            onChange={event => setBrief({ ...brief, note: event.target.value })} /></label>}
+        {!order.ded_review && (order.product.startsWith("cartoon") || order.product.startsWith("mother") || offspring.length > 0) &&
           <label className="account-field">Текст поздравления
             <textarea maxLength={260} value={brief.caption} onChange={event => setBrief({ ...brief, caption: event.target.value })} />
           </label>}
         <button className="button" disabled={request.busy || order.photos.length < order.required_photos}>Отправить заказ</button>
       </form>}
+      {order.ded_review && order.submitted && order.stage !== "ready" && <DedVoiceReview api={api} order={order} request={request} />}
       {order.stage === "draft" && order.submitted && !checkout && order.amount_kopecks === null &&
         <p>Оператору передана задача. Здесь появится стоимость.</p>}
       {order.stage === "draft" && order.submitted && !checkout && order.amount_kopecks !== null &&
@@ -282,7 +369,7 @@ export function MediaServices({ api, initial, working = false }: { api: AccountA
       {paid && (order.stage === "draft" || (continuing && order.photos.some(slot => !order.slots.some(item => item.slot === slot)))) &&
         <button className="button" disabled={request.busy}
         onClick={() => void request.run(async () => setOrder(await api.commercePost<FulfillmentOrder>(path + "/start", {})))}>
-        Начать выполнение</button>}
+        {order.ded_review ? "Подтвердить текст и запросить озвучку" : "Начать выполнение"}</button>}
       {order.slots.length > 0 && <ul aria-label="Готовность результатов">{order.slots.map(slot => <li key={slot.slot}>
         {slot.slot} из {order.quantity} · {slotLabels[slot.state]}
         {slot.state === "failed" && <button className="text-link" type="button" disabled={request.busy} onClick={() =>

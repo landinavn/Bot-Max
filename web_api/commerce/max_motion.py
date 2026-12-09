@@ -3,45 +3,25 @@
 from io import BytesIO
 from pathlib import Path
 import re
-from urllib.parse import urlsplit
 
 import httpx
 from PIL import Image
 
 from media_scratch import temporary_media
 from media_service import _download
-from private_media import PrivateMedia, is_signed_url
+from private_media import PrivateMedia
 from video_service import (PHOTO_ANIMATION_PROMPT, REQUEST_TIMEOUT, VideoTaskFailed, _kling_payload,
                            _submit_video, poll_video_once)
 from web_api.security import APIError
 
 from .fulfillment import RejectedMediaJob, choices, slot_key
 from .max_images import _verified_bytes
-from .provider_scope import generation_scope
+from .provider_scope import approved_hosts, check_provider_url, generation_scope
 from .upload_storage import thread_call
 
 VIDEO_LIMIT = 32 * 1024**2
 SOURCE_TTL = 300
-DNS_NAME = re.compile(r'(?:[a-z][a-z0-9-]*\.)+[a-z][a-z0-9-]*')
 TASK = re.compile(r'[A-Za-z0-9_-]{1,150}')
-
-
-def _hosts(values):
-    hosts = frozenset(values)
-    if not hosts or any(not isinstance(host, str) or not DNS_NAME.fullmatch(host) for host in hosts):
-        raise ValueError('Specify exact approved HTTPS hosts')
-    return hosts
-
-
-def _check_url(value, hosts, *, signed=False):
-    try:
-        parsed = urlsplit(value)
-        valid = (parsed.scheme == 'https' and parsed.hostname in hosts and parsed.port in (None, 443)
-                 and not parsed.username and not parsed.password and not parsed.fragment and bool(parsed.path))
-    except (TypeError, ValueError):
-        valid = False
-    if not valid or (signed and not is_signed_url(value)):
-        raise APIError(409, 'unverified_provider_host')
 
 
 def _jpeg(asset):
@@ -57,7 +37,7 @@ class MaxMotionFulfillment:
                 or config.private_media_read_only or not config.private_media_enabled):
             raise ValueError('Kling requires approved private source transfer')
         self.config = config
-        self.source_hosts, self.download_hosts = _hosts(source_hosts), _hosts(download_hosts)
+        self.source_hosts, self.download_hosts = approved_hosts(source_hosts), approved_hosts(download_hosts)
         self.storage = storage if storage is not None else PrivateMedia(config)
         if type(self.storage) is not PrivateMedia or self.storage.config is not config:
             raise ValueError('Use the configured private media authority')
@@ -82,7 +62,7 @@ class MaxMotionFulfillment:
             ref = await thread_call(self.storage.put, data, 'image/jpeg', access,
                                     operation_id=key, owner_access='order')
             ticket = await thread_call(self.storage.presign, ref, access, ttl=SOURCE_TTL)
-            _check_url(ticket.url, self.source_hosts, signed=True)
+            check_provider_url(ticket.url, self.source_hosts, signed=True)
             if not 0 < ticket.expires_at - int(self.storage.clock()) <= SOURCE_TTL:
                 raise APIError(409, 'provider_source_expired')
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False, trust_env=False) as client:
@@ -106,7 +86,7 @@ class MaxMotionFulfillment:
                 raise RejectedMediaJob('Kling marked the task as failed') from None
             if url is None:
                 return None
-            _check_url(url, self.download_hosts)
+            check_provider_url(url, self.download_hosts)
             with temporary_media(prefix='web-kling-video-') as folder:
                 target = Path(folder) / 'result.mp4'
                 # The CDN request uses a separate client and receives no PiAPI key.

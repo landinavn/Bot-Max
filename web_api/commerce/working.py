@@ -67,6 +67,8 @@ class WorkingProfile:
     issue_links: bool
     provider_approved: bool = False
     kling_hosts: tuple = ()
+    heygen_hosts: tuple = ()
+    heygen_examples: Path | None = None
 
     @classmethod
     def from_env(cls):
@@ -78,8 +80,11 @@ class WorkingProfile:
         path = Path(os.environ['WEB_PROVIDER_CONFIG'])
         fields = _PROVIDER_FIELDS
         kling = _switch('WEB_KLING_PRIVATE_SOURCE_APPROVED')
+        heygen = _switch('WEB_HEYGEN_PRIVATE_SOURCE_APPROVED')
         if kling:
             fields = fields | {'piapi_key', 'kling_source_hosts', 'kling_download_hosts'}
+        if heygen:
+            fields = fields | {'heygen_source_hosts', 'heygen_audio_hosts', 'heygen_video_hosts', 'heygen_examples_dir'}
         values = _configuration(path, fields)
         from payment_receipts.live_runtime import writer_hostname
 
@@ -96,7 +101,9 @@ class WorkingProfile:
         filename = Path(os.environ['WEB_PAYMENT_HOST_CONFIG'])
         return cls(directory, config, _hosts(values['song_hosts']), role, writer_hostname(filename),
                    _switch('WEB_CLOSED_SALES_APPROVED'), _switch('WEB_CLOSED_PROVIDER_APPROVED'),
-                   (_hosts(values['kling_source_hosts']), _hosts(values['kling_download_hosts'])) if kling else ())
+                   (_hosts(values['kling_source_hosts']), _hosts(values['kling_download_hosts'])) if kling else (),
+                   tuple(_hosts(values['heygen_' + kind + '_hosts']) for kind in ('source','audio','video')) if heygen else (),
+                   Path(values['heygen_examples_dir']) if heygen else None)
 
 
 class WorkingCommerce:
@@ -138,7 +145,17 @@ class WorkingCommerce:
                                        download_hosts=profile.kling_hosts[1], approved=True)
                   if profile.kling_hosts else None)
         provider = MaxFulfillmentProvider(MaxPhotoFulfillment(profile.media_config), motion)
-        self.fulfillment = self.data.fulfillment = Fulfillment(self, self.worker.editor, provider)
+        ded = None
+        if profile.heygen_hosts:
+            from dataclasses import replace
+            from ded_moroz import Settings
+            from .max_ded_moroz import MaxDedMorozProvider
+
+            source_hosts, audio_hosts, video_hosts = profile.heygen_hosts
+            settings = replace(Settings.from_config(profile.media_config), examples=profile.heygen_examples)
+            ded = MaxDedMorozProvider(profile.media_config, settings,
+                                      source_hosts=source_hosts, audio_hosts=audio_hosts, video_hosts=video_hosts)
+        self.fulfillment = self.data.fulfillment = Fulfillment(self, self.worker.editor, provider, ded_provider=ded)
 
     async def allows_account(self, owner):
         async with connect(self.store.path, 5, readonly=True) as db:

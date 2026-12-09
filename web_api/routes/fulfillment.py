@@ -44,6 +44,8 @@ class Child(StrictSchema):
     name: Annotated[str, Field(min_length=1,max_length=64,pattern=r"^[\w .'-]+$")]
     age: Annotated[int, Field(ge=0,le=17)]
     facts: Annotated[str, Field(max_length=280)] = ''
+    gender: Literal['','мальчик','девочка'] = ''
+    wish: Annotated[str, Field(max_length=60)] = ''
 
 
 class Brief(StrictSchema):
@@ -51,6 +53,10 @@ class Brief(StrictSchema):
     children: Annotated[list[Child], Field(max_length=6)] = Field(default_factory=list)
     caption: Annotated[str, Field(max_length=260)] = ''
     birthday_number: Annotated[int, Field(ge=0,le=99)] | None = None
+    ded_achievement: Annotated[str, Field(max_length=300)] = ''
+    ded_quality: Annotated[str, Field(max_length=300)] = ''
+    ded_task: Annotated[str, Field(max_length=300)] = ''
+    ded_common: Annotated[str, Field(max_length=60)] = ''
 
 
 class Checkout(StrictSchema):
@@ -65,6 +71,11 @@ class Quote(StrictSchema):
 StudioStage = Literal['script', 'characters', 'scenes', 'preview', 'final']
 StudioVideoStage = Literal['preview', 'final']
 StudioRevision = Annotated[int, Path(ge=1,le=10)]
+DedRevision = Annotated[int, Path(ge=1,le=2)]
+
+
+class DedVoiceApproval(StrictSchema):
+    checksum: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
 
 
 class StudioProposal(StrictSchema):
@@ -203,8 +214,63 @@ async def photo(request: Request, identifier: UUIDText, slot: Annotated[int, Pat
 async def submit(request: Request, identifier: UUIDText, body: Brief):
     user = await owner(request, change=True)
     service = fulfillment(request)
-    await service.submit(user, identifier, body.model_dump())
+    row = await service.read(user, identifier)
+    exclude = None if service._ded_order(row) else {'ded_achievement': True, 'ded_quality': True,
+        'ded_task': True, 'ded_common': True, 'children': {'__all__': {'gender','wish'}}}
+    await service.submit(user, identifier, body.model_dump(exclude=exclude))
     return await service.status(user, identifier)
+
+
+def ded_review(request):
+    review = fulfillment(request).ded
+    if review is None:
+        raise APIError(404, 'not_found')
+    return review
+
+
+@router.get('/{identifier}/ded-review')
+async def ded_status(request: Request, identifier: UUIDText):
+    user = await owner(request)
+    return await ded_review(request).read(user, identifier)
+
+
+@router.post('/{identifier}/ded-review/{revision}/revise')
+async def ded_revise(request: Request, identifier: UUIDText, revision: DedRevision, body: Brief):
+    user = await owner(request, change=True)
+    review = ded_review(request)
+    await review.revise(user, identifier, revision, body.model_dump())
+    return await review.read(user, identifier)
+
+
+@router.post('/{identifier}/ded-review/{revision}/approve')
+async def ded_approve(request: Request, identifier: UUIDText, revision: DedRevision, body: DedVoiceApproval):
+    user = await owner(request, change=True)
+    review = ded_review(request)
+    await review.approve(user, identifier, revision, body.checksum)
+    return await review.read(user, identifier)
+
+
+@router.get('/{identifier}/ded-review/{revision}/audio')
+async def ded_audio(request: Request, identifier: UUIDText, revision: DedRevision):
+    user = await owner(request)
+    review = ded_review(request)
+    asset = await review.audio(user, identifier, revision)
+    interval = bounds(asset.size, request.headers)
+    if interval is None:
+        return Response(status_code=416, headers={'Content-Range':f'bytes */{asset.size}'})
+    first, last, status = interval
+    session = session_check(request, user)
+
+    async def recheck():
+        try:
+            return await session() and await review.audio(user, identifier, revision) == asset
+        except APIError:
+            return False
+
+    headers = {'Accept-Ranges':'bytes','Content-Length':str(last-first+1), 'Referrer-Policy':'no-referrer'}
+    if status == 206:
+        headers['Content-Range'] = f'bytes {first}-{last}/{asset.size}'
+    return StreamingResponse(stream(asset, first, last, recheck), media_type='audio/mpeg', status_code=status, headers=headers)
 
 
 @router.post('/{identifier}/checkout')

@@ -87,6 +87,38 @@ class HeyGenAdapter:
     async def create_video(self, avatar_id, audio_url, key):
         from legacy_media import vendor_input
         audio_url = await vendor_input(audio_url, 'heygen-video')
+        return await self._video_with_audio_url(avatar_id, audio_url, key)
+
+    async def create_video_from_private_audio(self, avatar_id, store, reference, access, key, *, hosts,
+                                              authorize, ttl=300):
+        import asyncio
+        from urllib.parse import urlsplit
+
+        from commercial_recovery import require
+        from emergency_hold import require_operations_open
+        from private_media import Access, PrivateMedia, is_signed_url
+        from service_recovery import enabled as selective_recovery
+
+        require_operations_open()
+        require('ded_moroz')
+        if (selective_recovery() or type(store) is not PrivateMedia or type(access) is not Access
+                or access.role != 'service' or access.owner is None or access.owner.namespace != 'account'
+                or not access.private_required or not access.order_id
+                or not 1 <= ttl <= 300 or not await authorize()):
+            raise HeyGenError('Private audio transfer is unavailable.')
+        metadata = await asyncio.to_thread(store.stat, reference, access)
+        if metadata['content_type'] != 'audio/mpeg':
+            raise HeyGenError('Only approved MP3 speech can be submitted.')
+        signed = await asyncio.to_thread(store.presign, reference, access, ttl=ttl)
+        parsed = urlsplit(signed.url)
+        if (parsed.scheme != 'https' or parsed.hostname not in hosts or parsed.port not in (443, None)
+                or parsed.username or parsed.password or parsed.fragment or not parsed.path
+                or not 0 < signed.expires_at - int(store.clock()) <= ttl or not is_signed_url(signed.url)
+                or not await authorize()):
+            raise HeyGenError('Private audio transfer is unavailable.')
+        return await self._video_with_audio_url(avatar_id, signed.url, key)
+
+    async def _video_with_audio_url(self, avatar_id, audio_url, key):
         https_url(audio_url)
         data=await self.request('POST','/v3/videos',payload={
             'type':'avatar','avatar_id':self.identifier(avatar_id),'audio_url':audio_url,

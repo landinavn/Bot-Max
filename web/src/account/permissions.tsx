@@ -12,7 +12,13 @@ const names: Record<Permission, string> = {
 const stateLabels: Record<PermissionStatus["state"], string> = {
   not_provided: "Не предоставлено", provided: "Предоставлено", declined: "Отклонено",
   withdrawn: "Отозвано", reconfirmation_required: "Нужно новое подтверждение",
-  documents_unavailable: "Документ недоступен", scope_unavailable: "Область не поддерживается",
+  documents_unavailable: "Документ недоступен", scope_unavailable: "В настройках доступно чтение",
+};
+const specificPermissions: Partial<Record<Permission, string>> = {
+  photo_processing: "Для заказов с фотографиями",
+  third_party_photo_authorization: "Для фото другого человека",
+  child_data_representative_confirmation: "Подтверждение законного представителя",
+  portfolio_publication: "Разрешение на публикацию конкретной работы",
 };
 const actionLabels: Record<Action, string> = {
   grant: "Предоставить согласие", accept: "Принять условия", attest: "Подтвердить полномочия",
@@ -141,7 +147,9 @@ export function Permissions({ api }: { api: AccountApi }) {
         if (!item) return null;
         return <article key={permission} className="account-card account-pref">
           <h2>{names[permission]}</h2>
-          <Status>{stateLabels[item.state]}</Status>
+          <Status>{item.state === "scope_unavailable"
+            ? specificPermissions[permission] ?? stateLabels[item.state]
+            : stateLabels[item.state]}</Status>
           <div className="account-actions">
             {document && <button className="text-link" onClick={() => show(document)} disabled={busy} aria-label={"Документ · " + names[permission]}>Читать документ</button>}
             {withdraw && !document && <button className="text-link" onClick={() => show(withdraw)} disabled={busy} aria-label={"Документ для отзыва · " + names[permission]}>Документ для отзыва</button>}
@@ -181,10 +189,13 @@ export function Permissions({ api }: { api: AccountApi }) {
         <p>Выберите доступный документ, чтобы прочитать версию целиком.</p>
       </>}
     </section>
-    <section className="account-card account-stack">
-      <h2>История разрешений</h2>
+    <section className="account-card account-stack account-permission-history" aria-labelledby="account-permission-history-title">
+      <h2 id="account-permission-history-title">История разрешений</h2>
       {events.length ? events.map(event => <div className="account-line" key={event.id}>
-        <span>{names[event.permission]}<small>{actionLabels[event.action]} · {new Date(event.occurred_at).toLocaleString("ru-RU")}</small></span>
+        <span className="account-permission-event">
+          <strong>{names[event.permission]}</strong>
+          <small>{actionLabels[event.action]} · {new Date(event.occurred_at).toLocaleString("ru-RU")}</small>
+        </span>
         <button className="text-link" disabled={busy} onClick={() => show(event.document)}>Версия {event.document.version}</button>
       </div>) : <p>Действий пока нет.</p>}
       {before && <button className="text-link" disabled={busy} onClick={() => run(async () => {

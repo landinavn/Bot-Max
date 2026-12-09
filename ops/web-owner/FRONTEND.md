@@ -9,7 +9,7 @@
 ```bash
 umask 077
 stage=$(mktemp -d /root/botmax-owner-ui.XXXXXX) &&
-python3 -m zipfile -e /root/botmax-owner-studio-ui-20261210.zip "$stage" &&
+python3 -m zipfile -e /root/botmax-owner-studio-ui-20261210-r2.zip "$stage" &&
 cd "$stage" &&
 sha256sum --strict -c SHA256SUMS &&
 python3 switch-interface.py apply

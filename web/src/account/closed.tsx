@@ -25,7 +25,7 @@ function Cabinet() {
   const [imageBalance, setImageBalance] = useState<number | null>();
   const [working, setWorking] = useState(false);
   const [operator, setOperator] = useState(false);
-  const [ownerMode, setOwnerMode] = useState<{ admin: boolean } | null>();
+  const [ownerMode, setOwnerMode] = useState<{ admin: boolean; max_linking?: boolean } | null>();
   const [roleError, setRoleError] = useState("");
   const [roleAttempt, setRoleAttempt] = useState(0);
   const noticeDialog = useRef<HTMLDialogElement>(null);
@@ -140,7 +140,8 @@ function Cabinet() {
   }
 
   if (ownerMode && session) return <OwnerStudio api={api} path={accountMode} admin={ownerMode.admin}
-    busy={busy} error={error} signOut={all => void perform(() => signOut(all))} />;
+    linkingEnabled={ownerMode.max_linking === true} busy={busy} error={error}
+    signOut={all => void perform(() => signOut(all))} />;
 
   if (booting || (session && ownerMode === undefined)) return <StudioLoginFrame>
     <h1 id="studio-login-title">Личный кабинет</h1>

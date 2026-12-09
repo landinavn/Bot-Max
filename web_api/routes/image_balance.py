@@ -4,7 +4,7 @@ from fastapi import APIRouter, Request
 from pydantic import Field
 
 from payment_receipts.guard import PaymentAuthorizationError
-from payment_receipts.registry import RegistryUnavailable
+from payment_receipts.errors import RegistryUnavailable
 from web_api.dependencies import current_account
 from web_api.schemas import StrictSchema
 from web_api.security import APIError

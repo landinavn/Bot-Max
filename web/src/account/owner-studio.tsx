@@ -8,6 +8,7 @@ import { serviceSeo } from "../service-seo.ts";
 import { santaPrices, tariffs } from "../tariffs.ts";
 import type { AccountApi } from "./api.ts";
 import { Grants, OrdersPanel, WorkList, WorksPanel } from "./panels.tsx";
+import { Linking } from "./linking.tsx";
 import { Permissions } from "./permissions.tsx";
 import { DataQuery } from "./query.tsx";
 
@@ -197,7 +198,33 @@ function ServiceGrid({ items }: { items: readonly Product[] }) {
 
 const featured = products.slice(0, 3);
 
-function Dashboard({ api }: { api: AccountApi }) {
+function LinkedBalance({ api, expanded = false }: { api: AccountApi; expanded?: boolean }) {
+  return <DataQuery load={api.identities}>{profile => {
+    const linked = profile.identities.some(identity => identity.provider === "max" && identity.verified);
+    return <DataQuery load={api.imageBalance}>{balance => <div className="studio-balance-summary">
+        <span className="studio-empty-mark"><Icon name="balance" /></span>
+        <div><strong>{balance.available.toLocaleString("ru-RU")}</strong>
+          <p>{linked ? "Общий остаток для открыток и карт желаний" : "Доступно в Web для открыток и карт желаний"}</p></div>
+        {!linked ? <>
+          <p>После подтверждения привязки здесь будет общий баланс с MAX.</p>
+          <a className="studio-inline" href={settingsUrl}>Привязать MAX <span aria-hidden="true">→</span></a>
+        </> : expanded ? <p>Остаток учитывает использованные и зарезервированные генерации, а также возвраты.</p>
+          : <a className="studio-inline" href="/account/balance">Баланс и права <span aria-hidden="true">→</span></a>}
+      </div>}</DataQuery>;
+  }}</DataQuery>;
+}
+
+function StudioMaxLink({ api, initiallyLinked, signInAgain }: {
+  api: AccountApi; initiallyLinked: boolean; signInAgain: () => void;
+}) {
+  const [linked, setLinked] = useState(initiallyLinked);
+  return <Linking api={api} linked={linked} signInAgain={signInAgain} refreshIdentity={async () => {
+    const profile = await api.identities();
+    setLinked(profile.identities.some(identity => identity.provider === "max" && identity.verified));
+  }} />;
+}
+
+function Dashboard({ api, linkingEnabled }: { api: AccountApi; linkingEnabled: boolean }) {
   return <>
     <section className="studio-hero" aria-labelledby="studio-welcome">
       <div className="studio-hero-copy">
@@ -225,25 +252,31 @@ function Dashboard({ api }: { api: AccountApi }) {
           </StudioEmpty>}
       </section>
       <section className="studio-section" aria-labelledby="studio-rights-summary">
-        <div className="studio-section-heading"><h2 id="studio-rights-summary">Баланс Web</h2></div>
-        <div className="studio-balance-summary">
+        <div className="studio-section-heading"><h2 id="studio-rights-summary">{linkingEnabled ? "Баланс генераций" : "Баланс Web"}</h2></div>
+        {linkingEnabled ? <LinkedBalance api={api} /> : <div className="studio-balance-summary">
           <span className="studio-empty-mark"><Icon name="balance" /></span>
           <div><strong>{overview.entitlements.rights.length ? "Ваши права в Web" : "Пока нет прав"}</strong>
             <p>Баланс в MAX доступен в боте.</p></div>
           <a className="studio-inline" href="/account/balance">Баланс и права <span aria-hidden="true">→</span></a>
-        </div>
+        </div>}
       </section>
     </div>}</DataQuery>
   </>;
 }
 
-function Settings({ api, busy, signOut }: { api: AccountApi; busy: boolean; signOut: (all: boolean) => void }) {
+function Settings({ api, linkingEnabled, busy, signOut }: {
+  api: AccountApi; linkingEnabled: boolean; busy: boolean; signOut: (all: boolean) => void;
+}) {
   const confirm = useRef<HTMLDialogElement>(null);
   return <div className="studio-settings">
     <section className="studio-settings-card" aria-labelledby="studio-access-title">
       <h2 id="studio-access-title">Связь с MAX</h2>
-      <p>Привязка аккаунтов и общий баланс пока недоступны. Заказы и баланс в MAX можно посмотреть в боте.</p>
-      <a className="studio-inline" href={site.maxUrl} target="_blank" rel="noopener noreferrer">Открыть MAX <Icon name="external" /></a>
+      {linkingEnabled ? <DataQuery load={api.identities}>{profile => <StudioMaxLink api={api}
+        initiallyLinked={profile.identities.some(identity => identity.provider === "max" && identity.verified)}
+        signInAgain={() => signOut(false)} />}</DataQuery> : <>
+        <p>Привязка аккаунтов и общий баланс пока недоступны. Заказы и баланс в MAX можно посмотреть в боте.</p>
+        <a className="studio-inline" href={site.maxUrl} target="_blank" rel="noopener noreferrer">Открыть MAX <Icon name="external" /></a>
+      </>}
     </section>
     <section className="studio-settings-card" aria-labelledby="studio-privacy-title">
       <h2 id="studio-privacy-title">Документы и согласия</h2>
@@ -269,8 +302,8 @@ function Settings({ api, busy, signOut }: { api: AccountApi; busy: boolean; sign
   </div>;
 }
 
-export function OwnerStudio({ api, path, admin, busy, error, signOut }: {
-  api: AccountApi; path: string; admin: boolean; busy: boolean; error: string; signOut: (all: boolean) => void;
+export function OwnerStudio({ api, path, admin, linkingEnabled, busy, error, signOut }: {
+  api: AccountApi; path: string; admin: boolean; linkingEnabled: boolean; busy: boolean; error: string; signOut: (all: boolean) => void;
 }) {
   const page = pageFor(path);
   const [menu, setMenu] = useState(false);
@@ -308,9 +341,9 @@ export function OwnerStudio({ api, path, admin, busy, error, signOut }: {
       {error && <p className="studio-error" role="alert">{error}</p>}
       {page !== "home" && <div className="studio-page-heading"><h1>{title}</h1>
         {page === "services" && <p>Посмотрите примеры и тарифы. Заказы сейчас оформляются в MAX.</p>}
-        {page === "balance" && <p>Права, доступные в кабинете Web. Общий баланс с MAX пока закрыт.</p>}
+        {page === "balance" && <p>{linkingEnabled ? "Генерации открыток и карт желаний" : "Права, доступные в кабинете Web. Общий баланс с MAX пока закрыт."}</p>}
       </div>}
-      {page === "home" ? <Dashboard api={api} />
+      {page === "home" ? <Dashboard api={api} linkingEnabled={linkingEnabled} />
         : page === "services" ? <ServiceGrid items={products} />
         : page === "orders" ? <OrdersPanel api={api} readOnly empty={<StudioEmpty icon="orders" title="Заказов в Web пока нет">
             Здесь будут появляться статусы ваших заказов на сайте.
@@ -319,12 +352,13 @@ export function OwnerStudio({ api, path, admin, busy, error, signOut }: {
             empty={filtered => <StudioEmpty icon="works" title={filtered ? "Работ этого типа пока нет" : "Здесь будут ваши работы"}>
               {filtered ? "Выберите другой тип в фильтре." : "Готовые открытки, фото и видео будут собраны здесь."}
             </StudioEmpty>} />
+        : page === "balance" && linkingEnabled ? <LinkedBalance api={api} expanded />
         : page === "balance" ? <DataQuery load={api.entitlements}>{items => items.rights.length
             ? <Grants entitlements={{ ...items, shared_images: null, max_reference: null }} />
             : <StudioEmpty icon="balance" title="Нет доступных прав в Web" action={false}>
                 Активные пакеты MAX можно посмотреть в боте.
               </StudioEmpty>}</DataQuery>
-        : page === "settings" ? <Settings api={api} busy={busy} signOut={signOut} />
+        : page === "settings" ? <Settings api={api} linkingEnabled={linkingEnabled} busy={busy} signOut={signOut} />
         : admin ? <DataQuery load={api.ownerSummary}>{summary => <section className="studio-admin-grid" aria-label="Сводка Web">
             {([["Учётные записи Web", summary.accounts], ["Заказы Web", summary.orders], ["Работы Web", summary.works]] as const).map(([label, total]) =>
               <div className="studio-admin-card" key={label}><h2>{label}</h2><strong>{total}</strong></div>)}

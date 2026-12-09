@@ -167,8 +167,21 @@ async def _import_web(authority, target, original):
             raise Conflict('Web image grant lacks supported independent evidence')
     for link in await rows(original, CONFIRMED_MAX):
         web, max_id = link['account_id'], link['subject']
-        await target.execute('INSERT INTO image_links VALUES(?,?,?)',
-                             (member('web', web), member('max', int(max_id)), f'confirmed-max:{web}:{max_id}'))
+        await authority._bind_link(target, member('web', web), member('max', int(max_id)), f'confirmed-max:{web}:{max_id}')
+
+
+async def _verify_max_units(target, original):
+    imported = {row['member']: (row['ordinary'], row['promo']) for row in await rows(target, '''
+        SELECT member,
+               SUM(CASE WHEN bucket!='restricted' THEN quantity ELSE 0 END) AS ordinary,
+               SUM(CASE WHEN bucket='restricted' THEN quantity ELSE 0 END) AS promo
+        FROM image_lots WHERE channel='max' GROUP BY member''')}
+    for row in await rows(original, 'SELECT user_id,balance,promo_image_balance FROM users'):
+        account = member('max', row['user_id'])
+        if imported.pop(account, (0, 0)) != (row['balance'], row['promo_image_balance']):
+            raise Conflict('MAX per-account image import totals differ')
+    if imported:
+        raise Conflict('MAX image import contains an unknown owner')
 
 
 async def _baseline(max_db, web_db, allocation):
@@ -221,6 +234,7 @@ async def migrate_image_rights(authority, config, historical_allocations=None):
             else:
                 await _import_max(authority, target, sources[0], config, allocation)
                 await _import_web(authority, target, sources[1])
+                await _verify_max_units(target, sources[0])
                 await authority._change(target, 'image-import', 'baseline', config.cohort,
                                         await _baseline(*sources, allocation), 'image-import')
                 await target.executemany('INSERT INTO image_imports VALUES(?,?,?)',

@@ -158,6 +158,28 @@ async def test_local_ipc_dispatch_fence_and_both_payment_db_spend_fences(separat
             await request(Endpoint(clients['web'].endpoint.path, os.getuid()+1), {'owner': owner})
 
 
+async def test_closed_web_endpoint_disallows_rights_mutation(separate, tmp_path):
+    from payment_receipts.guard import PaymentAuthorizationError
+
+    authority, config, owner, _ = separate
+    await migrate_image_rights(authority, config)
+    endpoint = Endpoint(tmp_path / 'readonly-web.socket', os.getuid())
+    server = await listen(endpoint.path, os.getuid(), wallet_action(
+        authority, config.web_database, 'web', max_path=config.max_database, read_only=True))
+    async with server:
+        web = ImageClient(endpoint, config.cohort)
+        assert await web.call(42, 'registered_max')
+        assert await web.get_available(owner, 'image_credit', 'postcard') == 1
+        with pytest.raises(RegistryUnavailable):
+            await ImageClient(endpoint, 'another-cohort').get_available(owner, 'image_credit', 'postcard')
+        with pytest.raises(PaymentAuthorizationError):
+            await web.reserve(owner, 'image_credit', 'postcard', 1,
+                              generation_ref='forbidden', idempotency_key='forbidden')
+        with pytest.raises(PaymentAuthorizationError):
+            await web.call(owner, 'trial', claim=True)
+        assert await web.get_available(owner, 'image_credit', 'postcard') == 1
+
+
 async def test_two_sided_linking_over_sockets_without_max_table_in_web(separate, tmp_path):
     import re
 

@@ -11,8 +11,8 @@ from entitlements.errors import InsufficientRights, InvalidOperation, NotFound
 from entitlements.image_authority import member
 from entitlements.models import Reservation, VerifiedOutcome, token
 from entitlements.repository import one
-from payment_receipts.registry import RegistryUnavailable
-from payment_receipts.split import Endpoint, request
+from payment_receipts.errors import RegistryUnavailable
+from payment_receipts.local_ipc import Endpoint, request
 from shared_image_wallet import CONFIRMED_MAX
 
 
@@ -47,11 +47,13 @@ async def sync_identity(authority, web_path, channel, owner):
                              'confirmed-max:' + row['account_id'] + ':' + row['subject'])
 
 
-def wallet_action(authority, web_path, channel, *, max_path=None):
+def wallet_action(authority, web_path, channel, *, max_path=None, read_only=False):
     async def handle(params):
         if not isinstance(params, dict) or set(params) != {'owner', 'op', 'args'} or not isinstance(params['args'], dict):
             raise InvalidOperation('Invalid image wallet request')
         op, owner, args = params['op'], params['owner'], params['args']
+        if read_only and op not in ('provisioned', 'registered_max', 'available'):
+            raise InvalidOperation('This wallet endpoint only allows balance reads')
         if op == 'provisioned' and owner is None and set(args) == {'cohort'}:
             return await authority.provisioned(args['cohort'])
         if channel == 'web' and op == 'registered_max' and not args and max_path is not None:
@@ -98,8 +100,11 @@ def wallet_action(authority, web_path, channel, *, max_path=None):
 @dataclass(frozen=True)
 class ImageClient:
     endpoint: Endpoint
+    cohort: str | None = None
 
     async def call(self, owner, op, **args):
+        if self.cohort is not None and op != 'provisioned':
+            await self.require_cohort(self.cohort)
         return await request(self.endpoint, {'owner': owner, 'op': op, 'args': args})
 
     async def require_cohort(self, cohort):

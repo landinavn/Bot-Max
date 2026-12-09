@@ -125,12 +125,19 @@ class ImageAuthority:
 
     async def link(self, web, max_id, proof):
         web, max_id, proof = member('web', web), member('max', max_id), token(proof)
-        async with connect(self.path, 10) as db, transaction(db):
-            found = await one(db, 'SELECT * FROM image_links WHERE web=? OR max=?', (web, max_id))
-            if found:
-                if (found['web'], found['max'], found['proof']) != (web, max_id, proof):
-                    raise Conflict('Image wallet link already bound')
+        async with connect(self.path, 10, readonly=True) as db:
+            if await one(db, '''SELECT 1 FROM image_links WHERE web=? AND max=? AND proof=?
+                AND EXISTS (SELECT 1 FROM image_changes WHERE id=?)''', (web, max_id, proof, 'link:' + web)):
                 return
+        async with connect(self.path, 10) as db, transaction(db):
+            await self._bind_link(db, web, max_id, proof)
+
+    async def _bind_link(self, db, web, max_id, proof):
+        found = await one(db, 'SELECT * FROM image_links WHERE web=? OR max=?', (web, max_id))
+        if found and (found['web'], found['max'], found['proof']) != (web, max_id, proof):
+            raise Conflict('Image wallet link already bound')
+        await self._change(db, web, 'link_confirmed', max_id, proof, 'link:' + web)
+        if not found:
             await db.execute('INSERT INTO image_links VALUES(?,?,?)', (web, max_id, proof))
 
     async def _members(self, db, actor):
@@ -195,6 +202,7 @@ class ImageAuthority:
             if await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', await self._members(db, actor)):
                 return False
             now = self.now()
+            await self._change(db, actor, 'trial_claimed', actor, 1, 'trial:' + actor)
             await db.execute('INSERT INTO image_trials VALUES(?,?)', (actor, now))
             await db.execute('INSERT INTO image_lots VALUES(?,?,?,?,?,NULL,NULL,?)',
                              ('trial:' + actor, actor, channel, 'trial', 1, now))

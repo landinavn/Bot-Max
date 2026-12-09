@@ -21,6 +21,11 @@ class LinkingLimited(LinkingError):
     status = 429
 
 
+class LinkingConflict(LinkingError):
+    code = 'link_conflict'
+    status = 409
+
+
 class LinkingUnavailable(LinkingError):
     code = 'link_unavailable'
     status = 503

@@ -9,8 +9,8 @@ from pathlib import Path
 from accounts.models import max_subject
 from entitlements.image_ipc import ImageClient, socket_endpoint
 from payment_receipts.guard import PaymentAuthorizationError
-from payment_receipts.registry import RegistryUnavailable
-from payment_receipts.split import Endpoint, listen, request, wait_for_stop
+from payment_receipts.errors import RegistryUnavailable
+from payment_receipts.local_ipc import Endpoint, listen, request, wait_for_stop
 
 from .errors import InvalidLink, LinkingError, LinkingUnavailable
 from .models import MaxClaim, Operation
@@ -65,8 +65,8 @@ def link_action(service):
     return handle
 
 
-def registration_lookup(endpoint):
-    remote = ImageClient(endpoint)
+def registration_lookup(endpoint, *, cohort=None):
+    remote = ImageClient(endpoint, cohort)
 
     async def verify(actor):
         try:
@@ -77,24 +77,26 @@ def registration_lookup(endpoint):
     return verify
 
 
-def configured_image_wallet():
+def configured_image_wallet(*, cohort=None):
     path = os.getenv('WEB_IMAGE_AUTHORITY_SOCKET')
     uid = os.getenv('WEB_IMAGE_AUTHORITY_UID')
     if path is None and uid is None:
         return None
     if not path or not uid or not uid.isascii() or not uid.isdecimal():
         raise ValueError('Explicit image authority endpoint required for split account linking')
-    return ImageClient(socket_endpoint(path, int(uid)))
+    return ImageClient(socket_endpoint(path, int(uid)), cohort)
 
-def configured_lookup():
-    wallet = configured_image_wallet()
-    return registration_lookup(wallet.endpoint) if wallet is not None else None
+def configured_lookup(*, cohort=None):
+    wallet = configured_image_wallet(cohort=cohort)
+    return registration_lookup(wallet.endpoint, cohort=wallet.cohort) if wallet is not None else None
 
 
 async def serve(database, path, max_uid):
     if not database.is_absolute() or database.resolve() != database:
         raise ValueError('Explicit Web accounts SQLite path required')
-    verifier = configured_lookup()
+    from entitlements.models import token
+
+    verifier = configured_lookup(cohort=token(os.environ.get('WEB_IMAGE_AUTHORITY_COHORT')))
     if verifier is None:
         raise ValueError('MAX registration authority is required for split linking')
     service = LinkingService(database, LinkingSettings(secret=os.environ['ACCOUNT_LINKING_SECRET'].encode()),

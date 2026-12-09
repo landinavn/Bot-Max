@@ -70,9 +70,7 @@ async def _apply_recovery(db, user_id, receipt, order_number, photo_order, *, ma
             raise RecoveryUnavailable('Обязательный реестр недоступен.')
         await permit_write(db, permit, 'max', 'photo_recovery', receipt, photo_order, binding, active_guard=guard)
     else:
-        async with db.execute("SELECT 1 FROM sqlite_schema WHERE name='synthetic_payment_scope'") as cursor:
-            if await cursor.fetchone():
-                raise RecoveryUnavailable('Ручное начисление требует общего реестра.')
+        guard = await target_guard(db)
     async with db.execute('SELECT * FROM payment_recoveries WHERE provider_payment_id=?',
                           (receipt,)) as cursor:
         existing = await cursor.fetchone()
@@ -80,6 +78,8 @@ async def _apply_recovery(db, user_id, receipt, order_number, photo_order, *, ma
         if existing['user_id'] != user_id:
             raise RecoveryUnavailable('Заказ уже закреплён за другим аккаунтом.')
         return dict(existing)
+    if not mandatory and guard is not None:
+        raise RecoveryUnavailable('Ручное начисление требует общего реестра.')
     for table in ('payment_orders', 'audio_orders', 'musical_orders',
                   'cartoon_orders', 'photo_orders', 'animation_orders', 'ded_moroz_payments'):
         async with db.execute(f'SELECT 1 FROM {table} WHERE provider_payment_id=?',

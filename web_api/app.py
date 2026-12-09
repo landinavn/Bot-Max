@@ -197,10 +197,13 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
                                approved_emails=owner_cabinet.approved if owner_cabinet is not None else None)
     app.state.linking=None
     app.state.image_wallet = None
-    if settings.environment == 'production' and owner_cabinet is None:
-        from account_linking.ipc import configured_image_wallet
+    if settings.environment == 'production':
+        if owner_cabinet is not None:
+            app.state.image_wallet = owner_cabinet.wallet
+        else:
+            from account_linking.ipc import configured_image_wallet
 
-        app.state.image_wallet = commerce_backend.finance if settings.working_commerce else configured_image_wallet()
+            app.state.image_wallet = commerce_backend.finance if settings.working_commerce else configured_image_wallet()
         if app.state.image_wallet is not None:
             from .routes import image_balance
 
@@ -208,9 +211,12 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
     if settings.max_linking_enabled:
         from account_linking import LinkingService, LinkingSettings
         from account_linking.errors import LinkingError
-        from account_linking.ipc import configured_lookup
+        from account_linking.ipc import configured_lookup, registration_lookup
 
-        verifier = configured_lookup() if settings.environment == 'production' else None
+        if owner_cabinet is not None:
+            verifier = registration_lookup(owner_cabinet.wallet.endpoint, cohort=owner_cabinet.wallet.cohort)
+        else:
+            verifier = configured_lookup() if settings.environment == 'production' else None
         app.state.linking=LinkingService(settings.database,LinkingSettings(secret=settings.linking_secret),
                                         clock=clock,timeout=settings.database_timeout,verify_max=verifier)
         @app.exception_handler(LinkingError)

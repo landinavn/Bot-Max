@@ -11,7 +11,7 @@ from maxapi.types import MessageCreated, MessageCallback
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 from maxapi.types import CallbackButton
 from accounts.errors import AccountError
-from .errors import LinkingError
+from .errors import LinkingError, LinkingUnavailable
 
 
 class LinkingStates(StatesGroup):
@@ -87,6 +87,8 @@ def create_router(service, *, shared_wallet=False):
             await tell(event,'Аккаунт сайта: '+operation.web_hint+'\n\nПодтвердить, что вы хотите связать этот профиль MAX с аккаунтом сайта, на котором получили код?\n\nДелайте это только если сами начали привязку. Чужой код использовать нельзя. '+balance_notice,
                        [('Подтвердить в MAX','web_link:confirm:'+operation.operation_id),
                         ('Отменить','web_link:cancel:'+operation.operation_id)])
+        except LinkingUnavailable:
+            await tell(event,'Сервис привязки временно недоступен. Попробуйте позже.')
         except (LinkingError,AccountError):
             await tell(event,'Код не принят: он неверный, истёк, уже использован или превышен лимит. Проверьте код в своём кабинете. Для выхода: /cancel_link')
 
@@ -108,6 +110,8 @@ def create_router(service, *, shared_wallet=False):
                 'conflict':'Привязка невозможна: уже существует другая связь. Автоматическое объединение и замена аккаунтов не выполняются.',
             }
             await tell(event,messages.get(operation.status,'Операция недоступна. Начните новую привязку на сайте.'),[('Главный экран','open_main_menu')])
+        except LinkingUnavailable:
+            await tell(event,'Сервис привязки временно недоступен. Попробуйте позже.')
         except (LinkingError,AccountError):
             await tell(event,'Операция недоступна или истекла. Начните новую привязку в своём кабинете.')
     return router

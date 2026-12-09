@@ -81,6 +81,7 @@ async def prepare_bot_storage(*, initialize=None):
     elif authority is not None:
         raise ValueError('Split MAX runtime requires an existing payment database')
     if split:
+        await authority.require_cohort(cutover)
         async with connect(DATABASE_PATH, 5) as db:
             await install_site_attribution(db)
             await db.commit()

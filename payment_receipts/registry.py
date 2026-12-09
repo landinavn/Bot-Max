@@ -20,6 +20,8 @@ from uuid import uuid4
 
 from payment_identity import OrderIdentity, PaymentReference
 
+from .errors import RegistryUnavailable
+
 
 DDL = """
 CREATE TABLE authority(identity TEXT PRIMARY KEY, sequence INTEGER NOT NULL CHECK(sequence>=0)) STRICT;
@@ -62,10 +64,6 @@ CREATE INDEX pending_receipts ON receipts(state,received_at);
 CHECKPOINT = 'CREATE TABLE checkpoint(identity TEXT PRIMARY KEY, sequence INTEGER NOT NULL CHECK(sequence>=0)) STRICT'
 KEY_FILTER = 'provider=? AND merchant=? AND receipt=?'
 TECHNICAL_ID = re.compile(r'[A-Za-z0-9_.:-]{1,200}')
-
-
-class RegistryUnavailable(RuntimeError):
-    """The configured authority is missing, untrusted, stale or locked."""
 
 
 def fingerprint(*values):

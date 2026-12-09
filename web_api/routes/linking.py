@@ -3,6 +3,7 @@ from fastapi import APIRouter, Request
 from ..dependencies import current_account, mutation, service as auth_service
 from ..security import APIError, client_source
 from ..schemas import StrictSchema, EmptyRequest
+from payment_receipts.errors import RegistryUnavailable
 from typing import Annotated, Literal
 from pydantic import Field
 
@@ -69,7 +70,14 @@ async def identities(request: Request):
 @router.post('/max-link/start',response_model=LinkStart)
 async def start(body: EmptyRequest,request: Request):
     value=await token(request,change=True)
-    started=await linking(request).start(value,source=client_source(request,request.app.state.settings))
+    backend = linking(request)
+    cabinet = request.app.state.owner_cabinet
+    if cabinet is not None:
+        try:
+            await cabinet.wallet.require_cohort(cabinet.wallet.cohort)
+        except RegistryUnavailable:
+            raise APIError(503, 'link_unavailable') from None
+    started=await backend.start(value,source=client_source(request,request.app.state.settings))
     return {**result(started.operation),'code':started.code,
             'bot_url':'https://max.ru/se14596751_1_bot','command':'/link_account'}
 

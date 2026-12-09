@@ -169,6 +169,20 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     assert await scope.ledger.get_available(owner, 'image_credit', 'postcard') == 3
     if split_rights:
         assert await authority.available('web', owner, 'postcard') == 3
+        monkeypatch.setattr(database, 'DATABASE_PATH', max_db)
+        order_id = 'max-42-' + uuid4().hex
+        from prodamus import PACKAGES
+
+        amount, name = PACKAGES[3]
+        assert amount == 19900
+        await database.create_payment_order(order_id, 42, 3, amount, name)
+        max_notice = {'order_num': order_id, 'order_id': 'fixture-max-only', 'payment_status': 'success',
+                      'sum': '199.00', 'products': [{'name': name, 'price': '199.00', 'quantity': '1'}]}
+        signature = sign_payload(max_notice, cfg.prodamus_secret_key)
+        await asyncio.gather(*(scope.receive(max_notice, signature) for _ in range(5)))
+        assert await scope.registry.order_state(order_id) == 'settled'
+        assert await authority.available('max', 42, 'postcard') == 3
+        assert await authority.available('web', owner, 'postcard') == 3
         reservation = await authority.reserve('web', owner, 'postcard', 'used', 'used:reserve')
         await authority.move('web', owner, reservation.id, 'submitting', 'used:submit')
         await authority.move('web', owner, reservation.id, 'committed', 'used:commit', VerifiedOutcome('success','saved'))

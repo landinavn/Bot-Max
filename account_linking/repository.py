@@ -10,7 +10,7 @@ from auth.errors import InvalidSession
 from auth.security import token_hash, challenge_id
 from auth.repository import one
 from . import security
-from .errors import LinkingError, InvalidLink, FreshAuthRequired, LinkingLimited, LinkingUnavailable
+from .errors import LinkingError, InvalidLink, FreshAuthRequired, LinkingConflict, LinkingLimited, LinkingUnavailable
 from .models import Operation, Started, MaxClaim
 
 LIVE = ('pending','max_confirmed')
@@ -115,6 +115,9 @@ class LinkingRepository:
             session=await self._session(db,token,now,fresh=True)
             if not await self._web_budget(db,session,source,now,start=True):
                 return LinkingLimited()
+            if await one(db, "SELECT 1 FROM account_identities WHERE account_id=? AND provider='max'",
+                         (session['account_id'],)):
+                return LinkingConflict()
             for _ in range(8):
                 code=security.new_code();mac=security.code_mac(self.settings.secret,code)
                 if not await one(db,'SELECT operation_id FROM account_link_operations WHERE code_mac=?',(mac,)):

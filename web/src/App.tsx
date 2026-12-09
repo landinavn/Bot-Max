@@ -31,6 +31,8 @@ function ProductPage({ route }: { route: Route }) {
   const formatExample = ["multstudio", "custom-order"].includes(p.id) ? media.find(item => item.id === "mom") : undefined;
   const prices = seo.tariff ? tariffs[seo.tariff] : undefined;
   const [family, setFamily] = useState(false);
+  const destination = route.path === "/photosessions/new-year" ? "photosessions-new-year" :
+    p.id === "ded-moroz" && family ? "ded-moroz-family" : undefined;
   useEffect(() => {
     if (location.hash === "#family") setFamily(true);
   }, []);
@@ -52,6 +54,7 @@ function ProductPage({ route }: { route: Route }) {
           <p className="lead">{p.intro}</p>
           <OrderAction
             product={p}
+            maxDestination={destination}
             label={
               p.id === "custom-order" ? "Обсудить идею в MAX" : "Создать в MAX"
             }
@@ -89,7 +92,7 @@ function ProductPage({ route }: { route: Route }) {
             </button>
           </div>
           <p className="family-detail">Для семейного поздравления добавьте общее пожелание. Переслушайте озвучку и проверьте, что каждое имя произнесено правильно.</p>
-          <OrderAction product={p} label="Выбрать вариант в MAX" />
+          <OrderAction product={p} maxDestination={destination} label="Выбрать вариант в MAX" />
         </section>
       )}
       <section className="section container service-copy">
@@ -153,7 +156,7 @@ function ProductPage({ route }: { route: Route }) {
           </> : <p>Стоимость и сроки рассчитываются после согласования замысла и объёма работы.</p>}
           <p>{p.pricing.note}</p>
         </div>
-        <OrderAction product={p} label="Узнать стоимость в MAX" />
+        <OrderAction product={p} maxDestination={destination} label="Узнать стоимость в MAX" />
       </section>
       <section className="section container faq-section">
         <SectionHeading title="Что ещё важно знать" />

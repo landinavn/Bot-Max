@@ -11,13 +11,6 @@ from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from starlette.applications import Starlette
-from starlette.concurrency import run_in_threadpool
-from starlette.requests import ClientDisconnect, Request
-from starlette.responses import Response
-from starlette.routing import Route
-
-
 INGRESS = '/api/public/site-stats'
 ORIGIN = 'https://app.wish-bot.ru'
 RETENTION_DAYS = 180
@@ -148,6 +141,12 @@ async def read_event(request):
 
 
 def create_collector(path=None):
+    from starlette.applications import Starlette
+    from starlette.concurrency import run_in_threadpool
+    from starlette.requests import ClientDisconnect, Request
+    from starlette.responses import Response
+    from starlette.routing import Route
+
     store = PublicStats(path or os.environ['WISH_PUBLIC_STATS_DATABASE'])
 
     def response(status):

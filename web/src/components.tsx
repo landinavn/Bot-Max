@@ -46,12 +46,19 @@ export function Picture({
 export function OrderAction({
   product,
   label,
+  maxDestination,
   className = "button",
 }: {
   product?: Product;
   label?: string;
+  maxDestination?: string;
   className?: string;
 }) {
+  const destination = maxDestination ?? product?.id;
+  const maxLink = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    if (maxLink.current) maxLink.current.href = botUrl(destination, true);
+  }, [destination]);
   const mode = product?.mode ?? "max_redirect";
   if (mode === "coming_soon")
     return (
@@ -72,8 +79,10 @@ export function OrderAction({
   return (
     <a
       className={className}
-      href={botUrl(product?.id)}
+      ref={maxLink}
+      href={botUrl(destination)}
       data-max={product?.id ?? ""}
+      data-max-destination={destination}
       target="_blank"
       rel="noopener noreferrer"
       onClick={event => {

@@ -1954,6 +1954,17 @@ def create_router(
                 f"приватный бакет — {bool(scheduler.get('private_verified'))}"
             ))
         await stats_reply(event, newyear_cards_report(counters))
+        from database import DATABASE_PATH
+        from sqlite3 import Error as SQLiteError
+        from max_web_attribution import report as website_report, report_text
+
+        try:
+            web_funnel = await website_report(DATABASE_PATH, admin_user_id)
+        except SQLiteError:
+            logger.warning('website_attribution_report_unavailable')
+            await stats_reply(event, '🌐 Отчёт «Сайт → MAX» временно недоступен.')
+        else:
+            await stats_reply(event, report_text(web_funnel))
         await stats_reply(event,
             "💰 ПРОДАЖИ:\n"
             "🛍 Пакеты кредитов:\n"
@@ -2603,12 +2614,29 @@ def create_router(
         if user_id is None:
             await _reply(event, "Не удалось определить пользователя.")
             return
-        await record_first_start(user_id, payload, timestamp_ms=timestamp_ms)
-        await save_yclid(user_id, extract_yclid(payload))
-        trial_granted = await grant_free_trial(user_id)
+        from max_web_attribution import parse as parse_site_start
+
         message = getattr(event, 'message', None)
-        if not payload and (isinstance(event, BotStarted) or (
-                isinstance(event, MessageCreated) and getattr(getattr(message, 'recipient', None), 'chat_type', None) == 'dialog')):
+        private_start = isinstance(event, BotStarted) or (
+            isinstance(event, MessageCreated) and getattr(getattr(message, 'recipient', None), 'chat_type', None) == 'dialog')
+        website_marker = isinstance(payload, str) and payload.strip().startswith('site_')
+        website = parse_site_start(payload.strip()) if private_start and website_marker else None
+        if website_marker and not website:
+            payload = None
+        await record_first_start(user_id, payload, timestamp_ms=timestamp_ms if website or isinstance(event, BotStarted) else None)
+        await save_yclid(user_id, website.yclid if website else extract_yclid(payload))
+        trial_granted = await grant_free_trial(user_id)
+        if website:
+            if await context.get_state() in (PosterStates.generating, PosterStates.cartoon_generating,
+                                             PosterStates.waiting_for_audio_generation):
+                await _reply(event, 'Текущая генерация ещё не завершена. Пожалуйста, подождите.')
+                return
+            if website.destination != 'general':
+                await open_website_service(event, context, website.destination, user_id)
+                if trial_granted:
+                    await _reply(event, "Вам начислен 1 бесплатный кредит!")
+                return
+        if private_start and (not payload or website):
             continuation = await checkout_continuation(context)
             if continuation:
                 await _reply(event, 'Фото и настройки открытки сохранены. Когда оплата подтвердится, нажмите «Продолжить открытку».',
@@ -2659,7 +2687,43 @@ def create_router(
         if not is_bot_message(event):
             body = event.message.body
             parts = ((body.text or "").split(maxsplit=1) if body else [])
-            await send_welcome_message(event, context, payload=parts[1].strip() if len(parts) > 1 else getattr(event, "payload", None))
+            await send_welcome_message(event, context, timestamp_ms=getattr(event, 'timestamp', None),
+                                       payload=parts[1].strip() if len(parts) > 1 else getattr(event, "payload", None))
+
+    async def open_website_service(event, context, destination, user_id):
+        screens = {'postcards': 'cat_cards', 'vision-board': 'cat_vision', 'songs': 'cat_audio',
+                   'photosessions': 'cat_photo'}
+        if destination in screens:
+            await show_category_menu(event, context, screens[destination])
+        elif destination == 'photosessions-new-year':
+            await increment_counter('click_photo_ny', user_id=user_id)
+            await show_photo_tariffs(event, context, 'photo_style_ny')
+        elif destination == 'musical-postcards':
+            await open_music_menu(event, context)
+        elif destination == 'animation':
+            await show_animation_menu(event, context, user_id)
+        elif destination == 'cartoons':
+            await show_cartoon_menu(event, context, user_id)
+        elif destination in ('custom-order', 'multstudio'):
+            await increment_counter('click_custom_order', user_id=user_id)
+            await show_custom_order(event, context)
+        elif destination in ('ded-moroz', 'ded-moroz-family'):
+            from commercial_recovery import allowed
+
+            if not allowed('ded_moroz'):
+                await _reply(event, 'Поздравления Деда Мороза временно недоступны.', attachments=[main_keyboard()])
+            elif destination == 'ded-moroz-family':
+                from ded_moroz_family import entry
+
+                await increment_counter('click_ded_moroz_family', user_id=user_id)
+                await entry(event, context, admin_user_id)
+            else:
+                from ded_moroz_sales import offer
+
+                await increment_counter('click_ded_moroz', user_id=user_id)
+                await context.clear()
+                await context.set_state(PosterStates.waiting_for_mode)
+                await offer(event, admin=admin_user_id)
 
     @router.message_callback(F.callback.payload.in_({"open_main_menu", "back_to_main", "open_promo_menu", "black_friday_menu"}))
     async def open_main_menu(event: MessageCallback, context: MemoryContext) -> None:
@@ -3234,6 +3298,9 @@ def create_router(
         user_id = event.get_ids()[1]
         if event.message is None or user_id is None:
             return
+        await show_animation_menu(event, context, user_id)
+
+    async def show_animation_menu(event, context, user_id):
         if await context.get_state() in (PosterStates.generating, PosterStates.cartoon_generating,
                                          PosterStates.waiting_for_audio_generation):
             await _reply(event, 'Текущая генерация ещё не завершена. Пожалуйста, подождите.')
@@ -3321,7 +3388,7 @@ def create_router(
         await show_animation_photo_request(event, context, order)
 
     async def show_custom_order(event, context):
-        if event.message is None or event.get_ids()[1] is None:
+        if (not isinstance(event, BotStarted) and event.message is None) or event.get_ids()[1] is None:
             return
         if await context.get_state() in (PosterStates.generating, PosterStates.cartoon_generating,
                                          PosterStates.waiting_for_audio_generation):
@@ -3432,8 +3499,11 @@ def create_router(
             await event.ack(notification='Отправьте /start, чтобы открыть меню.')
             return
         await event.ack(notification='Выберите стиль…')
+        await show_cartoon_menu(event, context, user_id)
+
+    async def show_cartoon_menu(event, context, user_id):
         await promo_image_credit_notice(event)
-        flow, price, text, _ = CARTOON_PRODUCTS[event.callback.payload]
+        flow, price, text, _ = CARTOON_PRODUCTS['cat_cartoon']
         await increment_counter('click_cartoon_short' if flow == 'short' else 'click_cartoon_long', user_id=user_id)
         await context.clear()
         await context.update_data(cartoon_flow=flow, cartoon_amount_kopecks=price, cartoon_session_id=uuid4().hex)
@@ -4896,7 +4966,9 @@ def create_router(
             await event.ack(notification="Меню недоступно. Отправьте /start.")
             return
         await event.ack(notification="Открываю…")
-        payload = event.callback.payload
+        await show_category_menu(event, context, event.callback.payload)
+
+    async def show_category_menu(event, context, payload):
         if payload in ('cat_cards', 'back_to_cards'):
             # Isolated postcard funnel; music/video and all other category routes stay unchanged.
             from postcard_builder import open_builder

@@ -45,10 +45,21 @@ try {
   const link = page.locator('main a[data-max]').first();
   const [popup] = await Promise.all([context.waitForEvent('page'), link.click()]);
   await popup.waitForURL(url => url.origin + url.pathname === max);
+  assert.equal(new URL(popup.url()).searchParams.get('start'), 'site_yandex_paid--ded-moroz');
   await popup.close();
   assert.deepEqual(events, [{ ...known, event: 'open', target: '' }, { ...known, event: 'max', target: 'ded-moroz' }]);
   assert.equal(providerRequests, 0);
-  assert.equal(await page.evaluate(() => sessionStorage.length), 0);
+  assert.deepEqual(await page.evaluate(() => Object.entries(sessionStorage)), [['wish:site-source', 'yandex_paid']]);
+
+  await page.goto(`${base}/songs/`, { referer: `${base}/ded-moroz/` });
+  const nextOpen = page.waitForResponse(response => response.url() === endpoint);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'prerendering', { value: false });
+    document.dispatchEvent(new Event('prerenderingchange'));
+  });
+  await nextOpen;
+  assert.deepEqual(events.at(-1), { page: 'songs', source: 'yandex_paid', campaign: 'none', event: 'open', target: '' });
+  assert.match(await page.locator('main a[data-max]').first().getAttribute('href'), /start=site_yandex_paid--songs$/);
 
   await page.goto(`${base}/postcards/?utm_campaign=alice_12345&yclid=98765`, { referer: 'https://google.com/private/query' });
   const counted = page.waitForResponse(response => response.url() === endpoint);
@@ -59,6 +70,6 @@ try {
   await counted;
   assert.deepEqual(events.at(-1), { page: 'postcards', source: 'yandex_paid', campaign: 'other', event: 'open', target: '' });
   await page.goto(`${base}/account/`);
-  assert.equal(events.length, 3);
+  assert.equal(events.length, 4);
   console.log('PASS: aggregate events without consent, prerender suppression, bounded payload and private-route exclusion');
 } finally { await browser.close(); }

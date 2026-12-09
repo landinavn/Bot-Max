@@ -4,6 +4,7 @@ import { errorMessage } from "./api.ts";
 import { Notice } from "./panels.tsx";
 import { OperatorFulfillment, productLabels } from "./fulfillment.tsx";
 import { PublicStatsPanel } from "./public-stats.tsx";
+import siteAttribution from "../../content/max-attribution.json" with { type: "json" };
 
 type PurchaseSummary = {
   buyers: number;
@@ -47,6 +48,7 @@ const stages: Record<string, string> = {
 };
 const money = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
 const acquisitionLabels: Record<string, string> = {
+  ...Object.fromEntries(Object.entries(siteAttribution.sources).map(([source, label]) => ["site_" + source, label])),
   vk_ads: "Реклама ВКонтакте", yandex_ads: "Реклама Яндекса", yandex_newyear: "Новогодняя реклама Яндекса",
   vk_posts: "Публикации ВКонтакте", dzen_posts: "Публикации Дзена", youtube: "YouTube",
   unmarked: "Вход без метки", unknown: "Источник неизвестен",

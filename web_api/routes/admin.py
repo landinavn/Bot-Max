@@ -14,6 +14,7 @@ from starlette.responses import Response
 
 from accounts.storage import connect
 from entitlements.repository import rows
+from max_web_attribution import FIRST_SOURCES
 from payment_identity_store import MAX_TABLES
 from web_api.dependencies import current_account
 from web_api.security import APIError
@@ -21,7 +22,8 @@ from web_api.security import APIError
 
 router = APIRouter(prefix='/api/v1/admin', tags=['Commercial reporting'])
 PERIODS = 31 * 86400
-MAX_ACQUISITION = frozenset({'vk_ads', 'yandex_ads', 'yandex_newyear', 'vk_posts', 'dzen_posts', 'youtube', 'unmarked'})
+MAX_ACQUISITION = frozenset({'vk_ads', 'yandex_ads', 'yandex_newyear', 'vk_posts', 'dzen_posts', 'youtube', 'unmarked',
+                             *FIRST_SOURCES.values()})
 
 
 async def administrator(request):

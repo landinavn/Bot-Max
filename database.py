@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 import aiosqlite
 import black_friday as friday
+from max_web_attribution import FIRST_SOURCES as SITE_FIRST_SOURCES, LABELS as SITE_SOURCE_LABELS
 
 DATABASE_PATH = Path(os.environ.get('BOTMAX_DATABASE_PATH', Path(__file__).resolve().parent / 'database.sqlite3'))
 if not DATABASE_PATH.is_absolute():
@@ -41,6 +42,8 @@ SOURCE_LABELS = {
     "unmarked": "Без метки",
     "legacy": "Источник неизвестен (до отслеживания)",
 }
+SOURCE_LABELS.update({first: SITE_SOURCE_LABELS[category] for category, first in SITE_FIRST_SOURCES.items()
+                      if first not in SOURCE_LABELS})
 
 
 AD_SOURCE_LABELS = {
@@ -58,8 +61,10 @@ async def prepare_bot_storage(*, initialize=None):
     from entitlements.image_ipc import max_client
     from entitlements.repository import one
     from payment_receipts.guard import target_guard
+    from max_web_attribution import install as install_site_attribution
 
     authority = max_client()
+    split = False
     if DATABASE_PATH.exists():
         async with connect(DATABASE_PATH, 5, readonly=True) as db:
             guard = await target_guard(db)
@@ -72,9 +77,14 @@ async def prepare_bot_storage(*, initialize=None):
                 identity = await one(db, 'SELECT identity FROM live_payment_scope')
                 if identity != {'identity': guard[0]}:
                     raise ValueError('The configured MAX payment target belongs to another authority')
-                return True
+                split = True
     elif authority is not None:
         raise ValueError('Split MAX runtime requires an existing payment database')
+    if split:
+        async with connect(DATABASE_PATH, 5) as db:
+            await install_site_attribution(db)
+            await db.commit()
+        return True
     await (init_db if initialize is None else initialize)()
     return False
 
@@ -318,6 +328,9 @@ async def init_db(*, database_path=None) -> None:
                 PRIMARY KEY (user_id, activity_date)
             )"""
         )
+        from max_web_attribution import install as install_site_attribution
+
+        await install_site_attribution(db)
         # Существующие сроки сохраняем; TIMESTAMP в SQLite также хранит Unix-секунды.
         for column, definition in (("promo_expires_at", "TIMESTAMP"), ("promo_redeemed_at", "INTEGER"),
                                    ("song_promo_expires_at", "TIMESTAMP")):
@@ -967,7 +980,10 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
     """Атомарно сохранить источник и дату первого запуска, без перезаписи."""
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
         raise ValueError("Некорректный user_id.")
+    from max_web_attribution import parse as parse_site_start, record as record_site_start
+
     source = payload.strip() if isinstance(payload, str) else None
+    website = parse_site_start(source)
     ad_source = unquote(source).split('?', 1)[0].split('&', 1)[0] if source else None
     if not ad_source or not ad_source.startswith(('vk_', 'ya_')):
         ad_source = None
@@ -979,10 +995,13 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
         source = "yandex_newyear"
     if source not in {"vk_ads", "yandex_ads", "yandex_newyear", "vk_posts", "dzen_posts", "youtube"}:
         source = "unmarked"
-    started_at = (
+    if website:
+        source = SITE_FIRST_SOURCES[website.source]
+    moment = (
         datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
         if timestamp_ms is not None else datetime.now(timezone.utc)
-    ).isoformat(timespec="milliseconds")
+    )
+    started_at = moment.isoformat(timespec="milliseconds")
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         cursor = await db.execute(
             """INSERT INTO users (user_id, first_start_source, first_started_at, created_at, source)
@@ -995,8 +1014,11 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
                WHERE users.first_start_source IS NULL""",
             (user_id, source, started_at, started_at, ad_source),
         )
+        first = cursor.rowcount == 1
+        if website:
+            await record_site_start(db, user_id, moment, website, first)
         await db.commit()
-        return cursor.rowcount == 1
+        return first
 
 
 async def get_ad_source_counts(admin_id: int | None = None) -> dict[str, int]:
@@ -1059,7 +1081,7 @@ async def get_source_stats(admin_id: int | None = None) -> list[dict]:
             rows = {row["source"]: dict(row) for row in await cursor.fetchall()}
     result = []
     for source, label in SOURCE_LABELS.items():
-        if source == "legacy" and source not in rows:
+        if (source == "legacy" or source.startswith('site_')) and source not in rows:
             continue
         row = rows.get(source, {
             "source": source, "total_users": 0, "new_users": 0,

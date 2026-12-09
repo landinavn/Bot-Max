@@ -1,6 +1,9 @@
 import { products } from "./catalog.ts";
 import { site } from "./config.ts";
 import { release } from "./release.ts";
+import max from "../content/max-attribution.json" with { type: "json" };
+import { maxSource, organicSource } from "./traffic-source.ts";
+import type { SearchSource } from "./traffic-source.ts";
 
 type AnalyticsEvent = "product_view" | "product_click" | "gallery_view" | "max_redirect"
   | "signup_started" | "generation_started" | "payment_started" | "payment_success";
@@ -16,20 +19,8 @@ const attributionKey = "wish:attribution";
 let consent: Consent | undefined;
 let visit: Record<string, string> = {};
 let metrikaActive = false;
-type SearchSource = "yandex_organic" | "google_organic";
 const searchKey = "wish:organic-source";
 let searchSource: SearchSource | undefined;
-
-export function organicSource(referrer: string): SearchSource | undefined {
-  try {
-    const source = new URL(referrer);
-    if (!["https:", "http:"].includes(source.protocol)) return undefined;
-    if (["yandex.ru", "www.yandex.ru", "ya.ru", "yandex.com", "yandex.kz", "yandex.by"].includes(source.hostname)) return "yandex_organic";
-    if (["google.ru", "www.google.ru", "google.com", "www.google.com"].includes(source.hostname)) return "google_organic";
-  } catch {
-    // Referrer may be missing.
-  }
-}
 
 export function trackEvent(name: AnalyticsEvent, payload: { product?: string; category?: string } = {}) {
   if (typeof window === "undefined") return;
@@ -58,15 +49,20 @@ export function maxGoal(path: string, product?: string) {
   return id ? "max_click_" + id.replaceAll("-", "_") : "max_click";
 }
 
-export function botUrl(product?: string, data: Record<string, string> = {}) {
+export function botUrl(destination = "general", tagged = false) {
   const url = new URL(site.maxUrl);
-  const yclid = /^[0-9]{1,32}$/.test(data.yclid ?? "") ? data.yclid : "";
-  const direct = /^(yandex|yandex_direct|yandex_ads)$/i.test(data.utm_source ?? "") &&
-    /^(cpc|ppc|paid|paid_search)$/i.test(data.utm_medium ?? "");
-  if (yclid) url.searchParams.set("start", "yandex_ads?yclid=" + yclid);
-  else if (direct) url.searchParams.set("start", "yandex_ads");
-  else if (product === "ded-moroz") url.searchParams.set("start", "ded_moroz");
+  const target = max.destinations.includes(destination) ? destination : "general";
+  const category = tagged ? maxSource() : "other";
+  const yclid = tagged && category === "yandex_paid" && consent === "allowed" && /^[0-9]{1,32}$/.test(visit.yclid ?? "")
+    ? "--" + visit.yclid : "";
+  url.searchParams.set("start", `site_${category}--${target}${yclid}`);
   return url.href;
+}
+
+export function refreshMaxLinks() {
+  for (const link of document.querySelectorAll<HTMLAnchorElement>("a[data-max]")) {
+    link.href = botUrl(link.dataset.maxDestination || link.dataset.max, true);
+  }
 }
 
 function readVisit() {
@@ -161,13 +157,11 @@ export function applyAnalyticsChoice(choice: Consent) {
       return;
     }
   }
-  for (const link of document.querySelectorAll<HTMLAnchorElement>("a[data-max]")) {
-    link.href = botUrl(link.dataset.max, visit);
-  }
+  refreshMaxLinks();
 }
 
 export function recordMaxClick(link: HTMLAnchorElement, product?: string) {
-  link.href = botUrl(product, visit);
+  link.href = botUrl(link.dataset.maxDestination || product, true);
   trackEvent("max_redirect", { product });
   if (consent === "allowed" && release.metrikaCounterId) {
     const counter = Number(release.metrikaCounterId);

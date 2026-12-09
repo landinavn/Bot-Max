@@ -9,8 +9,11 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import stat
 import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
 import time
 
 
@@ -22,6 +25,8 @@ HOST = 'app.wish-bot.ru'
 UNIT = 'botmax-closed-account.service'
 SHA = re.compile(r'[a-f0-9]{40}')
 SHA256 = re.compile(r'[a-f0-9]{64}')
+ASSET = re.compile(r'assets/[A-Za-z0-9_.-]+')
+STATIC_LIMIT = 8 * 1024 * 1024
 
 
 class Refused(RuntimeError):
@@ -78,6 +83,24 @@ def current(link):
     return str(target)
 
 
+def static_manifest(manifest, sha):
+    if manifest.stat().st_size > 64 * 1024:
+        raise Refused('invalid_static_manifest')
+    contents = json.loads(manifest.read_text())
+    if (type(contents) is not dict or set(contents) != {'commit','files'} or contents['commit'] != sha
+            or type(contents['files']) is not dict):
+        raise Refused('invalid_static_manifest')
+    files = contents['files']
+    if ('closed-account/index.html' not in files
+            or not any(name.startswith('assets/') and name.endswith('.js') for name in files)):
+        raise Refused('missing_static_entry')
+    if (len(files) > 128 or any((name != 'closed-account/index.html' and not ASSET.fullmatch(name))
+                               or name.endswith(('/.', '/..')) or type(digest) is not str
+                               or not SHA256.fullmatch(digest) for name, digest in files.items())):
+        raise Refused('invalid_static_manifest')
+    return files
+
+
 def validate_tree(path, sha, *, static, manifest=None):
     canonical(path)
     if not path.is_dir() or path.name != sha or not path.parent.name == 'releases':
@@ -88,13 +111,7 @@ def validate_tree(path, sha, *, static, manifest=None):
         if git.returncode or git.stdout.strip() != sha.encode() or status.returncode or status.stdout:
             raise Refused('unexpected_candidate_checkout')
         return
-    contents = json.loads(manifest.read_text())
-    if (type(contents) is not dict or set(contents) != {'commit','files'} or contents['commit'] != sha
-            or type(contents['files']) is not dict):
-        raise Refused('invalid_static_manifest')
-    files = contents['files']
-    if 'closed-account/index.html' not in files or not any(name.startswith('assets/') and name.endswith('.js') for name in files):
-        raise Refused('missing_static_entry')
+    files = static_manifest(manifest, sha)
     seen = set()
     for item in path.rglob('*'):
         info = canonical(item)
@@ -106,6 +123,46 @@ def validate_tree(path, sha, *, static, manifest=None):
         seen.add(name)
     if seen != set(files):
         raise Refused('missing_static_file')
+
+
+def stage_static(path, sha, manifest, archive, expected):
+    info = canonical(archive, mode=0o600)
+    if (not stat.S_ISREG(info.st_mode) or info.st_size > STATIC_LIMIT or not SHA256.fullmatch(expected or '')
+            or checksum(archive) != expected):
+        raise Refused('static_archive_checksum_mismatch')
+    files = static_manifest(manifest, sha)
+    if path.exists() or path.is_symlink():
+        validate_tree(path, sha, static=True, manifest=manifest)
+        return
+    with TemporaryDirectory(prefix='.stage-', dir=path.parent) as stage:
+        candidate = Path(stage) / sha
+        candidate.mkdir(mode=0o755)
+        seen, total = set(), 0
+        with tarfile.open(archive, 'r|gz') as package:
+            for entry in package:
+                total += entry.size
+                if (not entry.isreg() or entry.name not in files or entry.name in seen
+                        or entry.size < 0 or total > STATIC_LIMIT):
+                    raise Refused('invalid_static_archive')
+                target = candidate / entry.name
+                target.parent.mkdir(mode=0o755, exist_ok=True)
+                with package.extractfile(entry) as source, target.open('xb') as output:
+                    shutil.copyfileobj(source, output, length=65536)
+                    os.fchmod(output.fileno(), 0o644)
+                    output.flush()
+                    os.fsync(output.fileno())
+                if checksum(target) != files[entry.name]:
+                    raise Refused('static_file_checksum_mismatch')
+                seen.add(entry.name)
+        if seen != set(files):
+            raise Refused('missing_static_file')
+        for directory in candidate.iterdir():
+            directory.chmod(0o755)
+            flush(directory)
+        candidate.chmod(0o755)
+        flush(candidate)
+        candidate.rename(path)
+        flush(path.parent)
 
 
 def write_journal(path, data):
@@ -221,6 +278,8 @@ def main():
     parser.add_argument('sha')
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--manifest-sha256')
+    parser.add_argument('--static-archive', type=Path)
+    parser.add_argument('--static-sha256')
     parser.add_argument('--env-sha256')
     parser.add_argument('--public-sha256')
     parser.add_argument('--probe-credentials', type=Path)
@@ -258,11 +317,13 @@ def main():
                 ensure_closed(ENVIRONMENT)
                 targets = tuple(link.parent / 'releases' / args.sha for link in links)
                 validate_tree(targets[0], args.sha, static=False)
-                validate_tree(targets[1], args.sha, static=True, manifest=args.manifest)
                 verify_unit(targets[0])
+                if args.static_archive is not None:
+                    stage_static(targets[1], args.sha, args.manifest, args.static_archive, args.static_sha256)
+                validate_tree(targets[1], args.sha, static=True, manifest=args.manifest)
                 deploy(journal, links, targets, (args.probe_credentials, checksum(targets[1] / 'closed-account/index.html'),
                                                 args.public_sha256))
-    except (OSError, ValueError, TypeError, AttributeError, Refused, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, TypeError, AttributeError, Refused, subprocess.TimeoutExpired, tarfile.TarError) as error:
         parser.exit(1, (str(error) if isinstance(error, Refused) else 'closed_release_check_failed') + '\n')
     print('closed_web_rollback_complete' if args.rollback else 'closed_web_release_checked')
 

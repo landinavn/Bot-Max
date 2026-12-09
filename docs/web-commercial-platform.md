@@ -353,17 +353,26 @@ Web-unit перед переключением, ограниченно повт�
 ошибке возвращает предыдущую ревизию. Сервис MAX, платёжный контроллер и
 постоянные базы находятся вне операции переключения.
 
-Манифест сборки содержит `commit` и `files` с SHA-256 каждого файла из
-`web/dist-account-closed`. Он формируется вне VPS после `build:closed-account`.
+Архив и манифест собираются вне VPS из чистого checkout проверенного
+коммита. Скрипт запускает `build:closed-account` и печатает обе SHA-256.
+
+```bash
+python3 ops/web-commercial/pack-closed-assets.py "$output"
+```
+
+Передайте архив и манифест на VPS в каталог root с правами `0600` на оба
+файла. При переключении скрипт может сам разместить проверенную сборку
+в новом каталоге `/srv/botmax-web-closed/releases/$sha`.
 Подготовить для контрольного доступа отдельный root-only файл netrc для
 `app.wish-bot.ru` с учётной записью из уже настроенного Basic Auth.
-`manifest_sha`, `closed_env_sha` и `public_sha` передаются из проверенного
+`manifest_sha`, `archive_sha`, `closed_env_sha` и `public_sha` передаются из проверенного
 комплекта. Последний хеш берётся от неизменённого HTML главной страницы,
 полученного по HTTPS на том же Nginx перед переключением.
 
 ```bash
 sudo python3 "/opt/botmax-web-closed/releases/$sha/ops/web-commercial/switch-closed-release.py" "$sha" \
   --manifest "$manifest" --manifest-sha256 "$manifest_sha" \
+  --static-archive "$archive" --static-sha256 "$archive_sha" \
   --env-sha256 "$closed_env_sha" --public-sha256 "$public_sha" \
   --probe-credentials "$closed_probe_netrc"
 ```

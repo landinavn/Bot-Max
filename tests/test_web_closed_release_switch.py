@@ -1,7 +1,10 @@
 from pathlib import Path
 from types import SimpleNamespace
+from hashlib import sha256
+from io import BytesIO
 import json
 import runpy
+import tarfile
 
 import pytest
 
@@ -63,3 +66,37 @@ def test_closed_rollout_refuses_payment_and_media_deletion_switches(switch, tmp_
         environment.write_text(f'  {flag}  =true\n')
         with pytest.raises(switch['Refused'], match='paid_or_destructive_mode_enabled'):
             switch['ensure_closed'](environment)
+
+
+def test_staging_uses_pinned_files_and_never_extracts_foreign_paths(switch, tmp_path, monkeypatch):
+    root = tmp_path / 'releases'
+    root.mkdir()
+    sha = 'a' * 40
+    candidate = root / sha
+    build = {'closed-account/index.html': b'html', 'assets/site.js': b'static'}
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({'commit': sha, 'files': {k: sha256(v).hexdigest() for k,v in build.items()}}))
+    archive = tmp_path / 'static.tar.gz'
+    monkeypatch.setitem(switch, 'canonical', lambda path, **_: path.stat())
+
+    def pack(contents):
+        with tarfile.open(archive, 'w:gz') as package:
+            for name, body in contents.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(body)
+                package.addfile(member, BytesIO(body))
+        return switch['checksum'](archive)
+
+    expected = pack({**build, '../unexpected': b'bad'})
+    with pytest.raises(switch['Refused'], match='invalid_static_archive'):
+        switch['stage_static'](candidate, sha, manifest, archive, expected)
+    assert not list(root.iterdir()) and not (tmp_path / 'unexpected').exists()
+    expected = pack({**build, 'assets/site.js': b'changed'})
+    with pytest.raises(switch['Refused'], match='static_file_checksum_mismatch'):
+        switch['stage_static'](candidate, sha, manifest, archive, expected)
+    assert not list(root.iterdir())
+    expected = pack(build)
+    for _ in range(2):
+        switch['stage_static'](candidate, sha, manifest, archive, expected)
+        assert {k: (candidate / k).read_bytes() for k in build} == build
+        assert (candidate / 'closed-account').stat().st_mode & 0o005 == 0o005

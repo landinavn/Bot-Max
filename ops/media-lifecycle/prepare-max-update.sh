@@ -18,6 +18,9 @@ fail() { printf '%s\n' "$1" >&2; exit 2; }
 [[ "$stage" == /* && ! -e "$stage" && ! -L "$stage" ]] || fail 'Use a new absolute staging directory.'
 [[ "$(git -C "$source_repo" rev-parse HEAD)" == "$reviewed" ]] || fail 'Wrong reviewed source checkout.'
 [[ -z "$(git -C "$source_repo" status --porcelain --untracked-files=no)" ]] || fail 'Reviewed source has tracked edits.'
+if git -C "$source_repo" cat-file -e "$reviewed:max_web_attribution.py"; then
+    fail 'The reviewed MAX handlers require the website attribution schema and catalogue. Use the reviewed media-only source checkout.'
+fi
 git -C "$source_repo" merge-base --is-ancestor "$previous_policy" "$reviewed"
 [[ "$(git -C "$production" rev-parse HEAD)" == "$expected" ]] || fail 'Production HEAD changed.'
 [[ -z "$(git -C "$production" status --porcelain --untracked-files=no)" ]] || fail 'Tracked production changes need review.'

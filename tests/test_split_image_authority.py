@@ -141,6 +141,9 @@ async def test_local_ipc_dispatch_fence_and_both_payment_db_spend_fences(separat
             server = await listen(endpoint.path, os.getuid(), wallet_action(authority, config.web_database, role))
             await stack.enter_async_context(server)
             clients[role] = ImageClient(endpoint)
+            await clients[role].require_cohort(config.cohort)
+            with pytest.raises(RegistryUnavailable):
+                await clients[role].require_cohort('another-cutover')
         monkeypatch.setenv('BOTMAX_IMAGE_AUTHORITY_SOCKET', str(clients['max'].endpoint.path))
         monkeypatch.setenv('BOTMAX_IMAGE_AUTHORITY_UID', str(os.getuid()))
         if os.getuid() != 0:

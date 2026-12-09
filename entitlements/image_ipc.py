@@ -52,6 +52,8 @@ def wallet_action(authority, web_path, channel, *, max_path=None):
         if not isinstance(params, dict) or set(params) != {'owner', 'op', 'args'} or not isinstance(params['args'], dict):
             raise InvalidOperation('Invalid image wallet request')
         op, owner, args = params['op'], params['owner'], params['args']
+        if op == 'provisioned' and owner is None and set(args) == {'cohort'}:
+            return await authority.provisioned(args['cohort'])
         if channel == 'web' and op == 'registered_max' and not args and max_path is not None:
             async with connect(max_path, 10, readonly=True) as db:
                 try:
@@ -99,6 +101,10 @@ class ImageClient:
 
     async def call(self, owner, op, **args):
         return await request(self.endpoint, {'owner': owner, 'op': op, 'args': args})
+
+    async def require_cohort(self, cohort):
+        if await self.call(None, 'provisioned', cohort=cohort) is not True:
+            raise RegistryUnavailable('Image rights service belongs to another cutover')
 
     async def reserve(self, owner, kind, product, quantity, *, generation_ref, idempotency_key, order_ref=None):
         self._scope(kind, order_ref)

@@ -475,6 +475,9 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
     rights_file.touch(mode=0o600)
     authority = ImageAuthority(rights_file, clock=link_env.clock)
     await authority.install()
+    async with connect(rights_file, 5) as db:
+        await db.executemany("INSERT INTO image_imports VALUES (?,'synthetic',0)", [('max',), ('web',)])
+        await db.commit()
     working = WorkingCommerce(settings, privacy, finance, profile, approved_emails={'alice@example.test'},
                               clock=link_env.clock)
     def storage_response(stage, value):

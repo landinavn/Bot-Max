@@ -157,9 +157,11 @@ class WorkingCommerce:
         async with connect(self.store.path, 5, readonly=True) as db:
             guard = await target_guard(db)
             scope = await one(db, 'SELECT identity FROM live_payment_scope')
+            cohort = await source_marker(db)
             if (guard is None or guard[1] != 'web' or not guard[3].startswith('ed25519:')
-                    or scope != {'identity': guard[0]} or await source_marker(db) is None):
+                    or scope != {'identity': guard[0]} or cohort is None):
                 raise ValueError('Prepare the witnessed Web payment scope and image rights before startup')
+        await self.finance.require_cohort(cohort)
         await install_working_index(self.store.path)
         await self.store.install()
         await self.service_orders.install()

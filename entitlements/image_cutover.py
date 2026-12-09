@@ -35,11 +35,8 @@ class Cutover:
             async with connect(path, 10, readonly=True) as db:
                 if await source_marker(db) != self.cohort:
                     raise Conflict('Existing payment source cutover is unconfirmed')
-        async with connect(authority.path, 10, readonly=True) as db:
-            if await rows(db, 'SELECT channel,cohort FROM image_imports ORDER BY channel') != [
-                {'channel': 'max', 'cohort': self.cohort}, {'channel': 'web', 'cohort': self.cohort},
-            ]:
-                raise Conflict('The image rights import has not completed')
+        if not await authority.provisioned(self.cohort):
+            raise Conflict('The image rights import has not completed')
 
 
 async def source_marker(db):

@@ -107,6 +107,12 @@ class ImageAuthority:
                         BEFORE {verb.upper()} ON {table} BEGIN SELECT RAISE(ABORT,'image_history_immutable'); END''')
             await db.commit()
 
+    async def provisioned(self, cohort):
+        token(cohort)
+        async with connect(self.path, 10, readonly=True) as db:
+            imports = await rows(db, 'SELECT channel,cohort FROM image_imports ORDER BY channel')
+        return imports == [{'channel': 'max', 'cohort': cohort}, {'channel': 'web', 'cohort': cohort}]
+
     async def _change(self, db, actor, action, subject, facts, key):
         previous = await one(db, 'SELECT * FROM image_changes WHERE id=?', (key,))
         binding = (actor, action, subject, digest(facts))

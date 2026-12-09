@@ -182,3 +182,23 @@ async def test_real_owner_registration_sessions_permissions_and_no_commerce(tmp_
         with sqlite3.connect(folder / 'accounts.sqlite3') as db:
             assert db.execute('SELECT count(*) FROM auth_challenges WHERE email=?', ('other@example.test',)).fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM sqlite_schema WHERE name IN ('users','payment_orders')").fetchone() == (0,)
+
+
+@pytest.mark.asyncio
+async def test_separate_reader_only_gets_account_database(tmp_path, monkeypatch):
+    folder = tmp_path / 'data'
+    configure(folder, monkeypatch.setenv, 465, tmp_path / 'unused')
+    await configured_cabinet().prepare()
+    accounts, privacy = folder / 'accounts.sqlite3', folder / 'privacy.sqlite3'
+    reader_group = folder.stat().st_gid
+    if not reader_group:
+        pytest.skip('Use a regular group for the isolated reader test')
+    folder.chmod(0o710)
+    accounts.chmod(0o640)
+    with pytest.raises(ValueError, match='data directory'):
+        configured_cabinet()
+    monkeypatch.setenv('BOTMAX_OWNER_ACCOUNT_READER_GID', str(reader_group))
+    assert configured_cabinet().settings.database == accounts
+    privacy.chmod(0o640)
+    with pytest.raises(ValueError, match='private Web-local'):
+        configured_cabinet()

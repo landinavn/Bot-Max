@@ -10,7 +10,7 @@ location ^~ /account/assets/ {
     autoindex off;
     disable_symlinks on;
 }
-location ~ "^/api/v1/(?:me|auth/(?:csrf|privacy-notice|email/(?:request|verify)|logout(?:-all)?)|account/(?:owner-mode|identities|overview|entitlements|image-balance|max-link/(?:status|start|confirm|cancel)|(?:orders|works)(?:/[a-f0-9-]{36})?|privacy/(?:status|documents(?:/[a-f0-9-]{36})?|challenge|decision|withdraw|history|deletion-info))|admin/owner-cabinet)$" {
+location ~ "^/api/v1/(?:me|auth/(?:csrf|privacy-notice|email/(?:request|verify)|logout(?:-all)?)|account/(?:owner-mode|identities|overview|entitlements|(?:orders|works)(?:/[a-f0-9-]{36})?|privacy/(?:status|documents(?:/[a-f0-9-]{36})?|challenge|decision|withdraw|history|deletion-info))|admin/owner-cabinet)$" {
     include /etc/nginx/botmax-web-owner/headers.inc;
     client_max_body_size 16k;
     proxy_pass http://unix:/run/botmax-web-owner.sock;

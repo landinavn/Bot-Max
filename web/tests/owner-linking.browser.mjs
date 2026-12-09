@@ -22,7 +22,7 @@ async function shot(page, group, name) {
   const dir = join(screenshots, group);
   await mkdir(dir, { recursive: true });
   await page.screenshot({ path: join(dir, name + ".jpg"), fullPage: false, type: "jpeg", quality: 87,
-    animations: "disabled", mask: [page.locator("output")] });
+    animations: "disabled", mask: [page.locator("output")], maskColor: "#e9dce0" });
 }
 
 async function codeFor(index) {

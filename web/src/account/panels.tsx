@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { errorMessage } from "./api.ts";
 import type { AccountApi } from "./api.ts";
 import { legalTitles } from "../site.ts";
@@ -165,7 +166,7 @@ const orderDetails: Record<Order["state"], string> = {
   needs_review: "Состояние заказа требует ручной сверки.", cancelled: "Заказ отменён.",
 };
 
-function OrderItem({ api, order, working }: { api: AccountApi; order: Order; working: boolean }) {
+function OrderItem({ api, order, working, readOnly }: { api: AccountApi; order: Order; working: boolean; readOnly: boolean }) {
   const accountUrl = working ? "/account?" : "/account?test=postcard&";
   const [expanded, setExpanded] = useState(false);
   const load = useCallback(() => api.order(order.id), [api, order.id]);
@@ -175,20 +176,20 @@ function OrderItem({ api, order, working }: { api: AccountApi; order: Order; wor
     <summary><span><strong>{order.title}</strong><small>{date}</small></span><Status>{orderStates[order.state]}</Status></summary>
     {expanded && <div><DataQuery load={load}>{details => <>
       <p>{workTypes[details.product]} · {orderDetails[details.state]}</p>
-      {details.resume_service && <a className="text-link"
+      {!readOnly && details.resume_service && <a className="text-link"
         href={`${accountUrl}service=order&draft=${encodeURIComponent(details.id)}`}>Открыть заказ</a>}
-      {details.resume_fulfillment && <a className="text-link"
+      {!readOnly && details.resume_fulfillment && <a className="text-link"
         href={`${accountUrl}fulfillment=${encodeURIComponent(details.id)}`}>Продолжить заказ</a>}
-      {details.resume_image && <a className="text-link"
+      {!readOnly && details.resume_image && <a className="text-link"
         href={`${accountUrl}image=${encodeURIComponent(details.id)}&product=${details.product === "vision-board" ? "vision_board" : "postcard"}`}>Открыть в редакторе</a>}
     </>}</DataQuery></div>}
   </details>;
 }
 
-export function OrderList({ api, orders, working = false }: { api: AccountApi; orders: readonly Order[]; working?: boolean }) {
+export function OrderList({ api, orders, working = false, readOnly = false }: { api: AccountApi; orders: readonly Order[]; working?: boolean; readOnly?: boolean }) {
   if (!orders.length) return <Notice>В кабинете пока нет заказов.</Notice>;
   return <div className="account-orders">
-    {orders.map(order => <OrderItem key={order.id} api={api} order={order} working={working} />)}
+    {orders.map(order => <OrderItem key={order.id} api={api} order={order} working={working} readOnly={readOnly} />)}
   </div>;
 }
 
@@ -234,24 +235,26 @@ function Pager({ back, next }: { back?: () => void; next?: () => void }) {
   </div>;
 }
 
-export function OrdersPanel({ api, working = false }: { api: AccountApi; working?: boolean }) {
+export function OrdersPanel({ api, working = false, readOnly = false, empty }: { api: AccountApi; working?: boolean; readOnly?: boolean; empty?: ReactNode }) {
   const [pages, setPages] = useState<string[]>([]);
   const cursor = pages.at(-1);
   const load = useCallback(() => api.orders(cursor), [api, cursor]);
   return <DataQuery load={load}>{page => <div className="account-stack">
-    <OrderList api={api} orders={page.items} working={working} />
+    {!page.items.length && empty ? empty : <OrderList api={api} orders={page.items} working={working} readOnly={readOnly} />}
     <Pager back={cursor ? () => setPages(pages.slice(0, -1)) : undefined}
       next={page.next_cursor ? () => setPages([...pages, page.next_cursor!]) : undefined} />
   </div>}</DataQuery>;
 }
 
-export function WorksPanel({ api }: { api: AccountApi }) {
+export function WorksPanel({ api, showNotice = true, empty }: {
+  api: AccountApi; showNotice?: boolean; empty?: (filtered: boolean) => ReactNode;
+}) {
   const [pages, setPages] = useState<string[]>([]);
   const [product, setProduct] = useState<Product>();
   const cursor = pages.at(-1);
   const load = useCallback(() => api.works(cursor, product), [api, cursor, product]);
   return <div className="account-stack">
-    <Notice>В галерее видны работы с подтверждённой связью с заказом. У части прежних работ такой связи нет.</Notice>
+    {showNotice && <Notice>В галерее видны работы с подтверждённой связью с заказом. У части прежних работ такой связи нет.</Notice>}
     <label className="account-field account-filter">Тип работы
       <select value={product ?? ""} onChange={event => {
         setProduct(event.target.value as Product || undefined);
@@ -262,7 +265,7 @@ export function WorksPanel({ api }: { api: AccountApi }) {
       </select>
     </label>
     <DataQuery load={load}>{page => <>
-      <WorkList api={api} works={page.items} filtered={Boolean(product)} />
+      {!page.items.length && empty ? empty(Boolean(product)) : <WorkList api={api} works={page.items} filtered={Boolean(product)} />}
       <Pager back={cursor ? () => setPages(pages.slice(0, -1)) : undefined}
         next={page.next_cursor ? () => setPages([...pages, page.next_cursor!]) : undefined} />
     </>}</DataQuery>

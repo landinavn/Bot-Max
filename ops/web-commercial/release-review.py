@@ -20,7 +20,7 @@ PRODUCTION_AUDIO_UPDATE = {
     'commit': 'cecfdad',
     'tree': '9966e0bd6469663f3ad40015d2a1668838585fef',
     'base': PRODUCTION_SNAPSHOT['base'],
-    'reviewed_integration': '13c578c9c0328a39dc29b92693b85ac9eaa5cd37',
+    'reviewed_integration': 'fcb40ff4afc86692548a435850680f33e5e73029',
     'reviewed_paths': {b'bot.py', b'handlers.py', b'media_lifecycle_web.py', b'postcard_builder.py',
                        b'ded_moroz_broadcast.py', b'ded_moroz_sales.py'},
 }

@@ -26,15 +26,14 @@
 ## 1. Подготовить MAX на VPS
 
 Откройте root-сеанс. Скачайте именно итоговый SHA PR №313 в отдельный каталог.
-Укажите путь к существующей SQLite MAX. Если путь отличается, подставьте
-фактический `BOTMAX_DATABASE_PATH` из конфигурации службы. Рабочие настройки
+Проверяемый MAX хранит SQLite рядом с `database.py`. Рабочие настройки
 сервиса и ключи в комплект не копируются.
 
 ```bash
 set -euo pipefail
 umask 077
 prod=/root/Bot-Max
-db=/root/Bot-Max/database.sqlite3
+db="$prod/database.sqlite3"
 counts=/var/lib/wish-app-public-stats/counts.sqlite3
 src=/root/botmax313-attribution-src
 read -r -p 'Итоговый SHA PR №313: ' reviewed
@@ -45,6 +44,7 @@ before=$(git -C "$prod" rev-parse HEAD)
 state=$(mktemp -d /root/max-attribution.XXXXXX)
 bash "$src/ops/max-attribution/prepare.sh" "$prod" "$before" "$reviewed" "$state/stage" | tee "$state/prepared.txt"
 prepared=$(git -C "$state/stage" rev-parse HEAD)
+[[ "$(git -C "$state/stage" rev-parse 'HEAD^{tree}')" == 245b5ffcfeaef8c96e8ce3e3e2ad7c1377db5ad8 ]]
 git -C "$prod" fetch --no-tags "$state/stage" "$prepared"
 git -C "$prod" diff --stat "$before" "$prepared"
 [[ "$(systemctl show botmax.service -p WorkingDirectory --value)" == "$prod" ]]

@@ -3,7 +3,13 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -90,3 +96,35 @@ def test_rollback_preserves_later_unrelated_nginx_edits(setup):
         install.restore({})
     assert install.VHOST.read_bytes() == modified
     install.call.assert_not_called()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='The test must drop to a real unprivileged UID and GID')
+def test_staged_python_executes_without_write_access_as_service_user():
+    account = pwd.getpwnam('nobody')
+    with TemporaryDirectory(prefix='botmax-venv-permissions-') as name:
+        root = Path(name)
+        root.chmod(0o755)
+        venv = root / 'venv'
+        subprocess.run((sys.executable, '-m', 'venv', '--without-pip', str(venv)), check=True, umask=0o077)
+        config = venv / 'pyvenv.cfg'
+        interpreter = venv / 'bin/python'
+        target = interpreter.resolve(strict=True)
+        target_identity = target.stat()
+        identity = dict(user=account.pw_uid, group=account.pw_gid, extra_groups=[])
+        command = (str(interpreter), '-IB', '-c',
+                   'import os, sys; from pathlib import Path; '
+                   f'assert os.geteuid() == {account.pw_uid}; '
+                   'path = Path(sys.prefix) / "pyvenv.cfg"; '
+                   'assert path.read_text() and not os.access(path, os.W_OK); '
+                   'assert not os.access(sys.prefix, os.W_OK)')
+        with pytest.raises(PermissionError):
+            subprocess.run(command, check=True, **identity)
+        install.provision_venv_access(venv, account.pw_gid)
+        subprocess.run(command, check=True, **identity)
+        for path, mode in ((venv, 0o750), (venv / 'bin', 0o750), (config, 0o640)):
+            info = path.stat()
+            assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, account.pw_gid, mode)
+        after = target.stat()
+        assert (after.st_ino, after.st_uid, after.st_gid, after.st_mode) == (
+            target_identity.st_ino, target_identity.st_uid, target_identity.st_gid, target_identity.st_mode,
+        )

@@ -139,7 +139,7 @@ def verify_bundle():
 
 def resources():
     require(sys_platform(), 'Requires Ubuntu 24.04 x86_64 and Python 3.12')
-    for command in ('git', 'nginx', 'systemctl', 'systemd-run', 'curl', 'openssl', 'useradd'):
+    for command in ('git', 'nginx', 'systemctl', 'systemd-run', 'curl', 'openssl', 'useradd', 'runuser'):
         require(shutil.which(command), f'Required command unavailable: {command}')
     require(call('python3', '-c', 'import ensurepip', check=False).returncode == 0,
             'Install the Ubuntu python3.12-venv package first')
@@ -186,6 +186,18 @@ def archive_files(name, destination, manifest):
             path.chmod(0o755)
 
 
+def provision_venv_access(venv, gid):
+    for path in (venv, *venv.rglob('*')):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            continue  # Python may point to a system interpreter outside the venv.
+        directory_entry = stat.S_ISDIR(info.st_mode)
+        require(directory_entry or stat.S_ISREG(info.st_mode), 'Unexpected virtual environment file type')
+        require(info.st_uid == 0, 'Virtual environment files must remain owned by root')
+        os.chown(path, 0, gid, follow_symlinks=False)
+        path.chmod(0o750 if directory_entry or info.st_mode & stat.S_IXUSR else 0o640)
+
+
 def stage(meta):
     require(file_sha(VHOST) == VHOST_SHA, 'Unexpected live Nginx configuration')
     require(not (STATE / 'staged.json').exists(), 'Cabinet already staged')
@@ -199,7 +211,8 @@ def stage(meta):
             call('useradd', '--system', '--user-group', '--home-dir', str(DATA),
                  '--shell', '/usr/sbin/nologin', '--no-create-home', USER)
             account = pwd.getpwnam(USER)
-        require(account.pw_dir == str(DATA) and account.pw_shell == '/usr/sbin/nologin',
+        require(account.pw_uid != 0 and account.pw_gid == grp.getgrnam(USER).gr_gid
+                and account.pw_dir == str(DATA) and account.pw_shell == '/usr/sbin/nologin',
                 'Existing owner service user has unexpected identity')
         for path, mode in ((APP, 0o755), (STATIC, 0o755), (CONFIG, 0o700), (DATA, 0o700), (NGINX, 0o755)):
             directory(path, mode)
@@ -214,6 +227,8 @@ def stage(meta):
         call(python, '-m', 'pip', '--isolated', 'install', '--no-index', '--require-hashes',
              '--find-links', str(BUNDLE / 'wheelhouse'), '-r', str(BUNDLE / 'requirements.lock'), timeout=150)
         call(python, '-m', 'pip', 'check')
+        provision_venv_access(APP / 'venv', account.pw_gid)
+        call('runuser', '--user', USER, '--', python, '-IB', '-c', 'import aiosqlite, fastapi, uvicorn')
         settings = (BUNDLE / 'account.env.example').read_bytes().replace(
             b'WEB_API_AUTH_SECRET=\n', b'WEB_API_AUTH_SECRET=' + os.urandom(32).hex().encode() + b'\n')
         atomic_write(CONFIG / 'account.env', settings, 0o600)

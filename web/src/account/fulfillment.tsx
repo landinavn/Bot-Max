@@ -27,7 +27,7 @@ export type FulfillmentOrder = {
 
 type Offer = { product: string; code: string; title: string; quantity: number; amount_kopecks: number | null;
   themes?: Record<string, string> };
-type Catalog = { offers: Offer[]; themes: Record<string, Record<string, string>> };
+type Catalog = { offers: Offer[]; themes: Record<string, Record<string, string>>; photo_subjects: Record<string, string[]> };
 type Confirmation = {
   permission: Permission; allowed: boolean; document: DocumentDetail | null; withdrawal_document: DocumentDetail | null;
 };
@@ -58,6 +58,10 @@ const slotLabels = {
 const permissionLabels: Partial<Record<Permission, string>> = {
   photo_processing: "Обработка фотографий", third_party_photo_authorization: "Разрешение другого человека",
   child_data_representative_confirmation: "Подтверждение полномочий законного представителя",
+};
+const photoSubjects: Record<string, string> = {
+  adult: "Я, совершеннолетний", third_party: "Другой взрослый", child: "Ребёнок, которого я представляю",
+  group_adults: "Несколько взрослых", group_children: "На групповом фото есть дети", none: "Я оформляю заказ без фото",
 };
 const newChild = (): Child => ({ name: "", age: 0, facts: "" });
 const emptyBrief = (): Brief => ({ note: "", caption: "", children: [] });
@@ -99,6 +103,11 @@ function DraftConfiguration({ api, catalog, onDraft, run, busy }: {
   const themes = Object.entries(selected?.themes ?? catalog.themes[product] ?? {});
   const primary = theme || themes[0]?.[0];
   const premium = product === "photosession" && selected?.quantity === 7;
+  const firstGroup = catalog.photo_subjects?.[primary];
+  const secondGroup = premium ? catalog.photo_subjects?.[second] : undefined;
+  const group = firstGroup && secondGroup ? firstGroup.filter(value => secondGroup.includes(value)) : firstGroup ?? secondGroup;
+  const subjectChoices = group ?? ["adult", "third_party", "child", ...(assisted(product) ? ["none"] : [])];
+  const configuredSubject = subjectChoices.includes(subject) ? subject : subjectChoices[0];
   const products = [...new Set(catalog.offers.map(item => item.product))];
   function change(action: () => void) {
     command.current = crypto.randomUUID();
@@ -108,7 +117,7 @@ function DraftConfiguration({ api, catalog, onDraft, run, busy }: {
     event.preventDefault();
     void run(async () => onDraft(await api.commercePost<FulfillmentOrder>(root, {
       idempotency_key: command.current, product, offer, theme: primary, second_theme: premium ? second : "",
-      subject: family || primary === "theme_bday_kid" ? "child" : subject,
+      subject: family || primary === "theme_bday_kid" ? "child" : configuredSubject,
     })));
   }}>
     <label className="account-field">Услуга<select value={product} onChange={event => change(() => {
@@ -130,10 +139,8 @@ function DraftConfiguration({ api, catalog, onDraft, run, busy }: {
         .map(([id,label]) => <option key={id} value={id}>{label}</option>)}
     </select></label>}
     {!family && primary !== "theme_bday_kid" && <label className="account-field">Кто на фото
-      <select value={subject} onChange={event => change(() => selectSubject(event.target.value))}>
-        <option value="adult">Я, совершеннолетний</option><option value="third_party">Другой взрослый</option>
-        <option value="child">Ребёнок, которого я представляю</option>
-        {assisted(product) && <option value="none">Я оформляю заказ без фото</option>}
+      <select value={configuredSubject} onChange={event => change(() => selectSubject(event.target.value))}>
+        {subjectChoices.map(value => <option key={value} value={value}>{photoSubjects[value]}</option>)}
       </select>
     </label>}
     <button className="button" disabled={busy || !selected || (premium && !second)}>Сохранить заказ</button>
@@ -453,7 +460,7 @@ const studioSteps = {
 } as const;
 type StudioStage = keyof typeof studioSteps;
 type StudioScene = { title?: string; visual?: string; camera_direction?: string;
-  characters?: string[]; dialogue?: { character_id: string; text: string }[] };
+  duration?: number; characters?: string[]; dialogue?: { character_id: string; text: string }[] };
 type Review = {
   stage: StudioStage; revision: number; digest: string;
   body: { description?: string; scenes?: StudioScene[]; checksum?: string; video?: boolean } | null;
@@ -518,9 +525,9 @@ function StudioReviews({ api, order, operator = false, onPublished }: {
       <h4>{studioSteps[item.stage]} · версия {item.revision}</h4>
       {item.body?.description && <p>{item.body.description}</p>}
       {item.body?.scenes && <ol>{item.body.scenes.map((scene, index) => <li key={index}>
-        <h5>{scene.title}</h5><p>{scene.visual}</p>
+        <h5>{scene.title}{scene.duration ? ` · ${scene.duration} с` : ""}</h5><p>{scene.visual}</p>
         {scene.camera_direction && <p>Ракурс — {scene.camera_direction}</p>}
-        {scene.dialogue?.map(line => <p key={line.character_id}><strong>{line.character_id}</strong> — {line.text}</p>)}
+        {scene.dialogue?.map((line, at) => <p key={at}><strong>{line.character_id}</strong> — {line.text}</p>)}
       </li>)}</ol>}
       {!operator && item.video_ready && <video className="studio-review-video" controls playsInline preload="metadata" aria-label={`${studioSteps[item.stage]} · версия ${item.revision}`}
         src={`/api/v1/commerce/fulfillment/${encodeURIComponent(order.id)}/studio-video/${item.stage}/${item.revision}`} />}
@@ -543,6 +550,29 @@ function StudioReviews({ api, order, operator = false, onPublished }: {
           })))}>{action === "approve" ? "Согласовать" : "Запросить правки"}</button>)}
       </div>}
     </article>)}
+    {loaded && operator && order.stage === "manual" && activeStage && (!pending || pending.decision === "changes") &&
+      <label className="account-field">Импортировать этап из Мультстудии MAX
+        <input type="file" accept=".json,application/json" disabled={request.busy} onChange={event => {
+          const input = event.currentTarget;
+          const file = input.files?.[0];
+          input.value = "";
+          if (!file) return;
+          void request.run(async () => {
+            if (file.size > 25_000) { setSceneError("Файл согласования больше 25 КБ."); return; }
+            try {
+              const manifest = JSON.parse(await file.text());
+              if (!manifest || manifest.stage !== activeStage) {
+                setSceneError("Выберите экспорт для текущего этапа согласования."); return;
+              }
+              received(await api.studioImport<ReviewList>(order.id, manifest));
+              setSceneError("");
+            } catch (error) {
+              if (error instanceof SyntaxError) setSceneError("Файл согласования не читается. Проверьте формат JSON.");
+              else throw error;
+            }
+          });
+        }} />
+      </label>}
     {loaded && operator && order.stage === "manual" && activeStage && (!pending || pending.decision === "changes") &&
       <form className="account-form" onSubmit={event => {
         event.preventDefault();

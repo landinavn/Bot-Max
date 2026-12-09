@@ -171,10 +171,11 @@ async def test_max_photos_pause_after_saved_frame_and_resume_without_provider_po
         assert (await c.get(path+'/photos.zip')).status_code == 200
 
 
-@pytest.mark.parametrize('product,filename,mime', [
-    ('multstudio','test-motion.mp4','video/mp4'), ('custom_order','winter.webp','image/webp'),
+@pytest.mark.parametrize('product,filename,mime,native', [
+    ('multstudio','test-motion.mp4','video/mp4',False), ('custom_order','winter.webp','image/webp',False),
+    ('multstudio','test-motion.mp4','video/mp4',True),
 ])
-async def test_assisted_role_quote_and_manual_delivery(tmp_path, product, filename, mime):
+async def test_assisted_role_quote_and_manual_delivery(tmp_path, product, filename, mime, native, monkeypatch):
     app = await make_preview(tmp_path, upload_enabled=True)
     async with client(app) as c:
         operator, _ = await login(c, app, 'studio@example.test')
@@ -201,6 +202,27 @@ async def test_assisted_role_quote_and_manual_delivery(tmp_path, product, filena
         if product == 'multstudio':
             from hashlib import sha256
 
+            if native:
+                import database
+                from multstudio import repository as source
+                from multstudio.web_review_export import local_video, project_review
+
+                native_db = tmp_path / 'native-studio.sqlite3'
+                monkeypatch.setattr(database, 'DATABASE_PATH', native_db)
+                await source.init()
+                project = await source.create('project', {}, owner_id=42, title='Синтетический проект', season=1)
+                hero = await source.create('character', {'description':'Синтетическое описание персонажа'}, project_id=project, name='Герой')
+                episode = await source.create('episode', {'synopsis':'Синтетический сценарий'}, project_id=project, title='Серия', number=1)
+                await source.create('scene', {'title':'Двор','duration':6,'visual':'Снег','characters':[hero],
+                    'dialogue':[{'character_id':hero,'text':'Пойдём гулять'}]}, episode_id=episode, number=1, _legacy=True)
+                ctx = (await source.snapshot('episode', episode))['context_hash']
+                studio = tmp_path / 'studio'
+                studio.mkdir()
+                (studio / 'assembled.mp4').write_bytes(data)
+                await source.add_asset(project, 'episode', episode, 'assemble', ctx, 'assembled.mp4', sha256(data).hexdigest(), approved=1)
+                with pytest.raises(ValueError, match='does not belong'):
+                    await project_review(native_db, administrator=41, project=project, episode=episode, stage='script')
+
             error(await staff.post(before, headers={**ops,'Content-Type':mime}, content=data),
                   409, 'studio_final_approval_required')
             for stage in ('script', 'characters', 'scenes', 'preview', 'final'):
@@ -211,10 +233,26 @@ async def test_assisted_role_quote_and_manual_delivery(tmp_path, product, filena
                     content['checksum'] = sha256(data).hexdigest()
                 if stage == 'final':
                     content['video'] = True
-                proposal = await staff.post(ADMIN + '/' + identifier + '/studio', headers=ops,
-                                            json={'stage':stage, 'content':content})
+                if native:
+                    manifest = await project_review(native_db, administrator=42, project=project, episode=episode, stage=stage)
+                    endpoint = ADMIN + '/' + identifier + '/studio-import'
+                    error(await customer.post(endpoint, headers=headers, json=manifest), 404, 'not_found')
+                    tampered = {**manifest, 'checksum':'b' * 64}
+                    error(await staff.post(endpoint, headers=ops, json=tampered), 422, 'invalid_studio_source')
+                    proposal = await staff.post(endpoint, headers=ops, json=manifest)
+                    assert (await staff.post(endpoint, headers=ops, json=manifest)).json() == proposal.json()
+                    if stage in ('preview','final'):
+                        exported = tmp_path / f'{stage}.mp4'
+                        await local_video(native_db, manifest, studio, exported, administrator=42)
+                        assert exported.read_bytes() == data and (exported.stat().st_mode & 0o777) == 0o600
+                else:
+                    proposal = await staff.post(ADMIN + '/' + identifier + '/studio', headers=ops,
+                                                json={'stage':stage, 'content':content})
                 assert proposal.status_code == 200, proposal.text
                 version = proposal.json()['items'][-1]
+                if native and stage == 'scenes':
+                    assert version['body']['scenes'][0]['duration'] == 6
+                    assert version['body']['scenes'][0]['dialogue'][0]['character_id'] == 'Герой'
                 review = {key: version[key] for key in ('stage','revision','digest')}
                 if stage in ('preview','final'):
                     error(await customer.post(path + '/studio',headers=headers,json={**review,'action':'approve'}),

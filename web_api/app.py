@@ -1,6 +1,7 @@
 """Explicit application factory: no global app, config reads, migrations or network IO."""
 import time
 import logging
+import re
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
@@ -17,6 +18,8 @@ from safe_logging import get_logger, install_safe_logging
 from .config import APISettings
 from .schemas import ErrorResponse
 from .security import APIError
+
+STUDIO_IMPORT = re.compile(r'/api/v1/admin/fulfillment/[a-f0-9-]{36}/studio-import')
 
 
 def error_response(status, code):
@@ -78,6 +81,8 @@ class Boundary:
             from .routes.articles import BODY_LIMIT
 
             maximum = BODY_LIMIT
+        if s.fulfillment_operators and scope['method'] == 'POST' and STUDIO_IMPORT.fullmatch(scope['path']):
+            maximum = 25_000
         if lengths and int(lengths[0]) > maximum:
             return await reject(413, 'upload_too_large' if upload else 'body_too_large')
         if upload:

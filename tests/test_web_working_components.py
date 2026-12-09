@@ -530,6 +530,19 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
             headers = await logged(browser, link_env)
             offers = (await browser.get('/api/v1/commerce/packages')).json()
             assert offers['mode'] == 'working' and offers['editor_enabled'] and not offers['sales_open']
+            fulfillment_path = '/api/v1/commerce/fulfillment'
+            catalog = (await browser.get(fulfillment_path)).json()
+            assert catalog['photo_subjects']['photo_temp_fam3'] == ['group_adults', 'group_children']
+            family = {'idempotency_key': str(uuid4()), 'product': 'photosession',
+                      'offer': '590', 'theme': 'photo_temp_fam3', 'subject': 'adult'}
+            assert (await browser.post(fulfillment_path, headers=headers, json=family)).status_code == 422
+            created_family = await browser.post(fulfillment_path, headers=headers,
+                                                json={**family, 'subject': 'group_children'})
+            assert created_family.status_code == 200, created_family.text
+            required = await browser.get(fulfillment_path + '/' + created_family.json()['id'] + '/permissions')
+            assert {item['permission'] for item in required.json()['items']} == {
+                Permission.PHOTO, Permission.THIRD_PARTY_PHOTO, Permission.CHILD_REPRESENTATIVE,
+            }
             editor_path = '/api/v1/commerce/editor'
             options = await browser.get(editor_path)
             assert options.status_code == 200, options.text

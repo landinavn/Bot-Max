@@ -2,11 +2,13 @@
 
 from hashlib import sha256
 import json
+import math
 import re
 
 from accounts.storage import connect
 from media_lifecycle_runtime import fenced
 from multstudio.rules import normalize
+from multstudio.web_review_export import FORMAT as NATIVE_FORMAT, HEX_ID, manifest_digest
 from private_media import MediaError
 from web_api.security import APIError
 from .store import one
@@ -19,19 +21,42 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS web_studio_reviews(
     created INTEGER NOT NULL, decision TEXT CHECK(decision IN ('approve','changes')),
     decided INTEGER, PRIMARY KEY(order_id,stage,revision)
 ) STRICT"""
+SOURCE_SCHEMA = """CREATE TABLE IF NOT EXISTS web_studio_sources(
+    order_id TEXT PRIMARY KEY REFERENCES web_fulfillment_orders(id),
+    project TEXT NOT NULL, episode TEXT NOT NULL, UNIQUE(project,episode)
+) STRICT"""
+PROOF_SCHEMA = """CREATE TABLE IF NOT EXISTS web_studio_source_reviews(
+    order_id TEXT NOT NULL, stage TEXT NOT NULL, revision INTEGER NOT NULL,
+    native_revision INTEGER NOT NULL, native_context TEXT NOT NULL, manifest_checksum TEXT NOT NULL,
+    PRIMARY KEY(order_id,stage,revision), FOREIGN KEY(order_id,stage,revision) REFERENCES web_studio_reviews
+) STRICT"""
 
 
-def freeze(stage, payload):
+def freeze(stage, payload, *, imported=False):
     if stage not in STEPS or not isinstance(payload, dict):
         raise APIError(422, 'invalid_studio_stage')
     if stage == 'scenes':
         if set(payload) != {'scenes'} or not isinstance(payload['scenes'], list) or not 1 <= len(payload['scenes']) <= 24:
             raise APIError(422, 'invalid_studio_scenes')
         try:
-            if any(not isinstance(scene, dict) or set(scene) - {'title', 'visual', 'characters', 'dialogue', 'camera_direction'}
+            allowed = {'title', 'visual', 'characters', 'dialogue', 'camera_direction'}
+            if imported:
+                allowed.add('duration')
+            if any(not isinstance(scene, dict) or set(scene) - allowed
                    for scene in payload['scenes']):
                 raise ValueError('Unrecognized scene fields')
-            payload = {'scenes': [normalize(scene) for scene in payload['scenes']]}
+            if imported:
+                for scene in payload['scenes']:
+                    duration = scene.get('duration')
+                    if duration is not None and (type(duration) not in (int,float) or not math.isfinite(duration) or not 0 < duration <= 180):
+                        raise ValueError('Invalid native scene duration')
+                    if (not all(isinstance(scene.get(key, ''), str) for key in ('title','visual','camera_direction'))
+                            or not isinstance(scene.get('characters'), list) or not all(isinstance(name,str) for name in scene['characters'])
+                            or not isinstance(scene.get('dialogue'), list) or not all(isinstance(line,dict) and set(line) == {'character_id','text'}
+                                and all(isinstance(item,str) for item in line.values()) for line in scene['dialogue'])):
+                        raise ValueError('Invalid native studio scene')
+            else:
+                payload = {'scenes': [normalize(scene) for scene in payload['scenes']]}
         except (ValueError, KeyError, TypeError, AttributeError):
             raise APIError(422, 'invalid_studio_scenes') from None
     else:
@@ -45,7 +70,7 @@ def freeze(stage, payload):
         if 'checksum' in fields and (not isinstance(payload['checksum'], str) or not re.fullmatch(r'[a-f0-9]{64}', payload['checksum'])):
             raise APIError(422, 'invalid_studio_stage')
     data = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-    if len(data.encode()) > 3200:
+    if len(data.encode()) > (24_000 if imported else 3200):
         raise APIError(422, 'invalid_studio_stage')
     return data, sha256(data.encode()).hexdigest()
 
@@ -143,8 +168,8 @@ class StudioReview:
         await self.fulfillment.manual_result(operator, identifier, 1, await thread_call(contents))
 
     @fenced
-    async def propose(self, operator, identifier, stage, payload):
-        data, digest = freeze(stage, payload)
+    async def propose(self, operator, identifier, stage, payload, *, source=None):
+        data, digest = freeze(stage, payload, imported=source is not None)
         async with self.store.write() as db:
             order = await self._owned(db, identifier, None)
         await self.fulfillment._require(order)
@@ -157,15 +182,49 @@ class StudioReview:
             latest = {item['stage']: item for item in await cursor.fetchall()}
             previous = latest.get(stage)
             if previous and previous['digest'] == digest:
+                if source:
+                    await self._source(db, identifier, stage, previous['revision'], source)
                 return
             index = STEPS.index(stage)
             if ((previous and (previous['decision'] != 'changes' or previous['revision'] >= 10))
                     or any(name not in latest or latest[name]['decision'] != 'approve' for name in STEPS[:index])
                     or any(name in latest for name in STEPS[index + 1:])):
                 raise APIError(409, 'studio_review_out_of_sequence')
+            revision = previous['revision'] + 1 if previous else 1
             await db.execute('''INSERT INTO web_studio_reviews(order_id,stage,revision,digest,body,operator,created)
-                 VALUES (?,?,?,?,?,?,?)''', (identifier, stage, previous['revision'] + 1 if previous else 1,
-                                             digest, data, operator, self.store.now()))
+                 VALUES (?,?,?,?,?,?,?)''', (identifier, stage, revision, digest, data, operator, self.store.now()))
+            if source:
+                await self._source(db, identifier, stage, revision, source)
+
+    async def _source(self, db, identifier, stage, revision, source):
+        pair = {'project': source['project'], 'episode': source['episode']}
+        known = await one(db, 'SELECT project,episode FROM web_studio_sources WHERE order_id=?', (identifier,))
+        if known is None:
+            other = await one(db, 'SELECT 1 FROM web_studio_sources WHERE project=? AND episode=?', tuple(pair.values()))
+            if other:
+                raise APIError(409, 'studio_source_already_linked')
+            await db.execute('INSERT INTO web_studio_sources VALUES(?,?,?)', (identifier, *pair.values()))
+        elif known != pair:
+            raise APIError(409, 'studio_source_changed')
+        binding = {key: source[key] for key in ('native_revision','native_context','checksum')}
+        stored = await one(db, '''SELECT native_revision,native_context,manifest_checksum AS checksum
+            FROM web_studio_source_reviews WHERE order_id=? AND stage=? AND revision=?''', (identifier,stage,revision))
+        if stored is not None and stored != binding:
+            raise APIError(409, 'studio_source_changed')
+        if stored is None:
+            await db.execute('INSERT INTO web_studio_source_reviews VALUES(?,?,?,?,?,?)',
+                             (identifier, stage, revision, *binding.values()))
+
+    async def import_max(self, operator, identifier, manifest):
+        snapshot = {key:value for key,value in manifest.items() if key != 'checksum'}
+        try:
+            checksum = manifest_digest(snapshot)
+        except (ValueError, TypeError, RecursionError):
+            raise APIError(422, 'invalid_studio_source') from None
+        if (manifest['format'] != NATIVE_FORMAT or not HEX_ID.fullmatch(manifest['project'])
+                or not HEX_ID.fullmatch(manifest['episode']) or checksum != manifest['checksum']):
+            raise APIError(422, 'invalid_studio_source')
+        await self.propose(operator, identifier, manifest['stage'], manifest['content'], source=manifest)
 
     @fenced
     async def decide(self, owner, identifier, stage, revision, digest, decision):

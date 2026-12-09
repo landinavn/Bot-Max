@@ -21,7 +21,7 @@ from web_api.security import APIError
 from web_payment_checkout import CheckoutConflict
 
 from .store import index_order, one, timestamp
-from .studio_review import SCHEMA as STUDIO_SCHEMA, StudioReview
+from .studio_review import PROOF_SCHEMA, SCHEMA as STUDIO_SCHEMA, SOURCE_SCHEMA, StudioReview
 from .upload_storage import read_checked, save_private, thread_call
 from .ded_moroz_review import DedMorozReview, SCHEMA as DED_SCHEMA, freeze as freeze_ded
 from .max_ded_moroz import PRODUCTS as DED_PRODUCTS
@@ -57,7 +57,15 @@ SCHEMA = (
 )
 
 ATTESTATIONS = {'third_party': Permission.THIRD_PARTY_PHOTO, 'child': Permission.CHILD_REPRESENTATIVE}
+GROUP_ATTESTATIONS = {'group_adults': (Permission.THIRD_PARTY_PHOTO,),
+                      'group_children': (Permission.THIRD_PARTY_PHOTO, Permission.CHILD_REPRESENTATIVE)}
 POSITIVE = {Permission.PHOTO: Action.GRANT, **{p: Action.ATTEST for p in ATTESTATIONS.values()}}
+PHOTO_GROUP_SUBJECTS = {
+    'photo_temp_fam3': ('group_adults', 'group_children'),
+    'photo_temp_fam4': ('group_adults', 'group_children'),
+    **dict.fromkeys(('photo_temp_toddlers', 'photo_temp_mom_daughter', 'photo_temp_rabbit',
+                    'photo_temp_mom_daughter_5'), ('group_children',)),
+}
 PHOTOS_OPTIONAL = frozenset(QUOTED_PRODUCTS)
 
 
@@ -132,6 +140,8 @@ class Fulfillment:
             if not any(row['name'] == 'studio_review' for row in await fields.fetchall()):
                 await db.execute('ALTER TABLE web_fulfillment_orders ADD COLUMN studio_review INTEGER NOT NULL DEFAULT 0 CHECK(studio_review IN (0,1))')
             await db.execute(STUDIO_SCHEMA)
+            await db.execute(SOURCE_SCHEMA)
+            await db.execute(PROOF_SCHEMA)
 
     def offers(self):
         offers = service_offers(self.store.now(), prefix=self.commerce.payment.web.offer_prefix)
@@ -152,7 +162,8 @@ class Fulfillment:
                   for offer in self.offers().values() if offer.product in FULFILLMENT_PRODUCTS]
         offers.extend(dict(product=product, code='quote', title=title, quantity=1, amount_kopecks=None)
                       for product, title in QUOTED_PRODUCTS.items())
-        return {'offers': offers, 'themes': {product: self.themes(product) for product in FULFILLMENT_PRODUCTS}}
+        return {'offers': offers, 'themes': {product: self.themes(product) for product in FULFILLMENT_PRODUCTS},
+                'photo_subjects': PHOTO_GROUP_SUBJECTS if self.store.working else {}}
 
     async def _owned(self, db, owner, identifier):
         row = await one(db, 'SELECT * FROM web_fulfillment_orders WHERE id=? AND owner=?', (identifier, owner))
@@ -175,6 +186,11 @@ class Fulfillment:
         return actor, self.privacy.mapper.material(actor.subject, order, MaterialSource.PRIVATE_MEDIA, UUID(row['id']).hex)
 
     def _required(self, row):
+        if row['subject'] in GROUP_ATTESTATIONS:
+            return (Permission.PHOTO, *GROUP_ATTESTATIONS[row['subject']])
+        if self._photo_group(row['product'], row['theme'], row['second_theme']):
+            # Old drafts did not distinguish adult-only groups. Require both attestations.
+            return (Permission.PHOTO, *GROUP_ATTESTATIONS['group_children'])
         return (Permission.PHOTO, ATTESTATIONS[row['subject']]) if row['subject'] in ATTESTATIONS else (
             (Permission.PHOTO,) if row['subject'] == 'adult' else ())
 
@@ -227,16 +243,25 @@ class Fulfillment:
     def _offer(self, row):
         return self.offers().get((row['product'], row['offer']))
 
+    def _photo_group(self, product, theme, second_theme):
+        if self.store.working and product == 'photosession':
+            groups = tuple(PHOTO_GROUP_SUBJECTS[t] for t in (theme, second_theme) if t in PHOTO_GROUP_SUBJECTS)
+            return min(groups, key=len, default=())
+        return ()
+
     async def create(self, owner, command, product, offer, subject, theme, second_theme):
         fixed = self.offers().get((product, offer))
         if product not in FULFILLMENT_PRODUCTS or (fixed is None and (product not in QUOTED_PRODUCTS or offer != 'quote')):
             raise APIError(422, 'invalid_service_offer')
         themes = self.themes(product, offer=offer)
+        photo_group = self._photo_group(product, theme, second_theme)
         if (theme not in themes or (bool(second_theme) != (product == 'photosession' and fixed.credits == 7))
                 or (second_theme and (second_theme not in themes or second_theme == theme))
                 or (subject == 'none' and product not in PHOTOS_OPTIONAL)
                 or (product.startswith('ded_') and subject != 'child')
-                or (theme == 'theme_bday_kid' and subject != 'child')):
+                or (theme == 'theme_bday_kid' and subject != 'child')
+                or (photo_group and subject not in photo_group)
+                or (not photo_group and subject in GROUP_ATTESTATIONS)):
             raise APIError(422, 'invalid_service_options')
         now, identifier = self.store.now(), str(uuid4())
         values = (product, offer, subject, theme, second_theme)

@@ -257,6 +257,8 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       get<T>((operator ? "/admin" : "/commerce") + "/fulfillment/" + encodeURIComponent(id) + "/studio"),
     studioPost: <T,>(id: string, operator: boolean, value: object) =>
       post<T>((operator ? "/admin" : "/commerce") + "/fulfillment/" + encodeURIComponent(id) + "/studio", value),
+    studioImport: <T,>(id: string, manifest: object) =>
+      post<T>("/admin/fulfillment/" + encodeURIComponent(id) + "/studio-import", manifest),
     studioVideoUpload: <T,>(id: string, stage: "preview" | "final", revision: number, file: File,
       signal: AbortSignal, progress: (percent: number) => void) =>
       privateMedia<T>(prefix + "/admin/fulfillment/" + encodeURIComponent(id) + `/studio-video/${stage}/${revision}`,

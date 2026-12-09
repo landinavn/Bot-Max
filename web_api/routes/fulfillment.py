@@ -37,7 +37,7 @@ class DraftInput(StrictSchema):
     offer: Annotated[str, Field(pattern=r'^[A-Za-z0-9_]{1,20}$')]
     theme: Annotated[str, Field(pattern=r'^[a-z0-9_]{1,40}$')]
     second_theme: Annotated[str, Field(pattern=r'^[a-z0-9_]{0,40}$')] = ''
-    subject: Literal['adult','third_party','child','none']
+    subject: Literal['adult','third_party','child','none','group_adults','group_children']
 
 
 class Child(StrictSchema):
@@ -80,6 +80,17 @@ class DedVoiceApproval(StrictSchema):
 
 class StudioProposal(StrictSchema):
     stage: StudioStage
+    content: dict
+
+
+class MaxStudioReview(StrictSchema):
+    format: Literal['max-studio-review-v1']
+    project: Annotated[str, Field(pattern=r'^[a-f0-9]{32}$')]
+    episode: Annotated[str, Field(pattern=r'^[a-f0-9]{32}$')]
+    stage: StudioStage
+    native_revision: Annotated[int, Field(ge=1,le=1_000_000)]
+    native_context: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
+    checksum: Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
     content: dict
 
 
@@ -332,6 +343,14 @@ async def studio_proposal(request: Request, identifier: UUIDText, body: StudioPr
     actor = await operator(request, change=True)
     review = fulfillment(request).studio
     await review.propose(actor, identifier, body.stage, body.content)
+    return await review.items(None, identifier)
+
+
+@operator_router.post('/{identifier}/studio-import')
+async def studio_import(request: Request, identifier: UUIDText, body: MaxStudioReview):
+    actor = await operator(request, change=True)
+    review = fulfillment(request).studio
+    await review.import_max(actor, identifier, body.model_dump())
     return await review.items(None, identifier)
 
 

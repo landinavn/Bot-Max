@@ -1,6 +1,7 @@
 """Package the checked closed-account build for staging on a server without Node."""
 
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -40,9 +41,15 @@ def main():
     args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
     archive = args.output / f'closed-assets-{sha}.tar.gz'
     manifest = args.output / f'closed-assets-{sha}.json'
-    with tarfile.open(archive, 'x:gz', format=tarfile.USTAR_FORMAT) as pack:
+    if archive.exists() or manifest.exists():
+        parser.exit(2, 'The release already exists in this output directory.\n')
+    with archive.open('xb') as output, gzip.GzipFile(filename='', fileobj=output, mode='wb', mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode='w|', format=tarfile.USTAR_FORMAT) as pack:
         for path, name in zip(files, names, strict=True):
-            pack.add(path, arcname=name, recursive=False)
+            member = tarfile.TarInfo(name)
+            member.size = path.stat().st_size
+            with path.open('rb') as source:
+                pack.addfile(member, source)
     with manifest.open('x') as stream:
         json.dump({'commit': sha, 'files': names}, stream, sort_keys=True)
         stream.write('\n')

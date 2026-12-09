@@ -38,10 +38,21 @@ async def test_report_checks_role_and_uses_settled_receipts(tmp_path):
         error(await c.get(ROUTE + '?start=4&end=3'), 422, 'invalid_report_period')
 
         from payment_identity import PaymentReference
+        from accounts.storage import connect
 
         scope = app.state.payment_scope
+        async with connect(scope.max_path, 3) as db:
+            await db.execute('INSERT INTO users(user_id,first_start_source,yclid) VALUES(42,?,?)',
+                             ('yandex_ads', 'hidden-click-id'))
+            await db.execute('''INSERT INTO payment_orders(order_id,user_id,credits,amount_kopecks,product_name,
+                status,provider_payment_id,paid_at) VALUES('synthetic-order',42,1,9900,'synthetic','paid','max-receipt',datetime(?,'unixepoch'))''', (stamp,))
+            await db.commit()
         await scope.registry.hold(PaymentReference(scope.form.merchant_id, 'hidden-receipt'),
                                   'hidden-order', 'unverified', 'synthetic-evidence')
         review = (await c.get(ROUTE, params=filters)).json()
         assert review['open_payment_reviews'] == [{'source': 'unknown', 'count': 1}]
+        assert review['max_acquisition'] == [{'source': 'yandex_ads', 'sales': 1, 'amount_kopecks': 9900}]
+        assert review['after_confirmed_refunds'] == [{'channel': 'max', 'amount_kopecks': 9900},
+                                                      {'channel': 'web', 'amount_kopecks': 19900}]
         assert 'hidden-receipt' not in str(review) and 'hidden-order' not in str(review)
+        assert 'hidden-click-id' not in str(review) and 'max-receipt' not in str(review)

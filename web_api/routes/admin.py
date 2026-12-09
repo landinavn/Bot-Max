@@ -21,6 +21,7 @@ from web_api.security import APIError
 
 router = APIRouter(prefix='/api/v1/admin', tags=['Commercial reporting'])
 PERIODS = 31 * 86400
+MAX_ACQUISITION = frozenset({'vk_ads', 'yandex_ads', 'yandex_newyear', 'vk_posts', 'dzen_posts', 'youtube', 'unmarked'})
 
 
 async def administrator(request):
@@ -45,6 +46,7 @@ async def snapshot(scope, start, end):
     max_orders = []
     max_studio_costs = None
     refunds = None
+    max_sources = defaultdict(lambda: {'sales': 0, 'amount_kopecks': 0})
     image_authority = getattr(scope, 'image_authority', None)
 
     def add(channel, product, owner, amount):
@@ -55,14 +57,17 @@ async def snapshot(scope, start, end):
         buyers[channel][owner] += 1
 
     async with read(scope.max_path) as db:
+        user_fields = {item['name'] for item in await rows(db, 'PRAGMA table_info(users)')}
+        sources = 'u.first_start_source' if 'first_start_source' in user_fields else 'NULL'
         for table, product in MAX_TABLES.items():
             max_orders.extend(dict(product=product, **item) for item in await rows(db, f'''SELECT
                 CASE WHEN status IN ('pending','paid','manual','completed','cancelled') THEN status ELSE 'other' END AS stage,
                 COUNT(*) AS count FROM {table} GROUP BY stage ORDER BY stage'''))
-            items = await rows(db, f"""SELECT provider_payment_id,amount_kopecks,user_id
-                FROM {table} WHERE status IN ('paid','manual','completed') AND provider_payment_id IS NOT NULL
-                  AND CAST(strftime('%s',paid_at) AS INTEGER)>=? AND CAST(strftime('%s',paid_at) AS INTEGER)<?
-                ORDER BY provider_payment_id LIMIT 50001""", (start,end))
+            items = await rows(db, f"""SELECT p.provider_payment_id,p.amount_kopecks,p.user_id,{sources} AS acquisition
+                FROM {table} p LEFT JOIN users u ON u.user_id=p.user_id
+                WHERE p.status IN ('paid','manual','completed') AND p.provider_payment_id IS NOT NULL
+                  AND CAST(strftime('%s',p.paid_at) AS INTEGER)>=? AND CAST(strftime('%s',p.paid_at) AS INTEGER)<?
+                ORDER BY p.provider_payment_id LIMIT 50001""", (start,end))
             if len(items) > 50000:
                 raise APIError(422, 'report_period_too_large')
             for item in items:
@@ -71,6 +76,9 @@ async def snapshot(scope, start, end):
                     raise APIError(409, 'report_reconciliation_required')
                 paid_max.add(receipt)
                 add('max', product, item['user_id'], item['amount_kopecks'])
+                source = item['acquisition'] if item['acquisition'] in MAX_ACQUISITION else 'unknown'
+                max_sources[source]['sales'] += 1
+                max_sources[source]['amount_kopecks'] += item['amount_kopecks']
         registered_max = (await rows(db, 'SELECT COUNT(*) AS count FROM users'))[0]['count']
         if await rows(db, "SELECT 1 FROM sqlite_schema WHERE name='cartoon_jobs'"):
             max_studio_costs = (await rows(db, '''SELECT COUNT(*) AS jobs, COUNT(actual) AS reconciled,
@@ -134,10 +142,16 @@ async def snapshot(scope, start, end):
             combined[key] += number
     revenue = {channel: sum(entry['amount_kopecks'] for (source, _), entry in amounts.items()
                             if source == channel) for channel in buyers}
+    confirmed_refunds = {'max': 0, 'web': refunds['amount_kopecks'] if refunds else 0}
+    for refund in image_refunds or ():
+        confirmed_refunds[refund['channel']] += refund['amount_kopecks']
     return {'start': start, 'end': end, 'currency': 'RUB', 'max_users': registered_max,
             'web_accounts': registered_web, 'linked': len(links), 'service_jobs': jobs,
             'max_orders': max_orders, 'open_payment_reviews': reviews, 'web_refunds':refunds,
             'max_studio_costs':max_studio_costs, 'image_refunds':image_refunds,
+            'after_confirmed_refunds': [dict(channel=channel, amount_kopecks=revenue.get(channel, 0) - amount)
+                                        for channel, amount in confirmed_refunds.items()],
+            'max_acquisition': [dict(source=source, **values) for source, values in sorted(max_sources.items())],
             'totals': purchase_summary(combined, sum(revenue.values())),
             'channels': [dict(channel=channel, **purchase_summary(owners, revenue[channel]))
                          for channel, owners in sorted(buyers.items())],

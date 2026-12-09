@@ -25,6 +25,8 @@ type Report = {
   max_orders: { product: string; stage: string; count: number }[];
   open_payment_reviews: { source: string; count: number }[];
   web_refunds: { pending: number; confirmed: number; amount_kopecks: number } | null;
+  max_acquisition?: { source: string; sales: number; amount_kopecks: number }[];
+  after_confirmed_refunds?: { channel: string; amount_kopecks: number }[];
   image_refunds?: { channel: string; pending: number; confirmed: number; amount_kopecks: number }[] | null;
   max_studio_costs: { jobs: number; reconciled: number; usd_micros: number | null } | null;
   media_lifecycle?: { files: number; deleted: number; manual_holds: number; errors: number; confirmed_freed_bytes: number;
@@ -44,6 +46,11 @@ const stages: Record<string, string> = {
   cancelled: "Отменено", running: "В работе", unknown: "Результат уточняется", blocked: "Приостановлено", other: "Прочее",
 };
 const money = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
+const acquisitionLabels: Record<string, string> = {
+  vk_ads: "Реклама ВКонтакте", yandex_ads: "Реклама Яндекса", yandex_newyear: "Новогодняя реклама Яндекса",
+  vk_posts: "Публикации ВКонтакте", dzen_posts: "Публикации Дзена", youtube: "YouTube",
+  unmarked: "Вход без метки", unknown: "Источник неизвестен",
+};
 
 export function AdminReport({ api }: { api: AccountApi }) {
   const [start, setStart] = useState("");
@@ -94,6 +101,17 @@ export function AdminReport({ api }: { api: AccountApi }) {
         {data.image_refunds.map(row => <p key={row.channel}>{row.channel === "max" ? "MAX" : "Web"} ·
           Подтверждено за период — {row.confirmed} на {money.format(row.amount_kopecks / 100)}.
           Ожидают сверки — {row.pending}.</p>)}</>}
+      {!!data.after_confirmed_refunds?.length &&
+        (data.totals.sales > 0 || data.after_confirmed_refunds.some(row => row.amount_kopecks !== 0)) && <>
+        <h3>Продажи за вычетом подтверждённых возвратов</h3>
+        {data.after_confirmed_refunds.map(row => <p key={row.channel}>{row.channel === "max" ? "MAX" : "Web"} ·
+          {money.format(row.amount_kopecks / 100)}</p>)}
+      </>}
+      {!!data.max_acquisition?.length && <>
+        <h3>Продажи MAX по источнику первого входа</h3>
+        <ul>{data.max_acquisition.map(row => <li key={row.source}>{acquisitionLabels[row.source] ?? acquisitionLabels.unknown} ·
+          {row.sales} · {money.format(row.amount_kopecks / 100)}</li>)}</ul>
+      </>}
       {data.max_studio_costs && <><h3>Расходы Мультстудии MAX</h3>
         <p>Сверено заданий — {data.max_studio_costs.reconciled} из {data.max_studio_costs.jobs}.
           {data.max_studio_costs.usd_micros === null ? " Сумма пока не подтверждена." :

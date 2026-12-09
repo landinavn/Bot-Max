@@ -167,3 +167,60 @@ def test_stats_readiness_waits_for_the_new_proxy_even_if_root_already_switched(t
     monkeypatch.setattr(d.time, 'sleep', pauses.append)
     d.wait_ready(tmp_path, d.digest(body), stats=True)
     assert pauses == [0.5]
+
+
+@pytest.mark.parametrize('bad_http', [False, True])
+def test_static_only_switch_and_rollback_keep_the_installed_collector_and_vhost(tmp_path, monkeypatch, bad_http):
+    archive, meta = bundle(tmp_path)
+    state, releases, old = (tmp_path / name for name in ('state', 'releases', 'old'))
+    old.mkdir()
+    (old/'index.html').write_bytes(b'old homepage')
+    current = tmp_path/'current'
+    current.symlink_to(old)
+    vhost = tmp_path/'vhost'
+    vhost.write_text(f'server {{\nserver_name app.wish-bot.ru;\nroot {current};\n}}\n')
+    vhost_before = vhost.stat().st_ino, vhost.read_bytes()
+    for key, value in dict(VHOST=vhost, CURRENT=current, STATE=state, RELEASES=releases).items():
+        monkeypatch.setattr(d, key, value)
+    monkeypatch.setattr(d.os, 'geteuid', lambda: 0)
+    real_stat = Path.stat
+
+    def as_root(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if path in (state, releases) or path.is_relative_to(state):
+            return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(Path, 'stat', as_root)
+    monkeypatch.setattr(d.shutil, 'which', lambda name: '/synthetic/' + name)
+    calls = []
+    monkeypatch.setattr(d, 'run', calls.append)
+
+    def verify(*_, stats=False):
+        assert stats
+        if bad_http:
+            raise RuntimeError('synthetic new homepage failure')
+
+    monkeypatch.setattr(d, 'verify_http', verify)
+    metadata = tmp_path/'metadata.json'
+    metadata.write_text(json.dumps(meta))
+    plan = tmp_path/'plan.json'
+    config_hash = d.digest(vhost_before[1])
+    plan.write_text(json.dumps(dict(schema=1, host=d.HOST, reviewed_private_and_acme=True,
+        current_link_resolved_target=str(old), current_vhost_sha256=config_hash,
+        candidate_vhost_sha256=config_hash, public_stats=True)))
+    args = SimpleNamespace(archive=archive, metadata=metadata, metadata_sha256=d.digest(metadata.read_bytes()),
+        plan=plan, plan_sha256=d.digest(plan.read_bytes()), candidate_vhost=vhost, keep_vhost=True)
+    if bad_http:
+        with pytest.raises(RuntimeError, match='synthetic new homepage failure'):
+            d.deploy(args)
+    else:
+        journal = d.deploy(args)
+        assert current.resolve().parent == releases
+        ready = []
+        monkeypatch.setattr(d, 'wait_ready', lambda directory, sha, **kw: ready.append((directory,sha,kw)))
+        d.rollback_static(journal)
+        assert ready == [(journal, d.digest(b'old homepage'), {'stats': True})]
+    assert current.resolve() == old
+    assert (vhost.stat().st_ino, vhost.read_bytes()) == vhost_before
+    assert calls == [['nginx', '-t']]

@@ -242,6 +242,10 @@ def deploy(args, *, on_success=None):
         raise ValueError('Unexpected active vhost path')
     old_config = read_pinned(VHOST, plan['current_vhost_sha256'])
     candidate = read_pinned(args.candidate_vhost, plan['candidate_vhost_sha256'])
+    static_only = getattr(args, 'keep_vhost', False)
+    if static_only and (candidate != old_config or plan.get('public_stats') is not True
+                        or not plan.get('current_link_resolved_target')):
+        raise ValueError('Static-only switch requires the exact active vhost, collector and reviewed current target')
     if CURRENT.exists() and not CURRENT.is_symlink():
         raise ValueError('Refuse to replace an existing current directory')
     old_target = os.readlink(CURRENT) if CURRENT.is_symlink() else None
@@ -295,7 +299,12 @@ def deploy(args, *, on_success=None):
             raise ValueError('Release already exists; do not overwrite immutable files')
         backup = Path(tempfile.mkdtemp(prefix='release-'+str(int(time.time()))+'-', dir=STATE))
         atomic_bytes(backup/'vhost.before',old_config,0o600)
-        atomic_bytes(backup/'rollback.json',json.dumps({'old_target':old_target,'new_release':str(release)}).encode(),0o600)
+        rollback = {'old_target':old_target,'new_release':str(release)}
+        if static_only:
+            previous = CURRENT.resolve(strict=True)
+            rollback.update(static_only=True, previous=str(previous), vhost_sha256=digest(old_config),
+                            previous_home_sha256=digest((previous/'index.html').read_bytes()))
+        atomic_bytes(backup/'rollback.json',json.dumps(rollback).encode(),0o600)
         changed = False
         try:
             release.mkdir(mode=0o755)
@@ -304,9 +313,10 @@ def deploy(args, *, on_success=None):
             CURRENT.parent.mkdir(parents=True, exist_ok=True)
             changed = True
             atomic_link(CURRENT, str(release))
-            atomic_bytes(VHOST, candidate, stat.S_IMODE(VHOST.stat().st_mode))
-            run(['nginx','-t'])
-            run(['systemctl','reload','nginx'])
+            if not static_only:
+                atomic_bytes(VHOST, candidate, stat.S_IMODE(VHOST.stat().st_mode))
+                run(['nginx','-t'])
+                run(['systemctl','reload','nginx'])
             if plan.get('public_stats') is True:
                 verify_http(meta, backup, stats=True)
             else:
@@ -322,13 +332,16 @@ def deploy(args, *, on_success=None):
                     CURRENT.unlink(missing_ok=True)
                 else:
                     atomic_link(CURRENT,old_target)
-                atomic_bytes(VHOST,old_config,stat.S_IMODE(VHOST.stat().st_mode))
-                try:
-                    run(['nginx','-t']);run(['systemctl','reload','nginx'])
-                except Exception:
-                    print('ERROR: rollback could not reload nginx. Old configuration was restored; operator intervention required.')
-                    raise
-                print('ROLLBACK: previous vhost and release pointer restored.')
+                if static_only:
+                    print('ROLLBACK: previous public release pointer restored.')
+                else:
+                    atomic_bytes(VHOST,old_config,stat.S_IMODE(VHOST.stat().st_mode))
+                    try:
+                        run(['nginx','-t']);run(['systemctl','reload','nginx'])
+                    except Exception:
+                        print('ERROR: rollback could not reload nginx. Old configuration was restored; operator intervention required.')
+                        raise
+                    print('ROLLBACK: previous vhost and release pointer restored.')
             if release.exists() and (not CURRENT.is_symlink() or CURRENT.resolve() != release):
                 shutil.rmtree(release)
             raise
@@ -337,16 +350,52 @@ def deploy(args, *, on_success=None):
             (backup/'probe-body.tmp').unlink(missing_ok=True)
 
 
+def rollback_static(directory):
+    directory = Path(directory)
+    if (os.geteuid() != 0 or directory.parent != STATE or STATE.resolve(strict=True) != STATE
+            or directory.resolve(strict=True) != directory
+            or any(item.stat().st_uid or stat.S_IMODE(item.stat().st_mode) != 0o700 for item in (directory, STATE))):
+        raise ValueError('Rollback requires its original root-only state directory')
+    with (STATE/'deploy.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal = directory/'rollback.json'
+        if journal.is_symlink() or journal.stat().st_uid or stat.S_IMODE(journal.stat().st_mode) != 0o600:
+            raise ValueError('Unexpected public rollback journal')
+        saved = json.loads(journal.read_text())
+        if saved.get('static_only') is not True or not CURRENT.is_symlink() or os.readlink(CURRENT) != saved['new_release']:
+            raise ValueError('The current release is not the selected static-only deployment')
+        previous = Path(saved['previous'])
+        if (CURRENT.parent / saved['old_target']).resolve(strict=True) != previous:
+            raise ValueError('The previous release target changed')
+        read_pinned(previous/'index.html', saved['previous_home_sha256'])
+        read_pinned(VHOST, saved['vhost_sha256'])
+        atomic_link(CURRENT, saved['old_target'])
+        try:
+            wait_ready(directory, saved['previous_home_sha256'], stats=True)
+        finally:
+            (directory/'probe-headers.tmp').unlink(missing_ok=True)
+            (directory/'probe-body.tmp').unlink(missing_ok=True)
+    print('PASS: previous public release and live collector checked')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    for name in ('archive','metadata','metadata-sha256','plan','plan-sha256','candidate-vhost'):
-        parser.add_argument('--'+name,required=True)
+    inputs = ('archive','metadata','metadata-sha256','plan','plan-sha256','candidate-vhost')
+    for name in inputs:
+        parser.add_argument('--'+name)
+    parser.add_argument('--keep-vhost', action='store_true')
+    parser.add_argument('--rollback-static', type=Path)
     args=parser.parse_args()
+    if args.rollback_static is None and not all(getattr(args, name.replace('-', '_')) for name in inputs):
+        parser.error('archive, metadata, metadata-sha256, plan, plan-sha256 and candidate-vhost are required')
     def interrupted(*_):
         raise RuntimeError('Deployment interrupted')
     signal.signal(signal.SIGTERM,interrupted)
     try:
-        deploy(args)
+        if args.rollback_static is not None:
+            rollback_static(args.rollback_static)
+        else:
+            deploy(args)
     except (ValueError, RuntimeError) as error:
         parser.exit(1, f'Release not completed: {error}\n')
     except (Exception, KeyboardInterrupt) as error:

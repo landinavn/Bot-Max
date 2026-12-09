@@ -328,9 +328,6 @@ async def init_db(*, database_path=None) -> None:
                 PRIMARY KEY (user_id, activity_date)
             )"""
         )
-        from max_web_attribution import install as install_site_attribution
-
-        await install_site_attribution(db)
         # Существующие сроки сохраняем; TIMESTAMP в SQLite также хранит Unix-секунды.
         for column, definition in (("promo_expires_at", "TIMESTAMP"), ("promo_redeemed_at", "INTEGER"),
                                    ("song_promo_expires_at", "TIMESTAMP")):
@@ -400,6 +397,9 @@ async def init_db(*, database_path=None) -> None:
         await _init_repeat_promos(db)
         await friday.init(db)
         await _backfill_sale_counters(db, force=not counters_exist or not user_counters_exist)
+        from max_web_attribution import install as install_site_attribution
+
+        await install_site_attribution(db)
         await db.commit()
 
 

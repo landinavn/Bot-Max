@@ -1,0 +1,140 @@
+diff --git a/database.py b/database.py
+index 98080a1369f448cf4a5cca3e2cba7ea4b509822e..2b650a17784b4fe53fa55a0d028a93b6d9285ffe 100644
+--- a/database.py
++++ b/database.py
+@@ -16,0 +17 @@ import black_friday as friday
++from max_web_attribution import FIRST_SOURCES as SITE_FIRST_SOURCES, LABELS as SITE_SOURCE_LABELS
+@@ -39,0 +41,2 @@ SOURCE_LABELS = {
++SOURCE_LABELS.update({first: SITE_SOURCE_LABELS[category] for category, first in SITE_FIRST_SOURCES.items()
++                      if first not in SOURCE_LABELS})
+@@ -350,0 +354,3 @@ async def init_db() -> None:
++        from max_web_attribution import install as install_site_attribution
++
++        await install_site_attribution(db)
+@@ -834,0 +841,2 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
++    from max_web_attribution import parse as parse_site_start, record as record_site_start
++
+@@ -835,0 +844 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
++    website = parse_site_start(source)
+@@ -847 +856,3 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
+-    started_at = (
++    if website:
++        source = SITE_FIRST_SOURCES[website.source]
++    moment = (
+@@ -850 +861,2 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
+-    ).isoformat(timespec="milliseconds")
++    )
++    started_at = moment.isoformat(timespec="milliseconds")
+@@ -862,0 +875,3 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
++        first = cursor.rowcount == 1
++        if website:
++            await record_site_start(db, user_id, moment, website, first)
+@@ -864 +879 @@ async def record_first_start(user_id: int, payload: str | None = None, *, timest
+-        return cursor.rowcount == 1
++        return first
+@@ -927 +942 @@ async def get_source_stats(admin_id: int | None = None) -> list[dict]:
+-        if source == "legacy" and source not in rows:
++        if (source == "legacy" or source.startswith('site_')) and source not in rows:
+diff --git a/handlers.py b/handlers.py
+index 0998f67b61218d9a377a316296ec2bc4e0f3c50c..d57290fbb3627c174ccf0ee9b0c5484cbf612fe8 100644
+--- a/handlers.py
++++ b/handlers.py
+@@ -1923,0 +1924,11 @@ def create_router(
++        from database import DATABASE_PATH
++        from sqlite3 import Error as SQLiteError
++        from max_web_attribution import report as website_report, report_text
++
++        try:
++            web_funnel = await website_report(DATABASE_PATH, admin_user_id)
++        except SQLiteError:
++            logger.warning('website_attribution_report_unavailable')
++            await stats_reply(event, '🌐 Отчёт «Сайт → MAX» временно недоступен.')
++        else:
++            await stats_reply(event, report_text(web_funnel))
+@@ -2521,3 +2532,2 @@ def create_router(
+-        await record_first_start(user_id, payload, timestamp_ms=timestamp_ms)
+-        await save_yclid(user_id, extract_yclid(payload))
+-        trial_granted = await grant_free_trial(user_id)
++        from max_web_attribution import parse as parse_site_start
++
+@@ -2525,2 +2535,20 @@ def create_router(
+-        if not payload and (isinstance(event, BotStarted) or (
+-                isinstance(event, MessageCreated) and getattr(getattr(message, 'recipient', None), 'chat_type', None) == 'dialog')):
++        private_start = isinstance(event, BotStarted) or (
++            isinstance(event, MessageCreated) and getattr(getattr(message, 'recipient', None), 'chat_type', None) == 'dialog')
++        website_marker = isinstance(payload, str) and payload.strip().startswith('site_')
++        website = parse_site_start(payload.strip()) if private_start and website_marker else None
++        if website_marker and not website:
++            payload = None
++        await record_first_start(user_id, payload, timestamp_ms=timestamp_ms if website or isinstance(event, BotStarted) else None)
++        await save_yclid(user_id, website.yclid if website else extract_yclid(payload))
++        trial_granted = await grant_free_trial(user_id)
++        if website:
++            if await context.get_state() in (PosterStates.generating, PosterStates.cartoon_generating,
++                                             PosterStates.waiting_for_audio_generation):
++                await _reply(event, 'Текущая генерация ещё не завершена. Пожалуйста, подождите.')
++                return
++            if website.destination != 'general':
++                await open_website_service(event, context, website.destination, user_id)
++                if trial_granted:
++                    await _reply(event, "Вам начислен 1 бесплатный кредит!")
++                return
++        if private_start and (not payload or website):
+@@ -2577 +2605,37 @@ def create_router(
+-            await send_welcome_message(event, context, payload=parts[1].strip() if len(parts) > 1 else getattr(event, "payload", None))
++            await send_welcome_message(event, context, timestamp_ms=getattr(event, 'timestamp', None),
++                                       payload=parts[1].strip() if len(parts) > 1 else getattr(event, "payload", None))
++
++    async def open_website_service(event, context, destination, user_id):
++        screens = {'postcards': 'cat_cards', 'vision-board': 'cat_vision', 'songs': 'cat_audio',
++                   'photosessions': 'cat_photo'}
++        if destination in screens:
++            await show_category_menu(event, context, screens[destination])
++        elif destination == 'photosessions-new-year':
++            await increment_counter('click_photo_ny', user_id=user_id)
++            await show_photo_tariffs(event, context, 'photo_style_ny')
++        elif destination == 'musical-postcards':
++            await open_music_menu(event, context)
++        elif destination == 'animation':
++            await show_animation_menu(event, context, user_id)
++        elif destination == 'cartoons':
++            await show_cartoon_menu(event, context, user_id)
++        elif destination in ('custom-order', 'multstudio'):
++            await increment_counter('click_custom_order', user_id=user_id)
++            await show_custom_order(event, context)
++        elif destination in ('ded-moroz', 'ded-moroz-family'):
++            from commercial_recovery import allowed
++
++            if not allowed('ded_moroz'):
++                await _reply(event, 'Поздравления Деда Мороза временно недоступны.', attachments=[main_keyboard()])
++            elif destination == 'ded-moroz-family':
++                from ded_moroz_family import entry
++
++                await increment_counter('click_ded_moroz_family', user_id=user_id)
++                await entry(event, context, admin_user_id)
++            else:
++                from ded_moroz_sales import offer
++
++                await increment_counter('click_ded_moroz', user_id=user_id)
++                await context.clear()
++                await context.set_state(PosterStates.waiting_for_mode)
++                await offer(event, admin=admin_user_id)
+@@ -3151,0 +3216,3 @@ def create_router(
++        await show_animation_menu(event, context, user_id)
++
++    async def show_animation_menu(event, context, user_id):
+@@ -3239 +3306 @@ def create_router(
+-        if event.message is None or event.get_ids()[1] is None:
++        if (not isinstance(event, BotStarted) and event.message is None) or event.get_ids()[1] is None:
+@@ -3349,0 +3417,3 @@ def create_router(
++        await show_cartoon_menu(event, context, user_id)
++
++    async def show_cartoon_menu(event, context, user_id):
+@@ -3351 +3421 @@ def create_router(
+-        flow, price, text, _ = CARTOON_PRODUCTS[event.callback.payload]
++        flow, price, text, _ = CARTOON_PRODUCTS['cat_cartoon']
+@@ -4802 +4872,3 @@ def create_router(
+-        payload = event.callback.payload
++        await show_category_menu(event, context, event.callback.payload)
++
++    async def show_category_menu(event, context, payload):

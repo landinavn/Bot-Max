@@ -7,6 +7,9 @@ async def checked_account(request, token):
     account = await service(request).get_current_account(token)
     if request.app.state.settings.working_commerce and not await request.app.state.commerce.allows_account(account.id):
         raise InvalidSession()
+    cabinet = request.app.state.owner_cabinet
+    if cabinet is not None and not await cabinet.allows_account(account.id):
+        raise InvalidSession()
     return account
 
 

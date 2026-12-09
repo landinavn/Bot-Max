@@ -9,7 +9,6 @@ from uuid import UUID
 
 from accounts.storage import connect
 from web_api.security import APIError
-from web_payment_checkout import CHECKOUT_TTL
 from .orders import SOURCES, SOURCE_PRODUCTS, project_status
 
 SNAPSHOT_VERSION = 'account-data-test-v1'
@@ -54,8 +53,11 @@ class Cursor:
 
 # Checkout history is a SQL projection of the canonical rows. It cannot
 # outlive or get out of sync with a second Web order table.
-CORE_ORDERS = f"""(SELECT * FROM account_data_orders
-    UNION ALL SELECT substr(o.order_num,5), o.owner, coalesce(a.started_at,t.deadline-{CHECKOUT_TTL}),
+def core_orders():
+    from web_payment_checkout import CHECKOUT_TTL
+
+    return f"""(SELECT * FROM account_data_orders
+        UNION ALL SELECT substr(o.order_num,5), o.owner, coalesce(a.started_at,t.deadline-{CHECKOUT_TTL}),
          'web_payment_orders', o.order_num, o.product, o.product_name,
          strftime('%Y-%m-%dT%H:%M:%SZ', coalesce(a.started_at,t.deadline-{CHECKOUT_TTL}), 'unixepoch')
     FROM web_payment_orders o JOIN web_checkout_terms t USING(order_num)
@@ -111,7 +113,7 @@ class Snapshot:
         return items, next_cursor
 
     def _table(self, collection):
-        orders = CORE_ORDERS if self.core_orders else 'account_data_orders'
+        orders = core_orders() if self.core_orders else 'account_data_orders'
         return {'orders': orders, 'works': 'account_data_works'}[collection]
 
     async def item(self, db, owner, collection, ref):

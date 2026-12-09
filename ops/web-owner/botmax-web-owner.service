@@ -1,0 +1,34 @@
+[Unit]
+Description=Bot-Max private owner Web cabinet
+Requires=botmax-web-owner.socket
+After=network.target botmax-web-owner.socket
+
+[Service]
+Type=exec
+User=botmax-web-owner
+Group=botmax-web-owner
+WorkingDirectory=/opt/botmax-web-owner/app
+EnvironmentFile=/etc/botmax-web-owner/account.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/botmax-web-owner/venv/bin/python -m uvicorn web_api.owner_cabinet:owner_app --factory --fd 3 --workers 1 --no-access-log --proxy-headers --forwarded-allow-ips *
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/var/lib/wish-app-public-stats -/var/lib/wish-app-public-report -/var/www/wish-app -/var/lib/wish-app-public-releases
+ReadWritePaths=/var/lib/botmax-web-owner
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+TasksMax=32
+MemoryHigh=115M
+MemoryMax=170M
+CPUQuota=50%
+LimitNOFILE=1024

@@ -4,7 +4,6 @@ import time
 from uuid import UUID
 
 from accounts.models import account_id
-from media_lifecycle_web import EXPIRED_UNPAID_SERVICE, UNPAID_SERVICE_WINDOW
 from media_retention_policy import RESULT_WINDOW
 from entitlements.errors import LegacySchemaError, UnverifiedLink
 from entitlements.legacy_reader import LegacyReader
@@ -50,10 +49,13 @@ class AccountData:
 
     async def _order(self, db, item, native, *, strict=False):
         if item['source'] == 'web_payment_orders':
-            checkout = await self.payment.read(item['account_id'], item['public_id'])
-            state = await self.payment.display(checkout)
-            state = {'pending': 'awaiting_payment', 'paid': 'paid', 'expired': 'cancelled'}.get(state, 'needs_review')
-            verified = True
+            if self.payment is None:
+                state, verified = 'needs_review', False
+            else:
+                checkout = await self.payment.read(item['account_id'], item['public_id'])
+                state = await self.payment.display(checkout)
+                state = {'pending': 'awaiting_payment', 'paid': 'paid', 'expired': 'cancelled'}.get(state, 'needs_review')
+                verified = True
         else:
             state, verified = await order_status(db, item, native)
         if strict and not verified:
@@ -82,6 +84,8 @@ class AccountData:
                 state = {'paid':'paid','expired':'needs_review','link_unknown':'needs_review',
                          'reconciliation_required':'needs_review'}.get(details['checkout']['state'], state)
         if is_service and state == 'awaiting_payment':
+            from media_lifecycle_web import EXPIRED_UNPAID_SERVICE, UNPAID_SERVICE_WINDOW
+
             binding = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?',
                                 (item['account_id'], item['public_id']))
             if binding is None and await one(db, EXPIRED_UNPAID_SERVICE + ' AND d.owner=? AND d.id=?',
@@ -217,6 +221,8 @@ class AccountData:
                         created_at=item['created_at'], content_available=available, available_until=item.get('download_deadline'))
 
     async def media_metadata(self, owner, item):
+        if self.media is None:
+            raise APIError(409, 'material_unavailable')
         if 'download_deadline' in item and self.media_clock() >= item['download_deadline']:
             raise APIError(409, 'material_unavailable')
         if item.get('service_work') and not await self.service_orders.allowed(owner):
@@ -339,9 +345,9 @@ class SyntheticAccountData(AccountData):
 
 
 class WorkingAccountData(AccountData):
-    def __init__(self, path, secret, media):
+    def __init__(self, path, secret, media, *, read_only=False):
         from .media import WorkingMedia
 
-        if type(media) is not WorkingMedia:
+        if (read_only and media is not None) or (not read_only and type(media) is not WorkingMedia):
             raise ValueError('Working media authority required')
         super().__init__(path, secret, media, working=True)

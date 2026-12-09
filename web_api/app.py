@@ -124,8 +124,15 @@ class Boundary:
 
 
 def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=None, clock=time.time,
-               privacy_backend=None, account_data_backend=None, commerce_backend=None, editor_backend=None):
+               privacy_backend=None, account_data_backend=None, commerce_backend=None, editor_backend=None,
+               owner_cabinet=None):
     settings=settings or APISettings.from_env()
+    if owner_cabinet is not None:
+        from .owner_cabinet import OwnerCabinet
+
+        if (type(owner_cabinet) is not OwnerCabinet or settings is not owner_cabinet.settings
+                or any(backend is not None for backend in (account_data_backend, commerce_backend, editor_backend))):
+            raise ValueError('The isolated owner cabinet cannot connect commercial authorities.')
     if settings.working_commerce:
         from .commerce.working import WorkingCommerce
 
@@ -181,13 +188,16 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
     app=FastAPI(title='Wish browser auth API',version='1.2B',debug=False,
                 docs_url=None if settings.environment=='production' else '/docs',redoc_url=None,
                 openapi_url=None if settings.environment=='production' else '/openapi.json',
-                lifespan=commerce_backend.running if settings.working_commerce else None,
+                lifespan=commerce_backend.running if settings.working_commerce else
+                owner_cabinet.running if owner_cabinet is not None else None,
                 responses={status:{'model':ErrorResponse} for status in (400,401,403,409,413,415,422,429,503)})
     app.state.settings=settings
-    app.state.auth=AuthService(settings.database,auth_settings,sender,clock=clock,timeout=settings.database_timeout)
+    app.state.owner_cabinet = owner_cabinet
+    app.state.auth=AuthService(settings.database,auth_settings,sender,clock=clock,timeout=settings.database_timeout,
+                               approved_emails=owner_cabinet.approved if owner_cabinet is not None else None)
     app.state.linking=None
     app.state.image_wallet = None
-    if settings.environment == 'production':
+    if settings.environment == 'production' and owner_cabinet is None:
         from account_linking.ipc import configured_image_wallet
 
         app.state.image_wallet = commerce_backend.finance if settings.working_commerce else configured_image_wallet()
@@ -263,6 +273,11 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
         install_safe_logging()
         app.state.privacy = privacy_backend
         app.include_router(privacy.router)
+    if owner_cabinet is not None:
+        from .routes import owner_cabinet as owner_routes
+
+        account_data_backend = owner_cabinet.data
+        app.include_router(owner_routes.router)
     if account_data_backend is not None:
         from .routes import account_data
 

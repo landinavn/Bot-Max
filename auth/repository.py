@@ -97,7 +97,7 @@ class AuthRepository:
                 now=int(self.clock())
                 await db.execute("UPDATE auth_challenges SET delivery_status=? WHERE challenge_id=? AND delivery_status='pending'",(state,key))
 
-    async def verify(self, key, code, source_key, now, *, browser_context=None):
+    async def verify(self, key, code, source_key, now, *, browser_context=None, approved_emails=None):
         s = self.settings
         error = None
         result = None
@@ -113,7 +113,7 @@ class AuthRepository:
                 else:
                     for event,subject,_ in general:await self._record(db,event,subject,now)
                     row = await one(db,'SELECT * FROM auth_challenges WHERE challenge_id=?',(challenge_id(key),))
-                    if not row:
+                    if not row or approved_emails is not None and row['email'] not in approved_emails:
                         error = InvalidCode()
                     elif not await self._browser_matches(db,row,browser_context,now):
                         error = InvalidCode()

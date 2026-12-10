@@ -103,6 +103,11 @@ class PaidAudioWorker:
 
     @order_scope('get_audio_order')
     async def process(self, order_id):
+        from max_subject_requests import permits
+
+        candidate = await get_audio_order(order_id)
+        if candidate is not None and not await permits(candidate['user_id'], operation='song:' + order_id):
+            return
         claimed = False
         order = None
         try:

@@ -83,7 +83,11 @@ async def send(event, lock, *, campaign=friday.CAMPAIGN, title='🖤 Чёрна�
         users=await database.get_active_user_ids()
         async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
             await db.execute(SCHEMA);await db.commit()
+        from max_subject_requests import permits
+
         for user in users:
+            if not await permits(user):
+                continue
             if not available():stopped=True;break
             current=await database.get_user(user)
             if not current or not current['is_active']:continue

@@ -447,3 +447,38 @@ def test_archive_ledger_marks_managed_legacy_objects_as_dependencies(ledger):
         db.execute("UPDATE managed_objects SET state='fenced' WHERE locator='pending'")
     _, observed = ledger_dependencies(ledger.path)
     assert observed == {'active', 'pending'}
+
+
+def test_subject_sweep_applies_only_the_reviewed_exact_file(ledger, monkeypatch, tmp_path):
+    import hashlib
+    from uuid import uuid4
+
+    from media_lifecycle_manual import subject_case
+    from media_lifecycle_runtime import local_identity
+    from media_subject_execution import case_scope, verified_outcome
+
+    data = b'isolated-attachment'
+    for name in ('a.png','b.png'):
+        path = tmp_path / name
+        path.write_bytes(data)
+        identity = local_identity(path.stat(), hashlib.sha256(data).hexdigest())
+        ref = 'studio-local:' + name
+        ledger.register(ref, 'local', name, identity, OWNER, 1)
+        ledger.observe_managed('postcards', name, OWNER, 0, 1, 'delivered-'+name, [('output',ref)], 2)
+    case = str(uuid4())
+    record = {'case':case,'owner':OWNER,'identity_verified':True,'references':['studio-local:a.png']}
+    subject_case(ledger, 'receive', record, 4)
+    subject_case(ledger, 'review-request', {**record,'review_at':120}, 5)
+    scope = case_scope(ledger, case)
+    with pytest.raises(RetentionError):
+        verified_outcome(ledger, case)
+    remover = exact_local_remover(tmp_path, evidence=True)
+    with _lock(exclusive=True):
+        with pytest.raises(RetentionError):
+            sweep(ledger, {}, set(), PRODUCTS, {'local':remover}, GRACE+20, apply=True, only_refs=scope)
+        monkeypatch.setenv(APPLY, 'true')
+        protected = sweep(ledger, {}, set(scope), PRODUCTS, {'local':remover}, GRACE+20, apply=True, only_refs=scope)
+        assert protected['held'] == 1
+        assert sweep(ledger, {}, set(), PRODUCTS, {'local':remover}, GRACE+20, apply=True, only_refs=scope)['deleted'] == 1
+    assert len(verified_outcome(ledger, case)) == 64
+    assert not (tmp_path/'a.png').exists() and (tmp_path/'b.png').is_file()

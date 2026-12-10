@@ -85,6 +85,11 @@ class PaidMusicalWorker:
 
     @order_scope('get_musical_order')
     async def process(self, order_id):
+        from max_subject_requests import permits
+
+        candidate = await get_musical_order(order_id)
+        if candidate is not None and not await permits(candidate['user_id'], operation='musical_card:' + order_id):
+            return
         waiting=await get_musical_order(order_id)
         if waiting and waiting['status']=='paid' and waiting['prepaid'] and waiting['tariff'] != 'upsell' and not waiting['input_ready']:
             if not waiting['user_notified']:

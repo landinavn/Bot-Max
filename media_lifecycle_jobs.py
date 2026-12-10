@@ -97,7 +97,7 @@ def _event(db, ref, action, now):
 
 
 def sweep(ledger, source_edges, live, products, backends, now, *, apply=False, limit=8, publish_checkpoint=None,
-          order_created=None, web_ready=None, refresh=None, stopping=None):
+          order_created=None, web_ready=None, refresh=None, stopping=None, only_refs=None):
     """Must run under the coordinated writer fence when apply=True."""
     if not 1 <= limit <= 25:
         raise ValueError('Unsafe cleanup batch size')
@@ -112,6 +112,8 @@ def sweep(ledger, source_edges, live, products, backends, now, *, apply=False, l
         if counts['attempted'] >= limit or apply and stopping is not None and stopping():
             break
         ref = item['ref']
+        if only_refs is not None and ref not in only_refs:
+            continue
         with ledger._write() as db:
             current = db.execute('SELECT * FROM managed_objects WHERE ref=?', (ref,)).fetchone()
             if current['state'] == 'deleted':
@@ -235,6 +237,7 @@ def main():
     parser.add_argument('--limit', type=int, default=8)
     parser.add_argument('--time-budget', type=int, default=30)
     parser.add_argument('--pause-file', type=Path)
+    parser.add_argument('--subject-case', help='Exact reviewed media case UUID')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     from config import Config
@@ -277,12 +280,20 @@ def main():
                 births.update(custom_births)
                 return edges, live, births, web_ready
 
+            only_refs = None
+            if args.subject_case:
+                from media_subject_execution import case_scope
+
+                only_refs = case_scope(ledger, args.subject_case, apply_at=now if args.apply else None)
             edges, live, births, web_ready = refresh()
             products = PRODUCTS if proof is None else set(proof['reviewed_products'])
             counts = sweep(ledger, edges, live, products, stores,
                            now, apply=args.apply, limit=args.limit,
                            publish_checkpoint=ledger.publish_checkpoint if args.apply else None,
-                           order_created=births, web_ready=web_ready, refresh=refresh, stopping=stopping)
+                           order_created=births, web_ready=web_ready, refresh=refresh, stopping=stopping, only_refs=only_refs)
+            if args.subject_case:
+                print(json.dumps({'status': 'applied' if args.apply else 'dry_run', **counts}, sort_keys=True))
+                return int(bool(counts.get('retry')))
             if args.apply and not stopping():
                 counts['rows_minimized'] = clean_metadata(args.db, ledger)
                 if args.web_db is not None:

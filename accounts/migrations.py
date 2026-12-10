@@ -59,11 +59,14 @@ def versions():
     rights_checksum = hashlib.sha256('\n'.join(canonical(sql) for sql in rights_ddl.values()).encode()).hexdigest()
     from account_linking.lifecycle_schema import DDL as link_lifecycle, NAME as lifecycle_name
     lifecycle_checksum = hashlib.sha256("\n".join(canonical(sql) for sql in link_lifecycle.values()).encode()).hexdigest()
+    from account_linking.subject_schema import DDL as subject_ddl, NAME as subject_name
+    subject_checksum = hashlib.sha256("\n".join(canonical(sql) for sql in subject_ddl.values()).encode()).hexdigest()
     return {1: (NAME, CHECKSUM, DDL), 2: (auth_name, auth_checksum, auth_ddl),
             3: (browser_name, browser_checksum, browser_ddl),
             4: (linking_name, linking_checksum, linking_ddl),
             5: (rights_name, rights_checksum, rights_ddl),
-            6: (lifecycle_name, lifecycle_checksum, link_lifecycle)}
+            6: (lifecycle_name, lifecycle_checksum, link_lifecycle),
+            7: (subject_name, subject_checksum, subject_ddl)}
 
 
 async def _validate(db):

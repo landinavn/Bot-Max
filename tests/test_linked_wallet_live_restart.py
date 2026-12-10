@@ -51,6 +51,12 @@ async def test_live_http_switch_restarts_after_native_commit_and_replays_old_rec
     delayed = await order(3, 'new-test-only')
     await database.add_credits(account, 1, payment_order_id=old['order_num'], provider_payment_id=old['order_id'])
 
+    from max_subject_requests import decide, install, permits
+
+    await install(max_db)
+    await decide(max_db, 'synthetic-hold', account, 'synthetic-case', 'restrict', 'a'*64)
+    assert not await permits(account, path=max_db)
+
     # The fixture runs under one local UID. The IPC protocol still checks the kernel peer.
     # Production's distinct UIDs and ACLs are independently verified on the VPS.
     current_uid = os.geteuid()

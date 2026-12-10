@@ -236,7 +236,13 @@ class Worker:
     async def _notices(self):
         async with repo.connect() as db:
             items = await repo.rows(db, "SELECT * FROM cartoon_jobs WHERE status IN ('done','manual','failed','preflight_failed') AND notified=0 LIMIT 10")
+        from max_subject_requests import permits
+
         for item in items:
+            async with repo.connect() as db:
+                project = await repo.one(db, 'SELECT owner_id FROM cartoon_projects WHERE id=?', (item['project_id'],))
+            if project is None or not await permits(project['owner_id'], operation='multstudio:' + item['id']):
+                continue
             text = f"Мультстудия: {item['kind']}, задание {item['id']}, статус {item['status']}. "
             if item.get('error') and rules.VERSION in item['snapshot']:
                 text += item['error']+' '

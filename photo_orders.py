@@ -28,7 +28,11 @@ class PaidPhotoWorker:
 
     async def process(self):
         jobs = await get_pending_photo_jobs(notifications=True, notify_admin=self.admin_user_id is not None)
+        from max_subject_requests import permits
+
         for order in jobs:
+            if not await permits(order['user_id'], operation='photosession:' + order['order_id']):
+                continue
             try:
                 if not order['user_notified']:
                     builder=InlineKeyboardBuilder()

@@ -23,7 +23,11 @@ class PaidCartoonWorker:
         self.poll_interval = poll_interval
 
     async def process(self):
+        from max_subject_requests import permits
+
         for order in await pending_cartoon_notifications():
+            if not await permits(order['user_id'], operation='cartoon:' + order['order_id']):
+                continue
             try:
                 keyboard = InlineKeyboardBuilder().row(CallbackButton(
                     text='🎬 Продолжить создание', payload='cartoon_resume:' + order['order_id'])).as_markup()

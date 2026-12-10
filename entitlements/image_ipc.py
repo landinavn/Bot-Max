@@ -61,6 +61,10 @@ def wallet_action(authority, web_path, channel, *, max_path=None, read_only=Fals
                 try:
                     from accounts.models import max_subject
 
+                    from max_subject_requests import permits
+
+                    if not await permits(owner, path=max_path):
+                        return False
                     await AccountRepository.require_registered_max(db, max_subject(owner))
                 except LegacyMaxUserNotFound:
                     return False

@@ -714,6 +714,10 @@ class Worker:
 
     @job_scope('ded_moroz')
     async def process(self,row):
+        from max_subject_requests import permits
+
+        if not await permits(row['user_id'], operation='ded_moroz:' + row['id']):
+            return
         key=row['id'];state=row['status']
         if not await sales.allowed(row,self.admin):return
         user=row['user_id']
@@ -891,7 +895,13 @@ class Worker:
         await sales.paid_notifications(self.bot)
         from ded_moroz_customer import process_auxiliary
         await process_auxiliary(self)
-        rows=await read("""SELECT o.* FROM ded_moroz_orders o WHERE
+        from accounts.storage import connect
+        from max_subject_requests import queue_condition
+
+        async with connect(database.DATABASE_PATH, 5, readonly=True) as db:
+            allowed_order = await queue_condition(db, 'o.user_id', "'ded_moroz:' || o.id")
+        rows=await read(f"""SELECT o.* FROM ded_moroz_orders o WHERE {allowed_order} AND
+
             (o.user_id=? OR EXISTS(SELECT 1 FROM ded_moroz_payments p WHERE p.order_id=o.payment_order_id
                 AND p.user_id=o.user_id AND p.claimed_id=o.id AND p.status='paid'))
             AND o.status NOT IN ('input','editing','done','cancelled','manual','audio_submitting','video_submitting')
@@ -919,7 +929,11 @@ class Worker:
         # Reuse a verified completed HeyGen MP3 if the process stopped before SQLite commit.
         if isinstance(self.tts,HeyGenTTSAdapter):
             rows=await read("SELECT * FROM ded_moroz_orders WHERE (user_id=? OR payment_order_id IN (SELECT order_id FROM ded_moroz_payments WHERE status='paid')) AND status='audio_submitting'",(self.admin,),all_rows=True)
+            from max_subject_requests import permits
+
             for row in rows:
+                if not await permits(row['user_id'], operation='ded_moroz:' + row['id']):
+                    continue
                 try:
                     path=await self.tts.cached_speech(row['text'],job_id=row['id'],version=row['version'])
                     if path:

@@ -118,8 +118,12 @@ from media_lifecycle_runtime import fenced
 @fenced
 async def process_auxiliary(worker):
     from ded_moroz import read,get
+    from max_subject_requests import permits
+
     now=database._now_ts()
     for item in await read('SELECT * FROM ded_moroz_reviews WHERE delivered=0 AND next_attempt<=? LIMIT 5',(now,),all_rows=True):
+        if not await permits(item['user_id'], operation='ded_moroz:' + item['order_id']):
+            continue
         try:
             sent=await worker.bot.send_message(user_id=worker.admin,text=f"✍️ Отзыв о поздравлении Деда Мороза\nПользователь: {item['user_id']}\nЗаказ: {item['order_id']}\n\n{item['text']}")
             if sent is None:raise RuntimeError('MAX не подтвердил отзыв.')
@@ -132,7 +136,9 @@ async def process_auxiliary(worker):
     jobs=await read("SELECT * FROM ded_moroz_mobile_jobs WHERE notified=0 AND status IN ('queued','publish','done') AND next_attempt<=? LIMIT 1",(now,),all_rows=True)
     for item in jobs:
         row=await get(item['order_id'])
-        if not row or row['status']!='done' or not await sales.allowed(row,worker.admin):continue
+        if (not row or row['status']!='done' or not await sales.allowed(row,worker.admin)
+                or not await permits(row['user_id'], operation='ded_moroz:' + row['id'])):
+            continue
         from private_media import Access, Owner, media_scope
         try:
             with media_scope(Access(Owner('max', str(row['user_id'])), 'service', 'ded_moroz:' + row['id'])):

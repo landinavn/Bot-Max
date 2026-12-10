@@ -32,6 +32,10 @@ class PaidAnimationWorker:
 
     async def notify(self,order_id):
         order=await get_animation_order(order_id)
+        from max_subject_requests import permits
+
+        if order is not None and not await permits(order['user_id'], operation='animation-payment:' + order_id):
+            return
         keyboard=InlineKeyboardBuilder().row(CallbackButton(text='📷 Загрузить фотографию',
             payload='animation_resume:'+order_id)).as_markup()
         sent=await self.bot.send_message(user_id=order['user_id'],
@@ -42,6 +46,11 @@ class PaidAnimationWorker:
 
     @order_scope('get_animation_job')
     async def process(self,job_id):
+        from max_subject_requests import permits
+
+        candidate = await get_animation_job(job_id)
+        if candidate is not None and not await permits(candidate['user_id'], operation='animation:' + job_id):
+            return
         if not await claim_animation_job(job_id): return
         job=await get_animation_job(job_id)
         try:

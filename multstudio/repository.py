@@ -936,6 +936,11 @@ async def claim():
                 break
             for item in candidates:
                 cursor = item.pop('queue_rowid')
+                from max_subject_requests import permits
+
+                project = await one(db, 'SELECT owner_id FROM cartoon_projects WHERE id=?', (item['project_id'],))
+                if project is None or not await permits(project['owner_id'], operation='multstudio:' + item['id']):
+                    continue
                 # Unknown provider outcomes block paid submissions, never local FFmpeg work.
                 if item['kind']=='video' and item['status']=='queued' and not local_video(item) and await video_busy(db,item['id']):
                     continue

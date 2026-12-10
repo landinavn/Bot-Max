@@ -163,6 +163,10 @@ async def _send_once(bot, user_id, wire, message):
 async def send_marketing(bot, *, user_id: int, campaign: str, part: int = 0, version: int = 1,
                          media_sources=(), allow_send=True, **message) -> MarketingResult:
     """Recover a confirmed part or claim exactly this bound campaign content."""
+    from max_subject_requests import permits
+
+    if not await permits(user_id):
+        return MarketingResult(MarketingStatus.BLOCKED)
     policy = GatePolicy.from_env('MARKETING')
     if policy.mode is GateMode.OFF:
         if not allow_send:

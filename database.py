@@ -1289,7 +1289,10 @@ async def reset_audio_workers() -> None:
 
 async def pending_audio_orders() -> list[str]:
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
-        async with db.execute("SELECT order_id FROM audio_orders WHERE ((status='paid' OR free_access=1) AND delivered=0 OR (audio_format='gift' AND status='pending' AND free_access=0 AND preview_requested=1 AND preview_delivered=0)) AND failed=0 AND running=0 AND next_attempt_at <= ? ORDER BY created_at LIMIT 4", (_now_ts(),)) as cursor:
+        from max_subject_requests import queue_condition
+
+        condition = await queue_condition(db, 'audio_orders.user_id', "'song:' || audio_orders.order_id")
+        async with db.execute(f"SELECT order_id FROM audio_orders WHERE ((status='paid' OR free_access=1) AND delivered=0 OR (audio_format='gift' AND status='pending' AND free_access=0 AND preview_requested=1 AND preview_delivered=0)) AND failed=0 AND running=0 AND next_attempt_at <= ? AND {condition} ORDER BY created_at LIMIT 4", (_now_ts(),)) as cursor:
             return [row[0] for row in await cursor.fetchall()]
 
 
@@ -1557,7 +1560,10 @@ async def claim_musical_order(order_id: str) -> bool:
 
 async def pending_musical_orders():
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
-        async with db.execute("SELECT order_id FROM musical_orders WHERE status='paid' AND delivered=0 AND failed=0 AND running=0 AND next_attempt_at<=? AND (input_ready=1 OR (prepaid=1 AND (tariff='upsell' OR user_notified=0))) ORDER BY created_at LIMIT 2", (_now_ts(),)) as cursor:
+        from max_subject_requests import queue_condition
+
+        condition = await queue_condition(db, 'musical_orders.user_id', "'musical_card:' || musical_orders.order_id")
+        async with db.execute(f"SELECT order_id FROM musical_orders WHERE status='paid' AND delivered=0 AND failed=0 AND running=0 AND next_attempt_at<=? AND (input_ready=1 OR (prepaid=1 AND (tariff='upsell' OR user_notified=0))) AND {condition} ORDER BY created_at LIMIT 2", (_now_ts(),)) as cursor:
             return [row[0] for row in await cursor.fetchall()]
 
 
@@ -1652,7 +1658,10 @@ async def mark_cartoon_paid(order_id: str, payment_id: str, *, database_path=Non
 async def pending_cartoon_notifications():
     async with aiosqlite.connect(DATABASE_PATH, timeout=30) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM cartoon_orders WHERE status='paid' AND photo_notified=0 AND next_attempt_at<=? ORDER BY created_at LIMIT 10", (_now_ts(),)) as cursor:
+        from max_subject_requests import queue_condition
+
+        condition = await queue_condition(db, 'cartoon_orders.user_id', "'cartoon:' || cartoon_orders.order_id")
+        async with db.execute(f"SELECT * FROM cartoon_orders WHERE status='paid' AND photo_notified=0 AND next_attempt_at<=? AND {condition} ORDER BY created_at LIMIT 10", (_now_ts(),)) as cursor:
             return [dict(row) for row in await cursor.fetchall()]
 
 
@@ -2393,9 +2402,15 @@ async def animation_work_items(*,reset=False):
         if reset:
             await db.execute('UPDATE animation_jobs SET running=0')
             await db.commit()
-        async with db.execute("SELECT order_id FROM animation_orders WHERE status='paid' AND notified=0 AND notify_next_attempt_at<=? LIMIT 10",(_now_ts(),)) as cursor:
+        from max_subject_requests import queue_condition
+
+        condition = await queue_condition(db, 'animation_orders.user_id', "'animation-payment:' || animation_orders.order_id")
+        async with db.execute(f"SELECT order_id FROM animation_orders WHERE status='paid' AND notified=0 AND notify_next_attempt_at<=? AND {condition} LIMIT 10",(_now_ts(),)) as cursor:
             notices=[row[0] for row in await cursor.fetchall()]
-        async with db.execute("SELECT job_id FROM animation_jobs WHERE status IN ('queued','creating','processing','ready') AND running=0 AND next_attempt_at<=? LIMIT 2",(_now_ts(),)) as cursor:
+        from max_subject_requests import queue_condition
+
+        condition = await queue_condition(db, 'animation_jobs.user_id', "'animation:' || animation_jobs.job_id")
+        async with db.execute(f"SELECT job_id FROM animation_jobs WHERE status IN ('queued','creating','processing','ready') AND running=0 AND next_attempt_at<=? AND {condition} LIMIT 2",(_now_ts(),)) as cursor:
             return notices,[row[0] for row in await cursor.fetchall()]
 
 

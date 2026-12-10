@@ -53,6 +53,11 @@ async def main() -> None:
     pause_workers = emergency_hold or selective_recovery()
     split_payment = await prepare_bot_storage(initialize=init_db)
     from media_lifecycle_runtime import LifecycleFenceMiddleware, ensure_configured
+    from max_subject_requests import SubjectRestrictionMiddleware, install as install_subject_requests
+    from database import DATABASE_PATH
+
+    if DATABASE_PATH.exists():
+        await install_subject_requests(DATABASE_PATH)
 
     ensure_configured()
     payments = None
@@ -72,6 +77,7 @@ async def main() -> None:
         from media_dependency_inventory import install_fsm_snapshot, stop_fsm_snapshot
         from private_media import MediaScopeMiddleware
         dispatcher.register_outer_middleware(LifecycleFenceMiddleware())
+        dispatcher.register_outer_middleware(SubjectRestrictionMiddleware())
         dispatcher.register_outer_middleware(EmergencyHoldMiddleware(config))
         dispatcher.register_outer_middleware(ServiceRecoveryMiddleware(config))
         dispatcher.register_outer_middleware(MediaScopeMiddleware())

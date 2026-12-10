@@ -62,7 +62,11 @@ async def send(event,lock):
         if fingerprints != await asyncio.to_thread(fingerprint_media, EXAMPLE):
             raise ValueError('Campaign media changed during upload.')
         success=failed=0;stopped=False
+        from max_subject_requests import permits
+
         for user in await database.get_active_user_ids():
+            if not await permits(user):
+                continue
             if not campaign_open():stopped=True;break
             row=await read('SELECT * FROM ded_moroz_broadcast WHERE campaign=? AND user_id=?',(CAMPAIGN,user))
             if row and row['completed']:continue

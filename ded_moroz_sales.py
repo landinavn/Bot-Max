@@ -298,8 +298,17 @@ async def start(event,context,admin,payments,*,new=False):
 
 async def paid_notifications(bot):
     from ded_moroz import read
+    from max_subject_requests import permits
+
+    from accounts.storage import connect
+    from max_subject_requests import queue_condition
+
     now=database._now_ts()
-    for row in await read("SELECT * FROM ded_moroz_payments WHERE status='paid' AND notified=0 AND next_attempt<=? LIMIT 10",(now,),all_rows=True):
+    async with connect(database.DATABASE_PATH, 5, readonly=True) as db:
+        allowed_order = await queue_condition(db, 'ded_moroz_payments.user_id', "'ded_moroz-payment:' || order_id")
+    for row in await read(f"SELECT * FROM ded_moroz_payments WHERE status='paid' AND notified=0 AND next_attempt<=? AND {allowed_order} LIMIT 10",(now,),all_rows=True):
+        if not await permits(row['user_id'], operation='ded_moroz-payment:' + row['order_id']):
+            continue
         try:
             claimed=await claim(row['user_id'],payment_key=row['order_id'])
             if not claimed:raise ValueError('Нет заказа для подтверждённой оплаты.')

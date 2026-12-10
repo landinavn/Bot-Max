@@ -59,7 +59,11 @@ async def send(event,lock):
         if fingerprints != await asyncio.to_thread(fingerprint_media, sales.EXAMPLE):
             raise ValueError('Campaign media changed during upload.')
         success=failed=0;stopped=False
+        from max_subject_requests import permits
+
         for user in await database.get_active_user_ids():
+            if not await permits(user):
+                continue
             day=datetime.fromtimestamp(database._now_ts(),ZoneInfo('Europe/Moscow')).date()
             if day>datetime(2026,11,18).date() or not sales.enabled():stopped=True;break
             row=await read('SELECT * FROM ded_moroz_broadcast WHERE campaign=? AND user_id=?',(CAMPAIGN,user))

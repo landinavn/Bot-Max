@@ -22,7 +22,9 @@ def product_available(category):
 
 
 async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=None):
-    if user_id==admin_user_id:
+    from max_subject_requests import permits
+
+    if user_id==admin_user_id or not await permits(user_id):
         return False
     try:
         if not await grant_repeat_offer(user_id,category,delivery_key):
@@ -41,7 +43,10 @@ async def send_repeat_offer(bot,user_id,category,delivery_key,*,admin_user_id=No
 async def deliver_repeat_offer(bot,offer,*,admin_user_id=None):
     from privacy.marketing_gate import send_marketing
 
-    if offer['user_id']==admin_user_id or not product_available(offer['category']):
+    from max_subject_requests import permits
+
+    if (offer['user_id']==admin_user_id or not product_available(offer['category'])
+            or not await permits(offer['user_id'])):
         return False
     try:
         if not await claim_repeat_offer(offer['delivery_key']):
@@ -78,8 +83,10 @@ class PromoOfferWorker:
         self.bot,self.admin_user_id,self.poll_interval=bot,admin_user_id,poll_interval
 
     async def process(self):
+        from max_subject_requests import permits
+
         for user,category,key in await repeat_offers_due(self.admin_user_id):
-            if user!=self.admin_user_id and product_available(category):
+            if user!=self.admin_user_id and product_available(category) and await permits(user):
                 await grant_repeat_offer(user,category,key)
         for offer in await pending_repeat_offers():
             await deliver_repeat_offer(self.bot,offer,admin_user_id=self.admin_user_id)

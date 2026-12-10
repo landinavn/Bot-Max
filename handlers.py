@@ -2195,6 +2195,10 @@ def create_router(
             sent = blocked = failed = 0
             stopped = False
             for user_id in recipients:
+                from max_subject_requests import permits
+
+                if not await permits(user_id):
+                    continue
                 # Пользователь мог стать недоступен уже после получения списка.
                 user = await get_user(user_id)
                 if user is None or not user["is_active"]:
@@ -2481,6 +2485,10 @@ def create_router(
             campaign_id = uuid4().hex
             success_count = failed_count = 0
             for user_id in recipients:
+                from max_subject_requests import permits
+
+                if not await permits(user_id):
+                    continue
                 try:
                     user = await get_user(user_id)
                     if user is None or not user["is_active"] or (user["total_generations"] > 0) != has_generated:
@@ -2539,6 +2547,10 @@ def create_router(
             )
             success = failed = 0
             for user_id in recipients:
+                from max_subject_requests import permits
+
+                if not await permits(user_id):
+                    continue
                 try:
                     user = await get_user(user_id)
                     # Пока шла рассылка, скидку могли использовать или пользователь мог заблокировать бота.

@@ -54,6 +54,8 @@ async def advance(path, case, phase, evidence):
             await db.execute("""UPDATE account_link_operations SET state='cancelled',code_mac=NULL,
                 invalidated_at=?,reason='privacy_restriction'
                 WHERE account_id=? AND state IN ('pending','max_confirmed')""", (now, owner))
+        if phase == 'closed' and await one(db, 'SELECT 1 FROM account_subject_plans WHERE case_id=?', (case,)):
+            raise Conflict('Close the approved plan through the execution workflow')
         if phase == 'closed' and item['kind'] == 'delete':
             linked = await one(db, "SELECT 1 FROM account_identities WHERE account_id=? AND provider='max'", (owner,))
             if linked:

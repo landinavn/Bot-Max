@@ -90,7 +90,11 @@ async def send(event,lock):
         async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
             await db.execute(SCHEMA);await db.commit()
         success=failed=0;stopped=False
+        from max_subject_requests import permits
+
         for user in users:
+            if not await permits(user):
+                continue
             current=await database.get_user(user)
             if not current or not current['is_active']:continue
             async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:

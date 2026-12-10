@@ -1,0 +1,27 @@
+[Unit]
+Description=MAX Prodamus receipt writer
+
+[Service]
+Type=exec
+User=994
+Group=botmax-max
+SupplementaryGroups=botmax-wallet-max-rpc
+WorkingDirectory=/opt/botmax-linked-20261210/app
+ExecStartPre=/opt/botmax-linked-20261210/venv/bin/python -B /opt/botmax-linked-20261210/app/ops/linked-wallet/prepare-sockets.py /run/botmax-linked/max-writer/writer.sock
+ExecStart=/opt/botmax-linked-20261210/venv/bin/python -B -m payment_receipts.live_runtime max /etc/botmax-linked/profile.json /etc/botmax-linked/max-writer.json
+UMask=0077
+RuntimeDirectory=botmax-wallet-max-writer-tmp
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/run/botmax-wallet-max-writer-tmp
+ReadWritePaths=/var/lib/botmax-max/state /run/botmax-linked/max-writer
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryHigh=95M
+MemoryMax=120M
+Restart=on-failure
+RestartSec=3s

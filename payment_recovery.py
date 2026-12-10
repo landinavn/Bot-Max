@@ -70,6 +70,9 @@ async def _apply_recovery(db, user_id, receipt, order_number, photo_order, *, ma
             raise RecoveryUnavailable('Обязательный реестр недоступен.')
         await permit_write(db, permit, 'max', 'photo_recovery', receipt, photo_order, binding, active_guard=guard)
     else:
+        async with db.execute("SELECT 1 FROM sqlite_schema WHERE name='synthetic_payment_scope'") as cursor:
+            if await cursor.fetchone():
+                raise RecoveryUnavailable('Ручное начисление требует общего реестра.')
         guard = await target_guard(db)
     async with db.execute('SELECT * FROM payment_recoveries WHERE provider_payment_id=?',
                           (receipt,)) as cursor:

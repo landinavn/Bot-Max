@@ -283,19 +283,19 @@ async def render_ded_moroz(video, child, speech, examples, target, name, *, name
         + f'[{intro_index}:v]setpts=PTS-STARTPTS,setsar=1,fps=30,trim=duration={INTRO_SECONDS:.6f},format=yuv420p,'
         f'fade=t=in:st=0:d=0.25,fade=t=out:st={INTRO_SECONDS-.25:.6f}:d=0.25[intro];'
         '[intro][body]concat=n=2:v=1:a=0[v];'
-        f'[{speech_index}:a]asetpts=PTS-STARTPTS,aresample=48000,adelay={round(INTRO_SECONDS*1000)}:all=1,apad[voice];'
+        f'[{speech_index}:a]asetpts=PTS-STARTPTS,aresample=48000,adelay={round(INTRO_SECONDS*1000)}:all=1,apad=whole_dur={total_seconds:.6f}[voice];'
         f'[{bg_index}:a]asetpts=PTS-STARTPTS,aresample=48000,volume=0.2[bg];'
         f'[{jingle_index}:a]atrim=duration=3,asetpts=PTS-STARTPTS,aresample=48000,volume=0.4[jingle];'
         '[voice][bg][jingle]amix=inputs=3:duration=first:normalize=0,alimiter=limit=0.95[a]'
     )
     # Bound decoder/encoder threads: several looping still images otherwise oversubscribe the host.
     inputs=['-threads','1','-i',str(video.resolve())]
-    if child:inputs+=['-loop','1','-framerate','30','-threads','1','-i',str(child.resolve())]
+    if child:inputs+=['-loop','1','-t',f'{seconds:.6f}','-framerate','30','-threads','1','-i',str(child.resolve())]
     inputs+=['-threads','1','-i',str(speech.resolve()),
-        '-stream_loop','-1','-threads','1','-i',str((examples/'audio/ny_music.mp3').resolve()),
+        '-stream_loop','-1','-t',f'{total_seconds:.6f}','-threads','1','-i',str((examples/'audio/ny_music.mp3').resolve()),
         '-threads','1','-i',str((examples/'audio/jingle_bells.mp3').resolve())]
-    if child:inputs+=['-loop','1','-framerate','30','-threads','1','-i',str(frame_path.resolve())]
-    inputs+=['-loop','1','-framerate','30','-threads','1','-i',str(intro_path.resolve())]
+    if child:inputs+=['-loop','1','-t',f'{seconds:.6f}','-framerate','30','-threads','1','-i',str(frame_path.resolve())]
+    inputs+=['-loop','1','-t',f'{INTRO_SECONDS:.6f}','-framerate','30','-threads','1','-i',str(intro_path.resolve())]
     await render_process('ffmpeg','-nostdin','-v','error','-y','-filter_complex_threads','1',
         *inputs,'-filter_complex',filters,
         '-map','[v]','-map','[a]','-t',f'{total_seconds:.6f}','-r','30','-c:v','libx264','-threads','2','-preset','fast','-crf','20',

@@ -1,0 +1,29 @@
+[Unit]
+Description=Prodamus webhook controller, existing loopback port
+Requires=botmax-wallet-max-writer.service botmax-wallet-web-writer.service botmax-wallet-signer.service botmax-wallet-register.service
+After=botmax-wallet-max-writer.service botmax-wallet-web-writer.service botmax-wallet-signer.service botmax-wallet-register.service
+
+[Service]
+Type=exec
+User=993
+Group=botmax-wallet-auth
+SupplementaryGroups=botmax-wallet-max-db botmax-wallet-web-db botmax-wallet-max-rpc botmax-wallet-web-rpc
+WorkingDirectory=/opt/botmax-linked-20261210/app
+EnvironmentFile=/etc/botmax-linked/roles.env
+ExecStart=/opt/botmax-linked-20261210/venv/bin/python -B -m payment_receipts.live_runtime controller /etc/botmax-linked/profile.json /etc/botmax-linked/form.json --root /var/lib/botmax-wallet-payments/receipts --witness /var/lib/botmax-wallet-witness/witness --image-register /var/lib/botmax-wallet-rights/image.sqlite3 --image-cohort ${BOTMAX_WALLET_COHORT} --port 8080
+UMask=0077
+RuntimeDirectory=botmax-wallet-controller-tmp
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/run/botmax-wallet-controller-tmp
+ReadWritePaths=/var/lib/botmax-wallet-payments /var/lib/botmax-wallet-witness /var/lib/botmax-wallet-rights
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryHigh=145M
+MemoryMax=170M
+Restart=on-failure
+RestartSec=3s

@@ -1,0 +1,10 @@
+{
+  "public_key": "/etc/botmax-linked/permit.pub",
+  "public_pin": "ed25519:REPLACE_WITH_SHA256_OF_PUBLIC_PEM",
+  "controller_uid": 993,
+  "signer": {"path": "/run/botmax-linked/auth/signer.sock", "uid": 993},
+  "max": {"database": "/var/lib/botmax-max/state/database.sqlite3",
+          "socket": {"path": "/run/botmax-linked/max-writer/writer.sock", "uid": 994}},
+  "web": {"database": "/var/lib/botmax-web-owner/accounts.sqlite3",
+          "socket": {"path": "/run/botmax-linked/web-writer/writer.sock", "uid": 997}}
+}

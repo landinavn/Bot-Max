@@ -1,0 +1,28 @@
+[Unit]
+Description=Shared image credit authority
+
+[Service]
+Type=exec
+User=993
+Group=botmax-wallet-auth
+SupplementaryGroups=botmax-wallet-max-db botmax-wallet-web-db botmax-wallet-max-rpc botmax-wallet-web-rpc
+WorkingDirectory=/opt/botmax-linked-20261210/app
+EnvironmentFile=/etc/botmax-linked/roles.env
+ExecStartPre=/opt/botmax-linked-20261210/venv/bin/python -B /opt/botmax-linked-20261210/app/ops/linked-wallet/prepare-sockets.py /run/botmax-linked/max-rights/rights.sock /run/botmax-linked/web-rights/rights.sock
+ExecStart=/opt/botmax-linked-20261210/venv/bin/python -B -m entitlements.image_runtime /var/lib/botmax-wallet-rights/image.sqlite3 serve --profile /etc/botmax-linked/profile.json --merchant ${BOTMAX_WALLET_MERCHANT} --cohort ${BOTMAX_WALLET_COHORT} --max-socket /run/botmax-linked/max-rights/rights.sock --web-socket /run/botmax-linked/web-rights/rights.sock --web-read-only
+UMask=0077
+RuntimeDirectory=botmax-wallet-register-tmp
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/run/botmax-wallet-register-tmp
+ReadWritePaths=/var/lib/botmax-wallet-rights /run/botmax-linked/max-rights /run/botmax-linked/web-rights
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryHigh=95M
+MemoryMax=120M
+Restart=on-failure
+RestartSec=3s

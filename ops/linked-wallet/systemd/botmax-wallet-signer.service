@@ -1,0 +1,28 @@
+[Unit]
+Description=Private Ed25519 receipt signer
+
+[Service]
+Type=exec
+User=993
+Group=botmax-wallet-auth
+SupplementaryGroups=botmax-wallet-max-db botmax-wallet-web-db
+WorkingDirectory=/opt/botmax-linked-20261210/app
+EnvironmentFile=/etc/botmax-linked/roles.env
+ExecStartPre=/opt/botmax-linked-20261210/venv/bin/python -B /opt/botmax-linked-20261210/app/ops/linked-wallet/prepare-sockets.py /run/botmax-linked/auth/signer.sock
+ExecStart=/opt/botmax-linked-20261210/venv/bin/python -B -m payment_receipts.live_runtime signer /etc/botmax-linked/profile.json /etc/botmax-linked/form.json --root /var/lib/botmax-wallet-payments/receipts --witness /var/lib/botmax-wallet-witness/witness --image-register /var/lib/botmax-wallet-rights/image.sqlite3 --image-cohort ${BOTMAX_WALLET_COHORT} --private-key /etc/botmax-linked/permit.key
+UMask=0077
+RuntimeDirectory=botmax-wallet-signer-tmp
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/run/botmax-wallet-signer-tmp
+ReadWritePaths=/var/lib/botmax-wallet-payments /var/lib/botmax-wallet-witness /var/lib/botmax-wallet-rights /run/botmax-linked/auth
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryHigh=95M
+MemoryMax=120M
+Restart=on-failure
+RestartSec=3s

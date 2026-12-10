@@ -112,6 +112,8 @@ async def run(args):
             await scope.recover_pending()
             return
         if args.role == 'controller':
+            # Resume confirmed receipts before opening the existing webhook port.
+            await scope.recover_pending()
             runner = web.AppRunner(create_webhook_app(payments, live_settlement=scope), access_log=None)
             await runner.setup()
             try:

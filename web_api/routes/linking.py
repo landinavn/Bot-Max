@@ -3,6 +3,8 @@ from fastapi import APIRouter, Request
 from ..dependencies import current_account, mutation, service as auth_service
 from ..security import APIError, client_source
 from ..schemas import StrictSchema, EmptyRequest
+from privacy.models import DocumentRef
+from .privacy import DocumentVersion
 from payment_receipts.errors import RegistryUnavailable
 from typing import Annotated, Literal
 from pydantic import Field
@@ -18,6 +20,10 @@ class LinkOperation(StrictSchema):
     max_hint: str | None
 
 
+class LinkTerms(DocumentVersion):
+    text: str
+
+
 class LinkStatus(StrictSchema):
     operation: LinkOperation | None
 
@@ -30,6 +36,10 @@ class LinkStart(LinkStatus):
 
 class LinkID(StrictSchema):
     operation_id: Annotated[str,Field(pattern=r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')]
+
+
+class LinkConfirmation(LinkID):
+    accepted: DocumentVersion | None = None
 
 
 class Identity(StrictSchema):
@@ -82,16 +92,31 @@ async def start(body: EmptyRequest,request: Request):
             'bot_url':'https://max.ru/se14596751_1_bot','command':'/link_account'}
 
 
-@router.get('/max-link/status',response_model=LinkStatus)
+class LinkStatusWithTerms(LinkStatus):
+    terms: LinkTerms | None = None
+
+
+@router.get('/max-link/status',response_model=LinkStatusWithTerms,response_model_exclude_unset=True)
 async def status(request: Request):
     value=await token(request)
-    return result(await linking(request).status(value))
+    backend = linking(request)
+    operation = await backend.status(value)
+    response = result(operation)
+    if operation and operation.status == 'max_confirmed' and backend.terms is not None:
+        document = await backend.terms()
+        if document:
+            ref = document.reference
+            response['terms'] = {'id': ref.document_id, 'version': ref.version, 'sha256': ref.sha256,
+                                 'text': document.text}
+    return response
 
 
 @router.post('/max-link/confirm',response_model=LinkStatus)
-async def confirm(body: LinkID,request: Request):
+async def confirm(body: LinkConfirmation,request: Request):
     value=await token(request,change=True)
-    return result(await linking(request).confirm(value,body.operation_id,source=client_source(request,request.app.state.settings)))
+    accepted = DocumentRef(body.accepted.id, body.accepted.version, body.accepted.sha256) if body.accepted else None
+    return result(await linking(request).confirm(value,body.operation_id,
+                        source=client_source(request,request.app.state.settings),accepted=accepted))
 
 
 @router.post('/max-link/cancel',response_model=LinkStatus)

@@ -12,16 +12,18 @@ from auth.repository import one
 from . import security
 from .errors import LinkingError, InvalidLink, FreshAuthRequired, LinkingConflict, LinkingLimited, LinkingUnavailable
 from .models import Operation, Started, MaxClaim
+from .errors import LinkingTermsChanged
 
 LIVE = ('pending','max_confirmed')
 
 
 class LinkingRepository:
-    def __init__(self,path,settings,*,clock,timeout=5,verify_max=None):
+    def __init__(self,path,settings,*,clock,timeout=5,verify_max=None,terms=None):
         self.accounts=AccountRepository(path,timeout=timeout)
         self.path,self.timeout=self.accounts.path,self.accounts.timeout
         self.settings,self.clock=settings,clock
         self.verify_max=verify_max
+        self.terms = terms
 
     async def _write(self,action):
         async with connect(self.path,self.timeout) as db:
@@ -40,7 +42,8 @@ class LinkingRepository:
         if not session:
             raise InvalidSession()
         email=await one(db,"SELECT id FROM account_identities WHERE account_id=? AND provider='email'",(session['account_id'],))
-        if not email:
+        if not email or await one(db, 'SELECT 1 FROM account_link_restrictions WHERE account_id=?',
+                                  (session['account_id'],)):
             raise InvalidSession()
         if fresh and now-session['created_at']>=self.settings.fresh_auth:
             raise FreshAuthRequired()
@@ -90,12 +93,12 @@ class LinkingRepository:
 
     async def _refresh(self,db,row,now):
         if row and row['state'] in LIVE and row['expires_at']<=now:
-            await db.execute("UPDATE account_link_operations SET state='expired',invalidated_at=?,reason='timeout' WHERE operation_id=?",(now,row['operation_id']))
-            row.update(state='expired',invalidated_at=now,reason='timeout')
+            await db.execute("UPDATE account_link_operations SET state='expired',code_mac=NULL,invalidated_at=?,reason='timeout' WHERE operation_id=?",(row['expires_at'],row['operation_id']))
+            row.update(state='expired',invalidated_at=row['expires_at'],reason='timeout')
         return row
 
     async def _owner(self,db,session,key,now):
-        row=await one(db,'SELECT * FROM account_link_operations WHERE operation_id=? AND account_id=? AND session_id=?',
+        row=await one(db,'SELECT * FROM account_link_operations WHERE operation_id=? AND account_id=? AND (session_id=? OR state=\'completed\')',
                       (challenge_id(key),session['account_id'],session['session_id']))
         return await self._refresh(db,row,now)
 
@@ -105,7 +108,7 @@ class LinkingRepository:
         return bool((owner and owner['account_id']!=row['account_id']) or (existing and existing['provider_subject']!=str(row['max_user_id'])))
 
     async def _terminal(self,db,row,now,state,reason):
-        await db.execute('UPDATE account_link_operations SET state=?,invalidated_at=?,reason=? WHERE operation_id=?',
+        await db.execute('UPDATE account_link_operations SET state=?,code_mac=NULL,invalidated_at=?,reason=? WHERE operation_id=?',
                          (state,now,reason,row['operation_id']))
         row.update(state=state,invalidated_at=now,reason=reason)
         return self._view(row)
@@ -124,7 +127,7 @@ class LinkingRepository:
                     break
             else:
                 return LinkingUnavailable()
-            await db.execute("""UPDATE account_link_operations SET state='cancelled',invalidated_at=?,reason='superseded'
+            await db.execute("""UPDATE account_link_operations SET state='cancelled',code_mac=NULL,invalidated_at=?,reason='superseded'
                 WHERE account_id=? AND state IN ('pending','max_confirmed')""",(now,session['account_id']))
             key=str(uuid4());expires=now+self.settings.code_ttl
             await db.execute("""INSERT INTO account_link_operations(operation_id,account_id,session_id,code_mac,created_at,expires_at,state)
@@ -165,7 +168,7 @@ class LinkingRepository:
                 return InvalidLink()
             # The first code claimant is pinned. Neither callbacks nor retries may replace them.
             if row['max_user_id'] is None:
-                await db.execute('UPDATE account_link_operations SET max_user_id=?,max_claimed_at=? WHERE operation_id=?',(actor,now,row['operation_id']))
+                await db.execute('UPDATE account_link_operations SET max_user_id=?,max_claimed_at=?,code_mac=NULL WHERE operation_id=?',(actor,now,row['operation_id']))
                 row.update(max_user_id=actor,max_claimed_at=now)
             email=await one(db,"SELECT provider_subject FROM account_identities WHERE account_id=? AND provider='email' ORDER BY created_at LIMIT 1",(row['account_id'],))
             if not email:
@@ -218,7 +221,7 @@ class LinkingRepository:
             return self._view(row)
         return await self._write(action)
 
-    async def confirm(self,token,key,source):
+    async def confirm(self,token,key,source,accepted=None):
         async def action(db,now):
             # Critical: validate session/freshness AFTER acquiring the write lock, not before it.
             session=await self._session(db,token,now,fresh=True)
@@ -235,10 +238,19 @@ class LinkingRepository:
                 return InvalidLink()
             if await self._conflict(db,row):
                 return await self._terminal(db,row,now,'conflict','identity_conflict')
+            if self.terms is not None:
+                document = await self.terms()
+                if document is None:
+                    return LinkingUnavailable()
+                if document.reference != accepted:
+                    return LinkingTermsChanged()
+                ref = document.reference
+                await db.execute("""INSERT INTO account_link_evidence VALUES(?,?,?,?,?,'web','accept')""",
+                                 (row['operation_id'], ref.document_id, ref.version, ref.sha256, now))
             proof=VerifiedIdentity('max',str(row['max_user_id']),datetime.fromtimestamp(row['max_confirmed_at'],timezone.utc))
             # Trusted insertion on THIS connection: no nested transaction or network.
             await self.accounts._insert_identity(db,row['account_id'],proof,verify_max=self.verify_max)
-            await db.execute("UPDATE account_link_operations SET state='completed',completed_at=? WHERE operation_id=?",(now,row['operation_id']))
+            await db.execute("UPDATE account_link_operations SET state='completed',completed_at=?,code_mac=NULL,session_id=NULL,attempts=0 WHERE operation_id=?",(now,row['operation_id']))
             row.update(state='completed',completed_at=now)
             return self._view(row)
         return await self._write(action)

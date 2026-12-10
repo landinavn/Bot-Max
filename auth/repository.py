@@ -97,6 +97,18 @@ class AuthRepository:
                 now=int(self.clock())
                 await db.execute("UPDATE auth_challenges SET delivery_status=? WHERE challenge_id=? AND delivery_status='pending'",(state,key))
 
+    @staticmethod
+    async def _restricted(db, email):
+        if not await one(db, "SELECT 1 FROM sqlite_schema WHERE name='account_link_restrictions'"):
+            return False
+        return bool(await one(db, """SELECT 1 FROM account_link_restrictions r
+            JOIN account_identities i ON i.account_id=r.account_id
+            WHERE i.provider='email' AND i.provider_subject=?""", (email,)))
+
+    async def restricted(self, email):
+        async with connect(self.path, self.timeout, readonly=True) as db:
+            return await self._restricted(db, email)
+
     async def verify(self, key, code, source_key, now, *, browser_context=None, approved_emails=None):
         s = self.settings
         error = None
@@ -114,6 +126,8 @@ class AuthRepository:
                     for event,subject,_ in general:await self._record(db,event,subject,now)
                     row = await one(db,'SELECT * FROM auth_challenges WHERE challenge_id=?',(challenge_id(key),))
                     if not row or approved_emails is not None and row['email'] not in approved_emails:
+                        error = InvalidCode()
+                    elif await self._restricted(db, row['email']):
                         error = InvalidCode()
                     elif not await self._browser_matches(db,row,browser_context,now):
                         error = InvalidCode()

@@ -33,6 +33,8 @@ class AuthService:
         key = str(uuid4())
         if self.approved_emails is not None and email not in self.approved_emails:
             return CodeRequest(key, self.settings.code_ttl)
+        if await self.repository.restricted(email):
+            return CodeRequest(key, self.settings.code_ttl)
         code = generate_code(self.settings.code_digits)
         email_key=digest(self.settings.secret,'email',email)
         mac=digest(self.settings.secret,'email-code',key,email,code)

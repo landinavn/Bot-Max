@@ -14,7 +14,7 @@ import sqlite3
 from accounts.errors import AccountError
 from entitlements.errors import EntitlementError
 from entitlements.image_authority import ImageAuthority
-from entitlements.image_cutover import Cutover, migrate_image_rights
+from entitlements.image_cutover import Cutover, migrate_image_rights, verify_historical_scope
 from entitlements.image_ipc import socket_endpoint, wallet_action
 from entitlements.models import VerifiedOutcome
 from payment_receipts.registry import RegistryUnavailable, new_private_file, verify_private_file
@@ -58,6 +58,25 @@ async def run(args):
         return
     if args.operation != 'migrate':
         verify_private_file(args.register)
+    if args.operation == 'upgrade':
+        if args.register.stat().st_uid != os.geteuid():
+            raise PermissionError('Use the register owner for additive upgrade')
+        await authority.install()
+        return {'state': 'upgraded'}
+    if args.operation == 'historical-review':
+        from entitlements.historical_review import decide
+
+        return await decide(authority, args.case, args.order, args.outcome, args.evidence)
+    if args.operation == 'allocate-historical':
+        profile = load_profile(args.profile)
+        if profile.controller_uid != os.geteuid():
+            raise PermissionError('Authority service UID required')
+        for channel in ('max', 'web'):
+            profile.verify_target(channel)
+        config = Cutover(profile.max.database, profile.web.database, args.merchant, args.cohort)
+        await verify_historical_scope(authority, config, args.order)
+        await authority.allocate_historical(args.order, args.units, args.invoice_units, args.amount, args.evidence)
+        return {'state': 'allocated'}
     if args.operation == 'backup':
         return {'sha256': await asyncio.to_thread(backup_register, args.register, args.destination)}
     if args.operation == 'hold-refund':
@@ -111,6 +130,21 @@ def main():
     parser.add_argument('register', type=Path)
     sub = parser.add_subparsers(dest='operation', required=True)
     sub.add_parser('initialize')
+    sub.add_parser('upgrade')
+    review = sub.add_parser('historical-review')
+    review.add_argument('case')
+    review.add_argument('order')
+    review.add_argument('outcome', choices=('reviewed_pending_evidence','resolved_without_rights_change'))
+    review.add_argument('evidence')
+    allocate = sub.add_parser('allocate-historical')
+    allocate.add_argument('--profile', required=True, type=Path)
+    allocate.add_argument('--merchant', required=True)
+    allocate.add_argument('--cohort', required=True)
+    allocate.add_argument('order')
+    allocate.add_argument('units', type=int)
+    allocate.add_argument('invoice_units', type=int)
+    allocate.add_argument('amount', type=int)
+    allocate.add_argument('evidence')
     sub.add_parser('open-operations')
     sub.add_parser('backup').add_argument('destination', type=Path)
     for operation in ('migrate', 'serve'):

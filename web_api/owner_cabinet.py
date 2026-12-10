@@ -66,7 +66,8 @@ class OwnerCabinet:
     async def email(self, account_id):
         async with connect(self.settings.database, 1, readonly=True) as db:
             cursor = await db.execute("""SELECT provider_subject FROM account_identities
-                WHERE account_id=? AND provider='email' AND verified_at IS NOT NULL""", (account_id,))
+                WHERE account_id=? AND provider='email' AND verified_at IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM account_link_restrictions r WHERE r.account_id=account_identities.account_id)""", (account_id,))
             record = await cursor.fetchone()
         return record[0] if record else None
 

@@ -6,9 +6,10 @@ from .security import subject_mac
 
 
 class LinkingService:
-    def __init__(self,path,settings,*,clock=time.time,timeout=5,verify_max=None):
+    def __init__(self,path,settings,*,clock=time.time,timeout=5,verify_max=None,terms=None):
         self.settings=settings
-        self.repository=LinkingRepository(path,settings,clock=clock,timeout=timeout,verify_max=verify_max)
+        self.terms = terms
+        self.repository=LinkingRepository(path,settings,clock=clock,timeout=timeout,verify_max=verify_max,terms=terms)
 
     def _source(self,value):
         if not isinstance(value,str) or not 1<=len(value)<=128 or not value.isascii() or any(ord(c)<32 or ord(c)==127 for c in value):
@@ -21,8 +22,8 @@ class LinkingService:
     async def status(self,token):
         return await self.repository.status(token)
 
-    async def confirm(self,token,operation_id,*,source):
-        return await self.repository.confirm(token,operation_id,self._source(source))
+    async def confirm(self,token,operation_id,*,source,accepted=None):
+        return await self.repository.confirm(token,operation_id,self._source(source),accepted)
 
     async def cancel(self,token,operation_id,*,source):
         return await self.repository.cancel(token,operation_id,self._source(source))

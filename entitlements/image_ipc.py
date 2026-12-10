@@ -44,7 +44,7 @@ async def sync_identity(authority, web_path, channel, owner):
         row = await one(db, CONFIRMED_MAX + ' AND ' + where, (subject,))
     if row:
         await authority.link(row['account_id'], int(row['subject']),
-                             'confirmed-max:' + row['account_id'] + ':' + row['subject'])
+                             'confirmed-operation:' + row['operation_id'])
 
 
 def wallet_action(authority, web_path, channel, *, max_path=None, read_only=False):

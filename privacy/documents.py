@@ -11,6 +11,10 @@ from .models import DocumentRef, Permission, utc_timestamp, validate_language, v
 from .repository import PrivacyRepository
 
 
+class LinkingDocumentKind(StrEnum):
+    TERMS = "max_linking_terms"
+
+
 class DocumentStatus(StrEnum):
     DRAFT = 'draft'
     APPROVED = 'approved'
@@ -21,7 +25,7 @@ class DocumentStatus(StrEnum):
 @dataclass(frozen=True)
 class Document:
     reference: DocumentRef
-    kind: Permission
+    kind: Permission | LinkingDocumentKind
     language: str
     text: str = field(repr=False)
     status: DocumentStatus
@@ -37,7 +41,7 @@ class DocumentRegistry:
     def __init__(self, repository: PrivacyRepository):
         self._repository = repository
 
-    def register_draft(self, kind: Permission, version: str, language: str, text: str) -> Document:
+    def register_draft(self, kind: Permission | LinkingDocumentKind, version: str, language: str, text: str) -> Document:
         _validate_lookup(kind, language)
         if not isinstance(text, str) or not text.strip() or '\x00' in text:
             raise InvalidPrivacyInput('Expected nonempty document text.')
@@ -149,7 +153,7 @@ class DocumentRegistry:
         with self._repository._transaction() as db:
             return self._require(db, document_id)
 
-    def current(self, kind: Permission, language: str = 'ru') -> Document | None:
+    def current(self, kind: Permission | LinkingDocumentKind, language: str = 'ru') -> Document | None:
         _validate_lookup(kind, language)
         with self._repository._transaction() as db:
             return self._current(db, kind, language)
@@ -174,8 +178,8 @@ def _now() -> str:
     return utc_timestamp(datetime.now(timezone.utc))
 
 
-def _validate_lookup(kind: Permission, language: str) -> None:
-    if not isinstance(kind, Permission):
+def _validate_lookup(kind: Permission | LinkingDocumentKind, language: str) -> None:
+    if not isinstance(kind, (Permission, LinkingDocumentKind)):
         raise InvalidPrivacyInput('Invalid document kind.')
     validate_language(language)
 
@@ -186,7 +190,7 @@ def _document(row) -> Document:
         if sha256(text.encode('utf-8')).hexdigest() != digest:
             raise ValueError
         return Document(
-            DocumentRef(identifier, version, digest), Permission(kind), language, text, DocumentStatus(status),
+            DocumentRef(identifier, version, digest), (LinkingDocumentKind(kind) if kind == LinkingDocumentKind.TERMS else Permission(kind)), language, text, DocumentStatus(status),
             datetime.fromisoformat(created),
             datetime.fromisoformat(approved) if approved else None,
             datetime.fromisoformat(effective) if effective else None,

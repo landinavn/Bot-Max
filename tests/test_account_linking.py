@@ -233,22 +233,26 @@ async def test_persistent_rate_limits_survive_new_service(link_env,scope):
     with pytest.raises(LinkingLimited):await call(LinkingService(e.path,settings,clock=e.clock))
 
 
-async def test_operation_attempt_limit_and_collision_protection(link_env,monkeypatch):
+async def test_code_is_destroyed_at_claim_and_live_collisions_are_rejected(link_env,monkeypatch):
     e=link_env;s,start=await started(e)
-    for _ in range(e.settings.operation_attempts):await e.service.claim_from_max(1001,start.code)
-    with pytest.raises(InvalidLink):await e.service.claim_from_max(1001,start.code)
-    assert row(e)['state']=='cancelled'
-    monkeypatch.setattr('account_linking.security.new_code',lambda:start.code)
-    with pytest.raises(LinkingUnavailable):await e.service.start(s.token,source='a')
+    with monkeypatch.context() as patch:
+        patch.setattr('account_linking.security.new_code',lambda:start.code)
+        with pytest.raises(LinkingUnavailable):
+            await e.service.start(s.token,source='a')
+    await e.service.claim_from_max(1001,start.code)
+    assert row(e)['code_mac'] is None
+    with pytest.raises(InvalidLink):
+        await e.service.claim_from_max(1001,start.code)
+    assert row(e)['state']=='pending'
     assert len(read(e.path,'SELECT * FROM account_link_operations'))==1
 
 
-async def test_immutable_versions_and_explicit_migration_v1_to_v5(tmp_path):
+async def test_immutable_versions_and_explicit_migration_v1_to_v6(tmp_path):
     path=tmp_path/'synthetic.sqlite3';path.touch();known=versions()
-    assert set(known)=={1,2,3,4,5} and known[1][1]==CHECKSUM
+    assert set(known)=={1,2,3,4,5,6} and known[1][1]==CHECKSUM
     for v,ddl in [(2,auth_schema.DDL),(3,browser_schema.DDL)]:
         assert known[v][1]==hashlib.sha256('\n'.join(' '.join(x.split()).rstrip(';') for x in ddl.values()).encode()).hexdigest()
-    for v in range(1,6):
+    for v in range(1,7):
         await migrate(path,target=v)
         assert len(read(path,'SELECT * FROM account_schema_migrations'))==v
     assert not await migrate(path)
@@ -275,3 +279,57 @@ async def test_cancel_and_confirm_race_is_linearizable(link_env):
     identities=read(e.path,"SELECT * FROM account_identities WHERE provider='max'")
     assert (current['state']=='completed' and len(identities)==1) or (current['state']=='cancelled' and not identities)
     assert all(isinstance(x,InvalidLink) or x.status in ('completed','cancelled') for x in results)
+
+async def test_link_retention_and_terms_revision(link_env):
+    from account_linking.errors import LinkingTermsChanged
+    from account_linking.maintenance import sweep
+    from privacy.documents import DocumentRegistry, LinkingDocumentKind
+    from privacy.repository import WorkingPrivacyRepository
+
+    e = link_env
+    cancelled, operation = await started(e, email='cancelled@example.test')
+    await e.service.cancel(cancelled.token, operation.operation.operation_id, source='a')
+    privacy_path = e.path.parent / 'privacy.sqlite'
+    WorkingPrivacyRepository.initialize(privacy_path)
+    registry = DocumentRegistry(WorkingPrivacyRepository(privacy_path))
+    def publish(version, body):
+        return registry.install_approved([(LinkingDocumentKind.TERMS, version, 'ru',
+                    hashlib.sha256(body.encode()).hexdigest(), body)], activate=True)[0]
+
+    async def current():
+        return registry.current(LinkingDocumentKind.TERMS)
+
+    first = publish('V1', 'условия один')
+    session, start = await max_ready(e)
+    hardened = LinkingService(e.path, e.settings, clock=e.clock, terms=current)
+    second = publish('V2', 'условия два')
+    with pytest.raises(LinkingTermsChanged):
+        await hardened.confirm(session.token, start.operation.operation_id, source='a', accepted=first.reference)
+    for _ in range(2):
+        await hardened.confirm(session.token, start.operation.operation_id, source='a', accepted=second.reference)
+    evidence = read(e.path, 'SELECT * FROM account_link_evidence')
+    assert len(evidence) == 1 and evidence[0]['document_sha256'] == second.reference.sha256
+    assert row(e)['session_id'] is None
+    assert (await sweep(e.path, now=e.clock.now + 30*86400))['operations'] == 1
+    assert len(read(e.path,'SELECT * FROM account_link_operations')) == 2
+    await sweep(e.path, now=e.clock.now + 30*86400, apply=True)
+    assert len(read(e.path,'SELECT * FROM account_link_operations')) == 1
+    assert not read(e.path,'SELECT * FROM account_link_limits')
+    assert len(read(e.path,'SELECT * FROM account_link_evidence')) == 1
+
+
+async def test_privacy_review_restricts_sessions_and_new_login(link_env):
+    from account_linking.privacy_review import advance, register
+
+    env = link_env
+    session, start = await started(env)
+    await register(env.path, 'privacy-fixture', row(env)['account_id'], 'delete')
+    await advance(env.path, 'privacy-fixture', 'verified', 'a'*64)
+    await advance(env.path, 'privacy-fixture', 'restricted', 'b'*64)
+    with pytest.raises(InvalidSession):
+        await env.auth.get_current_account(session.token)
+    sent = len(env.sender.messages)
+    await env.auth.request_email_code('alice@example.test', source='203.0.113.1')
+    assert len(env.sender.messages) == sent
+    assert row(env)['state'] == 'cancelled'
+    assert row(env)['code_mac'] is None

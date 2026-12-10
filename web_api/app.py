@@ -217,8 +217,19 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
             verifier = registration_lookup(owner_cabinet.wallet.endpoint, cohort=owner_cabinet.wallet.cohort)
         else:
             verifier = configured_lookup() if settings.environment == 'production' else None
+        async def current_linking_terms():
+            from privacy.documents import DocumentRegistry, LinkingDocumentKind
+            from privacy.repository import WorkingPrivacyRepository
+
+            privacy = getattr(app.state, "privacy", None)
+            if privacy is None or not isinstance(privacy.repository, WorkingPrivacyRepository):
+                return None
+            documents = DocumentRegistry(privacy.repository)
+            return await privacy.run(lambda: documents.current(LinkingDocumentKind.TERMS))
+
+        terms = current_linking_terms if settings.environment == 'production' else None
         app.state.linking=LinkingService(settings.database,LinkingSettings(secret=settings.linking_secret),
-                                        clock=clock,timeout=settings.database_timeout,verify_max=verifier)
+                                        clock=clock,timeout=settings.database_timeout,verify_max=verifier,terms=terms)
         @app.exception_handler(LinkingError)
         async def link_error(request,error):
             return error_response(error.status,error.code)

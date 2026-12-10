@@ -221,3 +221,62 @@ async def test_two_sided_linking_over_sockets_without_max_table_in_web(separate,
         assert await authority.trial('max', 57, claim=True)
         assert not await wallet.call(session.account.id, 'trial', claim=True)
         assert await wallet.get_available(session.account.id, 'image_credit', 'postcard') == 1
+
+
+async def test_historical_allocation_is_idempotent_and_conserves_balance(separate):
+    authority, config, owner, _ = separate
+    await migrate_image_rights(authority, config)
+    assert await authority.available('max', 42, 'postcard') == 1
+    with pytest.raises(InsufficientRights):
+        await authority.hold_refund('max', 'old-package', 1, 'refund')
+    reservation = await authority.reserve('max', 42, 'postcard', 'generation-a', 'reserve-a')
+    with pytest.raises(Conflict):
+        await authority.allocate_historical('old-package', 1, 3, 19900, 'a'*64)
+    await authority.move('max', 42, reservation.id, 'released', 'release-a',
+                         VerifiedOutcome('not_submitted', 'proved'))
+    await asyncio.gather(*(authority.allocate_historical('old-package', 1, 3, 19900, 'a'*64) for _ in range(3)))
+    assert await authority.available('max', 42, 'postcard') == 1
+    held = await authority.hold_refund('max', 'old-package', 1, 'refund')
+    assert held['amount'] == 6633
+    await authority.settle_refund('refund', 'confirmed', 'b'*64, amount=6633)
+    assert await authority.available('max', 42, 'postcard') == 0
+
+
+async def test_unlink_recovers_second_database_and_relink_preserves_trial(separate, monkeypatch):
+    from entitlements import link_review
+    from contextlib import asynccontextmanager
+
+    authority, config, owner, _ = separate
+    await migrate_image_rights(authority, config)
+    reservation = await authority.reserve('max', 42, 'postcard', 'existing', 'existing')
+    await link_review.open_case(authority, config.web_database, 'case-a', owner, 42, 'a'*64)
+    with pytest.raises(Conflict):
+        await link_review.finish(authority, config.web_database, 'case-a', 'b'*64)
+    await authority.move('max', 42, reservation.id, 'released', 'existing-release',
+                         VerifiedOutcome('not_submitted', 'proved'))
+    await authority.record_purchase(VerifiedImagePurchase('max', 42, 'review-receipt', 'review-order', 1, 100))
+    with pytest.raises(Conflict):
+        await authority.reserve('max', 42, 'postcard', 'while-held', 'while-held')
+    assert (await link_review.preview(authority, 'case-a'))['paid_and_legacy_by_origin'] == {'max': 2, 'web': 0}
+    original = link_review.connect
+
+    @asynccontextmanager
+    async def crash(path, *args, **kwargs):
+        if path == config.web_database:
+            raise OSError('synthetic interruption between databases')
+        async with original(path, *args, **kwargs) as connection:
+            yield connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(link_review, 'connect', crash)
+        with pytest.raises(OSError):
+            await link_review.finish(authority, config.web_database, 'case-a', 'b'*64)
+    assert (await link_review.preview(authority, 'case-a'))['state'] == 'ended'
+    assert await authority.available('web', owner, 'postcard') == 0
+    assert (await link_review.finish(authority, config.web_database, 'case-a', 'b'*64))['state'] == 'finished'
+    assert (await link_review.finish(authority, config.web_database, 'case-a', 'b'*64))['state'] == 'finished'
+    assert not await authority.trial('web', owner, claim=True)
+    assert await authority.available('max', 42, 'postcard') == 2
+    await authority.link(owner, 42, 'confirmed-operation:new-fixture')
+    assert await authority.available('web', owner, 'postcard') == 2
+    assert not await authority.trial('web', owner, claim=True)

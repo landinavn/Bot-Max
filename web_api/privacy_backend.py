@@ -73,6 +73,7 @@ def _scope(permission):
 
 class WebPrivacy:
     def __init__(self, repository):
+        self.repository = repository
         self.service = PrivacyService(repository)
 
     async def run(self, function, *, priority=False):

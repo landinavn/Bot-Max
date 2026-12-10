@@ -57,10 +57,13 @@ def versions():
     linking_checksum = hashlib.sha256('\n'.join(canonical(sql) for sql in linking_ddl.values()).encode()).hexdigest()
     from entitlements.schema import DDL as rights_ddl, NAME as rights_name
     rights_checksum = hashlib.sha256('\n'.join(canonical(sql) for sql in rights_ddl.values()).encode()).hexdigest()
+    from account_linking.lifecycle_schema import DDL as link_lifecycle, NAME as lifecycle_name
+    lifecycle_checksum = hashlib.sha256("\n".join(canonical(sql) for sql in link_lifecycle.values()).encode()).hexdigest()
     return {1: (NAME, CHECKSUM, DDL), 2: (auth_name, auth_checksum, auth_ddl),
             3: (browser_name, browser_checksum, browser_ddl),
             4: (linking_name, linking_checksum, linking_ddl),
-            5: (rights_name, rights_checksum, rights_ddl)}
+            5: (rights_name, rights_checksum, rights_ddl),
+            6: (lifecycle_name, lifecycle_checksum, link_lifecycle)}
 
 
 async def _validate(db):
@@ -125,8 +128,13 @@ async def migrate(path, *, timeout=5, target=None):
             changed = current < target
             for version in range(current+1,target+1):
                 name, checksum, definitions = known[version]
-                for sql in definitions.values():
-                    await db.execute(sql)
+                if version == 6:
+                    from account_linking.lifecycle_schema import upgrade
+
+                    await upgrade(db)
+                else:
+                    for sql in definitions.values():
+                        await db.execute(sql)
                 await db.execute('INSERT INTO account_schema_migrations(version,name,checksum) VALUES(?,?,?)',
                                  (version,name,checksum))
                 await _validate(db)

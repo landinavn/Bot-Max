@@ -11,7 +11,10 @@ from entitlements.models import Reservation, VerifiedOutcome, token
 from entitlements.repository import one, rows
 
 ACTIVE = "('reserved','submitting','uncertain')"
-CONFIRMED_MAX = '''SELECT i.account_id,i.provider_subject AS subject FROM account_identities i
+CONFIRMED_MAX = '''SELECT i.account_id,i.provider_subject AS subject, (SELECT o.operation_id FROM account_link_operations o
+        WHERE o.account_id=i.account_id AND CAST(o.max_user_id AS TEXT)=i.provider_subject
+        AND o.state='completed' ORDER BY o.completed_at DESC,o.rowid DESC LIMIT 1) AS operation_id
+    FROM account_identities i
     WHERE i.provider='max' AND i.verified_at IS NOT NULL AND EXISTS (
         SELECT 1 FROM account_link_operations o WHERE o.account_id=i.account_id
         AND CAST(o.max_user_id AS TEXT)=i.provider_subject AND o.state='completed'

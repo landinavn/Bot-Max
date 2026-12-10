@@ -15,7 +15,7 @@ export interface LinkOperation {
   max_confirmed: boolean;
   max_hint: string | null;
 }
-export interface LinkStatus { operation: LinkOperation | null }
+export interface LinkStatus { operation: LinkOperation | null; terms?: (DocumentRef & { text: string }) | null }
 export interface LinkStart extends LinkStatus { code: string; bot_url: string; command: string }
 export const permissions = [
   "personal_data_processing", "terms_acceptance", "photo_processing", "third_party_photo_authorization",
@@ -70,6 +70,7 @@ const messages: Record<string, string> = {
   fresh_auth_required: "Для этого действия нужен свежий вход. Войдите по почте заново.",
   link_denied: "Привязку не удалось подтвердить.",
   link_conflict: "К этому аккаунту уже привязан профиль MAX. Обновите страницу для проверки.",
+  link_terms_changed: "Условия привязки обновились. Прочитайте новую редакцию и подтвердите её.",
   link_unavailable: "Не удалось связаться с MAX. Попробуйте позже.",
   image_balance_unavailable: "Не удалось загрузить баланс генераций. Попробуйте ещё раз.",
   access_denied: "Этот документ или действие недоступны.",
@@ -301,7 +302,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
     identities: () => get<{ identities: Identity[] }>("/account/identities"),
     startLink: () => post<LinkStart>(linking + "/start", {}),
     linkStatus: () => get<LinkStatus>(linking + "/status"),
-    confirmLink: (operation_id: string) => post<LinkStatus>(linking + "/confirm", { operation_id }),
+    confirmLink: (operation_id: string, accepted?: DocumentRef) => post<LinkStatus>(linking + "/confirm", { operation_id, accepted }),
     cancelLink: (operation_id: string) => post<LinkStatus>(linking + "/cancel", { operation_id }),
     status: () => get<{ permissions: PermissionStatus[] }>(privacy + "/status"),
     documents: () => get<{ documents: DocumentSummary[] }>(privacy + "/documents"),

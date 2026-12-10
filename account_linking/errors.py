@@ -29,3 +29,7 @@ class LinkingConflict(LinkingError):
 class LinkingUnavailable(LinkingError):
     code = 'link_unavailable'
     status = 503
+
+class LinkingTermsChanged(LinkingError):
+    code = 'link_terms_changed'
+    status = 409

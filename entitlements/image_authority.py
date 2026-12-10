@@ -1,5 +1,6 @@
 """Authoritative image rights and refund journal, independent of both payment files."""
 
+import re
 import time
 from dataclasses import dataclass
 from uuid import uuid4
@@ -21,6 +22,23 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS image_links(
   web TEXT PRIMARY KEY, max TEXT NOT NULL UNIQUE,
   proof TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE IF NOT EXISTS image_link_successors(
+  web TEXT NOT NULL, max TEXT NOT NULL, proof TEXT PRIMARY KEY
+) STRICT;
+CREATE INDEX IF NOT EXISTS image_successors_pair ON image_link_successors(web,max);
+CREATE TABLE IF NOT EXISTS image_unlink_cases(
+  id TEXT PRIMARY KEY, web TEXT NOT NULL, max TEXT NOT NULL,
+  proof TEXT NOT NULL, web_operation TEXT NOT NULL, ownership_evidence TEXT NOT NULL,
+  approval TEXT, opened INTEGER NOT NULL, ended INTEGER, finished INTEGER,
+  state TEXT NOT NULL CHECK(state IN ('review','ended','finished')),
+  UNIQUE(proof)
+) STRICT;
+CREATE VIEW IF NOT EXISTS image_active_links AS
+  SELECT link.* FROM (SELECT * FROM image_links UNION ALL SELECT * FROM image_link_successors) link
+  WHERE NOT EXISTS (SELECT 1 FROM image_unlink_cases c WHERE c.proof=link.proof AND c.ended IS NOT NULL);
+CREATE TABLE IF NOT EXISTS image_closed_trial_lots(
+  lot TEXT PRIMARY KEY REFERENCES image_lots(id), operation TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS image_trials(
   member TEXT PRIMARY KEY, claimed INTEGER NOT NULL
@@ -61,6 +79,19 @@ CREATE TABLE IF NOT EXISTS image_changes(
   id TEXT PRIMARY KEY, member TEXT NOT NULL, action TEXT NOT NULL,
   subject TEXT NOT NULL, facts TEXT NOT NULL, created INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS image_historical_scopes(
+  purchase TEXT PRIMARY KEY REFERENCES image_purchases(id),
+  bucket TEXT NOT NULL CHECK(bucket IN ('legacy','restricted'))
+) STRICT;
+CREATE TABLE IF NOT EXISTS image_historical_transfers(
+  purchase TEXT PRIMARY KEY REFERENCES image_purchases(id),
+  source_lot TEXT NOT NULL REFERENCES image_lots(id),
+  lot TEXT NOT NULL UNIQUE REFERENCES image_lots(id),
+  units INTEGER NOT NULL CHECK(units>0),
+  evidence TEXT NOT NULL UNIQUE,
+  created INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS image_transfer_source ON image_historical_transfers(source_lot);
 CREATE TABLE IF NOT EXISTS image_imports(
   channel TEXT PRIMARY KEY, cohort TEXT NOT NULL, completed INTEGER NOT NULL
 ) STRICT;
@@ -101,7 +132,7 @@ class ImageAuthority:
             await db.executescript(SCHEMA)
             # Guard immutable evidence independently of application entrypoints.
             for table in ('image_links', 'image_trials', 'image_lots', 'image_purchases',
-                          'image_allocations', 'image_changes', 'image_imports'):
+                          'image_allocations', 'image_changes', 'image_imports', 'image_historical_transfers', 'image_historical_scopes', 'image_link_successors', 'image_closed_trial_lots'):
                 for verb in ('update', 'delete'):
                     await db.execute(f'''CREATE TRIGGER IF NOT EXISTS {table}_no_{verb}
                         BEFORE {verb.upper()} ON {table} BEGIN SELECT RAISE(ABORT,'image_history_immutable'); END''')
@@ -126,33 +157,45 @@ class ImageAuthority:
     async def link(self, web, max_id, proof):
         web, max_id, proof = member('web', web), member('max', max_id), token(proof)
         async with connect(self.path, 10, readonly=True) as db:
-            if await one(db, '''SELECT 1 FROM image_links WHERE web=? AND max=? AND proof=?
-                AND EXISTS (SELECT 1 FROM image_changes WHERE id=?)''', (web, max_id, proof, 'link:' + web)):
+            if await one(db, 'SELECT 1 FROM image_active_links WHERE web=? AND max=?', (web, max_id)):
                 return
         async with connect(self.path, 10) as db, transaction(db):
             await self._bind_link(db, web, max_id, proof)
 
     async def _bind_link(self, db, web, max_id, proof):
-        found = await one(db, 'SELECT * FROM image_links WHERE web=? OR max=?', (web, max_id))
-        if found and (found['web'], found['max'], found['proof']) != (web, max_id, proof):
-            raise Conflict('Image wallet link already bound')
-        await self._change(db, web, 'link_confirmed', max_id, proof, 'link:' + web)
-        if not found:
-            await db.execute('INSERT INTO image_links VALUES(?,?,?)', (web, max_id, proof))
+        retired = await one(db, """SELECT 1 FROM image_unlink_cases
+            WHERE ended IS NOT NULL AND (proof=? OR web_operation=?)""", (proof, proof))
+        if retired:
+            return
+        found = await one(db, 'SELECT * FROM image_active_links WHERE web=? OR max=?', (web, max_id))
+        if found:
+            if (found['web'], found['max']) != (web, max_id):
+                raise Conflict('Image wallet link already bound')
+            return
+        await self._require_no_link_review(db, (web, max_id))
+        await self._change(db, web, 'link_confirmed', max_id, proof, 'link:' + digest(proof))
+        await db.execute('INSERT INTO image_link_successors VALUES(?,?,?)', (web, max_id, proof))
 
     async def _members(self, db, actor):
-        link = await one(db, 'SELECT web,max FROM image_links WHERE web=? OR max=?', (actor, actor))
+        link = await one(db, 'SELECT web,max FROM image_active_links WHERE web=? OR max=?', (actor, actor))
         return (actor, actor) if link is None else (link['web'], link['max'])
+
+    async def _require_no_link_review(self, db, members):
+        if await one(db, """SELECT 1 FROM image_unlink_cases WHERE state!='finished'
+                AND (web IN (?,?) OR max IN (?,?))""", (*members, *members)):
+            raise Conflict('Account link is under review')
 
     async def _availability(self, db, members, *, product, source=None):
         lots = await rows(db, '''SELECT l.*,
              l.quantity
+             - COALESCE((SELECT SUM(t.units) FROM image_historical_transfers t WHERE t.source_lot=l.id),0)
              - (SELECT COUNT(*) FROM image_allocations a JOIN image_reservations r
                 ON r.id=a.reservation WHERE a.lot=l.id AND r.state!='released')
              - COALESCE((SELECT SUM(f.units) FROM image_refunds f WHERE f.purchase=l.purchase
                          AND f.state!='cancelled'),0) AS available
              FROM image_lots l WHERE l.member IN (?,?) AND (l.expires IS NULL OR l.expires>?)
              AND (? IS NULL OR l.channel=?) AND (? OR l.bucket!='restricted')
+             AND NOT EXISTS (SELECT 1 FROM image_closed_trial_lots c WHERE c.lot=l.id)
              ORDER BY l.bucket!='trial',l.bucket!='restricted',l.expires IS NULL,l.expires,l.created,l.id''',
              (*members, self.now(), source, source, product in PRODUCTS))
         if len(members) == 2 and members[0] != members[1]:
@@ -199,7 +242,9 @@ class ImageAuthority:
                 return not await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)',
                                      await self._members(db, actor))
         async with connect(self.path, 10) as db, transaction(db):
-            if await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', await self._members(db, actor)):
+            members = await self._members(db, actor)
+            await self._require_no_link_review(db, members)
+            if await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', members):
                 return False
             now = self.now()
             await self._change(db, actor, 'trial_claimed', actor, 1, 'trial:' + actor)
@@ -270,7 +315,9 @@ class ImageAuthority:
             if channel == 'max' and await one(db, '''SELECT 1 FROM image_reservations
                     WHERE member=? AND state IN ('reserved','submitting','uncertain')''', (actor,)):
                 raise Conflict('An earlier MAX image operation requires reconciliation')
-            lots = await self._availability(db, await self._members(db, actor), product=product)
+            members = await self._members(db, actor)
+            await self._require_no_link_review(db, members)
+            lots = await self._availability(db, members, product=product)
             lot = next((row for row in lots if row['available'] > 0), None)
             if lot is None:
                 raise InsufficientRights('Недостаточно доступных прав.')
@@ -320,6 +367,56 @@ class ImageAuthority:
                 found['state'] = target
             return inserted if dispatch else self._reservation(found, owner)
 
+    async def allocate_historical(self, order_num, units, purchase_units, amount, evidence):
+        """Allocate once using operator evidence covering the invoice and refunds."""
+        token(order_num)
+        integer(units)
+        integer(purchase_units)
+        integer(amount)
+        if not isinstance(evidence, str) or not re.fullmatch(r'[0-9a-f]{64}', evidence):
+            raise InvalidOperation('A verified evidence digest is required')
+        async with connect(self.path, 10) as db, transaction(db):
+            purchase = await one(db, "SELECT * FROM image_purchases WHERE channel='max' AND order_num=?",
+                                 (order_num,))
+            if purchase is None:
+                raise NotFound('Verified historical MAX purchase missing')
+            if purchase['lot'] or (purchase_units, amount) != (purchase['units'], purchase['amount']):
+                raise Conflict('Existing purchase allocation or invoice mismatch')
+            prior = await one(db, 'SELECT * FROM image_historical_transfers WHERE purchase=?', (purchase['id'],))
+            if prior:
+                if (prior['units'], prior['evidence']) != (units, evidence):
+                    raise Conflict('Historical allocation already recorded')
+                return
+            if await one(db, 'SELECT 1 FROM image_historical_transfers WHERE evidence=?', (evidence,)):
+                raise Conflict('Allocation evidence already used')
+            members = await self._members(db, purchase['member'])
+            await self._require_no_link_review(db, members)
+            if await one(db, """SELECT 1 FROM image_reservations
+                    WHERE member IN (?,?) AND state IN ('reserved','submitting','uncertain')""", members):
+                raise Conflict('Generation awaits reconciliation')
+            if await one(db, """SELECT 1 FROM image_refunds f JOIN image_purchases p ON p.id=f.purchase
+                    WHERE (p.member IN (?,?) AND f.state='held') OR (p.id=? AND f.state='confirmed')""",
+                         (*members, purchase['id'])):
+                raise Conflict('Refund history requires operator review')
+            # The stored migration fingerprint must explicitly establish the product scope.
+            if not await one(db, """SELECT 1 FROM image_historical_scopes WHERE purchase=?""", (purchase['id'],)):
+                raise Conflict('Reconcile historical purchase scope before allocation')
+            scope = await one(db, 'SELECT bucket FROM image_historical_scopes WHERE purchase=?', (purchase['id'],))
+            lots = await self._availability(db, (purchase['member'], purchase['member']), product='postcard')
+            source = next((lot for lot in lots if lot['bucket'] == scope['bucket'] and lot['purchase'] is None), None)
+            if source is None or units > min(purchase_units, source['available']):
+                raise InsufficientRights('Insufficient proven historical balance')
+            identifier = 'historical-purchase:' + purchase['id']
+            now = self.now()
+            await self._change(db, purchase['member'], 'historical_transfer', purchase['id'],
+                               (source['id'], units, evidence), identifier)
+            await db.execute('INSERT INTO image_lots VALUES(?,?,?,?,?,?,?,?)',
+                             (identifier, purchase['member'], 'max',
+                              'restricted' if scope['bucket'] == 'restricted' else 'paid',
+                              units, purchase['id'], source['expires'], now))
+            await db.execute('INSERT INTO image_historical_transfers VALUES(?,?,?,?,?,?)',
+                             (purchase['id'], source['id'], identifier, units, evidence, now))
+
     async def hold_refund(self, channel, order_num, units, identifier):
         token(order_num)
         token(identifier)
@@ -341,8 +438,11 @@ class ImageAuthority:
                  WHERE purchase=? AND state!='cancelled'""", (purchase['id'],))
             if prior['held']:
                 raise Conflict('A prior refund still awaits reconciliation')
+            await self._require_no_link_review(db, await self._members(db, purchase['member']))
             lots = await self._availability(db, (purchase['member'], purchase['member']), product='postcard')
-            lot = next((candidate for candidate in lots if candidate['id'] == purchase['lot']), None)
+            transfer = await one(db, 'SELECT lot FROM image_historical_transfers WHERE purchase=?', (purchase['id'],))
+            lot_id = transfer['lot'] if transfer else purchase['lot']
+            lot = next((candidate for candidate in lots if candidate['id'] == lot_id), None)
             if lot is None or units > lot['available']:
                 raise InsufficientRights('Refund requires unspent rights attributable to the purchase')
             amount = purchase['amount'] * (prior['units'] + units) // purchase['units'] - prior['amount']

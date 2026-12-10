@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { site } from "../config.ts";
 import { ApiError, errorMessage } from "./api.ts";
-import type { AccountApi, LinkOperation, LinkStart } from "./api.ts";
+import type { AccountApi, LinkOperation, LinkStart, LinkStatus } from "./api.ts";
 import { Notice, Status } from "./panels.tsx";
 
 const statusText: Record<LinkOperation["status"], string> = {
@@ -15,12 +15,15 @@ export function Linking({ api, linked, refreshIdentity, signInAgain }: {
 }) {
   const fixture = import.meta.env.DEV && import.meta.env.MODE === "account-test";
   const [operation, setOperation] = useState<LinkOperation | null>();
+  const [terms, setTerms] = useState<LinkStatus["terms"]>();
   const [started, setStarted] = useState<LinkStart>();
   const [error, setError] = useState("");
   const [freshAuthRequired, requireFreshAuth] = useState(false);
   const [busy, setBusy] = useState(false);
   const load = useCallback(async () => {
-    setOperation((await api.linkStatus()).operation);
+    const result = await api.linkStatus();
+    setOperation(result.operation);
+    setTerms(result.terms);
     setError("");
   }, [api]);
   useEffect(() => { if (!linked) load().catch(failure => setError(errorMessage(failure))); }, [load, linked]);
@@ -36,6 +39,9 @@ export function Linking({ api, linked, refreshIdentity, signInAgain }: {
     requireFreshAuth(false);
     try { await action(); }
     catch (failure) {
+      if (failure instanceof ApiError && failure.code === "link_terms_changed") {
+        await load().catch(() => setTerms(undefined));
+      }
       setError(errorMessage(failure));
       requireFreshAuth(failure instanceof ApiError && failure.code === "fresh_auth_required");
     }
@@ -74,10 +80,15 @@ export function Linking({ api, linked, refreshIdentity, signInAgain }: {
       {operation?.status === "pending" && !shownCode && <p>Код можно посмотреть только при выдаче. Отмените операцию, чтобы получить новый код.</p>}
       {operation?.status === "max_confirmed" && <div className="account-confirm">
         <p>MAX подтвердил профиль{operation.max_hint ? " " + operation.max_hint : ""}. Подтвердите привязку в кабинете.</p>
-        <button className="button" disabled={busy} onClick={() => run(async () => {
-          setOperation((await api.confirmLink(operation.operation_id)).operation);
+        {terms ? <details open>
+          <summary>Условия привязки, редакция {terms.version}</summary>
+          <div style={{ whiteSpace: "pre-wrap" }}>{terms.text}</div>
+        </details> : !fixture && <p>Условия привязки пока недоступны.</p>}
+        <button className="button" disabled={busy || (!terms && !fixture)} onClick={() => run(async () => {
+          const accepted = terms ? { id: terms.id, version: terms.version, sha256: terms.sha256 } : undefined;
+          setOperation((await api.confirmLink(operation.operation_id, accepted)).operation);
           await refreshIdentity();
-        })}>Подтвердить в Web</button>
+        })}>{terms ? "Принять условия и привязать MAX" : "Подтвердить в Web"}</button>
       </div>}
       <div className="account-actions">
         {!pending && !linked && <button className="button" disabled={busy || operation === undefined} onClick={() => run(async () => {

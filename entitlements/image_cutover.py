@@ -76,6 +76,30 @@ def _max_purchase(config, order):
                                  order['order_id'], order['credits'], order['amount_kopecks'], restricted)
 
 
+async def verify_historical_scope(authority, config, order_num):
+    """Backfill one scope on an already migrated register from the fenced MAX source."""
+    await config.verify(authority)
+    async with connect(config.max_database, 10, readonly=True) as db:
+        order = await one(db, """SELECT * FROM payment_orders WHERE order_id=? AND status='paid'
+            AND provider_payment_id IS NOT NULL AND paid_at IS NOT NULL""", (order_num,))
+        if order is None:
+            raise Conflict('Verified MAX invoice missing')
+        purchase = _max_purchase(config, order)
+    async with connect(authority.path, 10) as db, transaction(db):
+        stored = await one(db, 'SELECT * FROM image_purchases WHERE id=?', (purchase.receipt,))
+        if (not stored or stored['lot'] or
+                (stored['channel'], stored['member'], stored['order_num'], stored['units'], stored['amount']) !=
+                ('max', member('max', purchase.owner), order_num, purchase.units, purchase.amount)):
+            raise Conflict('MAX invoice does not match the migrated purchase')
+        bucket = 'restricted' if purchase.restricted else 'legacy'
+        scope = await one(db, 'SELECT bucket FROM image_historical_scopes WHERE purchase=?', (purchase.receipt,))
+        if scope:
+            if scope['bucket'] != bucket:
+                raise Conflict('Historical scope changed')
+        else:
+            await db.execute('INSERT INTO image_historical_scopes VALUES(?,?)', (purchase.receipt, bucket))
+
+
 async def _import_max(authority, target, original, config, allocation):
     # Historical MAX counted a single balance. An operator can assign demonstrably
     # unused units to a purchase using immutable reconciliation evidence.
@@ -95,6 +119,9 @@ async def _import_max(authority, target, original, config, allocation):
         units, evidence = allocation.get(purchase.order_num, (0, None))
         integer(units, minimum=0, maximum=purchase.units)
         await authority._purchase(target, purchase, available=units)
+        if not units:
+            await target.execute('INSERT INTO image_historical_scopes VALUES(?,?)',
+                                 (purchase.receipt, 'restricted' if purchase.restricted else 'legacy'))
         if purchase.order_num in allocation:
             seen.add(purchase.order_num)
             token(evidence)
@@ -167,7 +194,7 @@ async def _import_web(authority, target, original):
             raise Conflict('Web image grant lacks supported independent evidence')
     for link in await rows(original, CONFIRMED_MAX):
         web, max_id = link['account_id'], link['subject']
-        await authority._bind_link(target, member('web', web), member('max', int(max_id)), f'confirmed-max:{web}:{max_id}')
+        await authority._bind_link(target, member('web', web), member('max', int(max_id)), f"confirmed-operation:{link['operation_id']}")
 
 
 async def _verify_max_units(target, original):

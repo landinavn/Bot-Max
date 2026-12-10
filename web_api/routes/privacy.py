@@ -211,4 +211,4 @@ async def deletion_info(request: Request):
     await current_account(request)
     if request.app.state.privacy is None:
         raise APIError(503, 'privacy_unavailable')
-    return {'message': 'Подача заявки на удаление через кабинет пока недоступна. Обратитесь в поддержку.'}
+    return {'message': 'Запрос на удаление или ограничение обработки можно направить в поддержку: landinavn@mail.ru.'}

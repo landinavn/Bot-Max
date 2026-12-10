@@ -136,6 +136,7 @@ async def test_real_owner_registration_sessions_permissions_and_no_commerce(tmp_
 
         async with (app.router.lifespan_context(app), client('203.0.113.1') as one,
                     client('203.0.113.2') as two, client('203.0.113.3') as guest):
+            assert (await one.get('/api/v1/health/ready')).status_code == 200
             assert (await one.get('/api/v1/auth/privacy-notice')).json()['version'] == 'owner-verification-1'
             assert (await one.get('/api/v1/account/orders')).status_code == 401
             unknown = await request(one, 'other@example.test')
@@ -198,6 +199,9 @@ async def test_separate_reader_only_gets_account_database(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match='data directory'):
         configured_cabinet()
     monkeypatch.setenv('BOTMAX_OWNER_ACCOUNT_READER_GID', str(reader_group))
+    with pytest.raises(ValueError, match='private subdirectory'):
+        configured_cabinet()
+    folder.chmod(0o700)
     assert configured_cabinet().settings.database == accounts
     privacy.chmod(0o640)
     with pytest.raises(ValueError, match='private Web-local'):

@@ -12,13 +12,38 @@ from accounts.models import normalize_email
 from accounts.storage import connect
 from auth.smtp import SMTPEmailSender, SMTPSettings
 from privacy.models import Permission
-from privacy.repository import WorkingPrivacyRepository
+from privacy.repository import WorkingPrivacyRepository, _check_directory
 
 from .account_data.service import WorkingAccountData
 from .account_data.workspace import install_working_index
 from .closed_runtime import ClosedSender
 from .config import APISettings
 from .privacy_backend import WorkingWebPrivacy
+
+
+def _check_accounts_file(path, reader_gid, *, shared):
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    shared_mode = mode == 0o640 and info.st_gid == reader_gid
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or (not shared_mode and (shared or mode != 0o600))):
+        raise ValueError('Use private Web-local accounts files with the configured reader group.')
+
+
+def _share_accounts_sidecar(path, reader_gid):
+    """SQLite creation honors the writer's umask, so grant the reader explicitly."""
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or mode not in (0o600, 0o640) or info.st_gid not in (reader_gid, os.getegid())):
+        raise ValueError('Unsafe shared accounts sidecar.')
+    # The canonical data directory has a single trusted writer. Avoid opening
+    # another descriptor here: closing it could drop SQLite's process locks.
+    if info.st_gid != reader_gid:
+        os.chown(path, -1, reader_gid, follow_symlinks=False)
+    if mode != 0o640:
+        os.chmod(path, 0o640, follow_symlinks=False)
+    _check_accounts_file(path, reader_gid, shared=True)
 
 
 class OwnerCabinet:
@@ -32,22 +57,37 @@ class OwnerCabinet:
         if (settings.environment != 'production' or not settings.web_privacy_enabled or any(forbidden)
                 or not approved or len(approved) > 10 or not administrators or not administrators <= approved):
             raise ValueError('The owner cabinet requires private Web settings and an explicit allowlist.')
+        registry = settings.web_privacy_registry
+        legacy = root / 'privacy.sqlite3'
+        private = root / 'privacy' / 'privacy.sqlite3'
         if (root.resolve(strict=True) != root or settings.database != root / 'accounts.sqlite3'
-                or settings.web_privacy_registry != root / 'privacy.sqlite3'):
+                or registry not in (legacy, private)):
             raise ValueError('The owner cabinet uses its own canonical data directory.')
         if account_reader_gid is not None and not 0 < account_reader_gid < 2**32-1:
             raise ValueError('Use an explicit non-root accounts reader group.')
-        info = root.stat()
+        info = root.lstat()
         mode = stat.S_IMODE(info.st_mode)
-        if info.st_uid != os.getuid() or (mode != 0o700 and (mode, info.st_gid) != (0o710, account_reader_gid)):
-            raise ValueError('The owner cabinet data directory must belong to its service UID.')
-        for path in (settings.database, settings.web_privacy_registry):
-            if path.exists() or path.is_symlink():
-                info = path.lstat()
-                limited_read = path == settings.database and (stat.S_IMODE(info.st_mode), info.st_gid) == (0o640, account_reader_gid)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-                        or (info.st_mode & 0o077 and not limited_read)):
-                    raise ValueError('Use private Web-local database files.')
+        shared = mode == 0o710 and info.st_gid == account_reader_gid
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or (mode != 0o700 and not shared):
+            raise ValueError('The owner cabinet uses its own canonical data directory and owner.')
+        if shared and registry == legacy:
+            raise ValueError('The privacy registry must use a private subdirectory under a shared data directory.')
+        if registry == private:
+            _check_directory(private.parent)
+        if os.path.lexists(root / '.privacy-registry-move'):
+            raise ValueError('Finish the offline privacy registry move before starting.')
+        other = legacy if registry == private else private
+        if any(os.path.lexists(str(other) + suffix) for suffix in ('', '.required', '.journals-checkpoint')):
+            raise ValueError('An unexpected privacy registry exists in the other layout.')
+        accounts = settings.database
+        if shared or os.path.lexists(accounts):
+            _check_accounts_file(accounts, account_reader_gid, shared=shared)
+        if os.path.lexists(registry):
+            info = registry.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                raise ValueError('Use a private Web-local privacy registry.')
+        self.shared_accounts_gid = account_reader_gid if shared else None
         self.settings = settings
         self.approved = approved
         self.administrators = administrators
@@ -101,10 +141,18 @@ class OwnerCabinet:
         await install_working_index(database)
         registry = self.settings.web_privacy_registry
         if not registry.exists():
+            if registry.parent != database.parent:
+                raise ValueError('Restore or explicitly provision the existing private registry first.')
             WorkingPrivacyRepository.initialize(registry)
 
     @asynccontextmanager
     async def running(self, app):
+        if self.shared_accounts_gid is not None:
+            _check_accounts_file(self.settings.database, self.shared_accounts_gid, shared=True)
+            for suffix in ('-wal','-shm','-journal'):
+                sidecar = Path(str(self.settings.database) + suffix)
+                if os.path.lexists(sidecar):
+                    _share_accounts_sidecar(sidecar, self.shared_accounts_gid)
         if await inspect_schema(self.settings.database) != 'applied':
             raise ValueError('Prepare the private accounts database first.')
         await self.counts()
@@ -112,7 +160,19 @@ class OwnerCabinet:
         privacy = self.load_privacy()
         if not await privacy.run(lambda: all(privacy.service.current_document(kind) for kind in required)):
             raise ValueError('Activate the approved Web terms and personal-data consent first.')
-        yield
+        if self.shared_accounts_gid is None:
+            yield
+        else:
+            # Keep initialized WAL and SHM available while read-only roles cannot create them.
+            async with connect(self.settings.database, 5) as keeper:
+                async with keeper.execute('PRAGMA journal_mode=WAL') as cursor:
+                    if (await cursor.fetchone())[0] != 'wal':
+                        raise ValueError('Shared accounts require SQLite WAL.')
+                async with keeper.execute('SELECT count(*) FROM accounts') as cursor:
+                    await cursor.fetchone()
+                for suffix in ('-wal','-shm'):
+                    _share_accounts_sidecar(Path(str(self.settings.database) + suffix), self.shared_accounts_gid)
+                yield
 
 
 def _addresses(key):

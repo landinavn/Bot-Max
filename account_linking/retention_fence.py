@@ -79,6 +79,20 @@ async def has_row(db, table, predicate, parameters, *, optional=False):
     return bool(await one(db, f'SELECT 1 FROM {table} WHERE {predicate} LIMIT 1', parameters))
 
 
+async def external_exposure(dbs, owner, max_user):
+    """Keep any pair with an issued invoice or acquired rights for provider review."""
+    if await has_row(dbs['web'], 'web_payment_orders', 'owner=?', (owner,), optional=True):
+        return True
+    actors = (member('web', owner), member('max', max_user) if max_user is not None else '')
+    if await has_row(dbs['rights'], 'image_purchases', 'member IN (?,?)', actors):
+        return True
+    if max_user is not None:
+        for table in MAX_TABLES:
+            if await has_row(dbs['max'], table, 'user_id=?', (max_user,)):
+                return True
+    return False
+
+
 async def pending(dbs, owner, max_user, stamp, *, check_native_hold=True):
     """Check durable obligations; unresolved provider cases with no owner fail closed."""
     web, native, rights, receipts = (dbs[role] for role in ('web', 'max', 'rights', 'receipts'))

@@ -317,3 +317,71 @@ async def test_restriction_upgrade_preserves_existing_journal(retention_database
     with sqlite3.connect(path) as db:
         assert before == db.execute('SELECT * FROM image_changes').fetchall()
         assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+
+
+async def test_terminal_invoice_still_holds_minimization(retention_databases, tmp_path):
+    dbs = retention_databases
+    _, key = await eligible_link(dbs.web)
+    moment = 30*86400 + 8
+    clear = clearance(tmp_path, key, moment)
+    with sqlite3.connect(dbs.max) as db:
+        db.execute("""INSERT INTO payment_orders(order_id,user_id,credits,amount_kopecks,product_name,status)
+                      VALUES('paid',42,1,1,'synthetic','paid')""")
+    result = await disconnection_retention.apply_one(dbs, key, clear, clock=lambda: moment)
+    assert result == {'state':'held','reason':'external_obligation_exposure'}
+
+
+async def test_erase_web_trial_recovers_each_phase_and_preserves_unrelated_finance(retention_databases, tmp_path):
+    from datetime import datetime, timezone
+
+    from accounts import VerifiedIdentity
+    from entitlements.image_authority import VerifiedImagePurchase
+    from entitlements.trial_erasure import _step, erase
+
+    dbs = retention_databases
+    email = 'closed@example.test'
+    repository = AccountRepository(dbs.web)
+    owner = (await repository.create_account_with_verified_email(email, verification=VerifiedIdentity(
+        'email', email, datetime.now(timezone.utc)))).id
+    other = (await repository.create_account()).id
+    wallet = ImageAuthority(dbs.rights)
+    assert await wallet.trial('web', owner, claim=True)
+    await wallet.record_purchase(VerifiedImagePurchase('web', other, stamp('e'), 'other-invoice', 4, 500))
+    async with connect(dbs.web, 10) as db:
+        await db.execute("INSERT INTO account_privacy_cases VALUES('erase',?,'delete','restricted',1)", (owner,))
+        await db.execute("INSERT INTO account_link_restrictions VALUES(?,'erase',1)", (owner,))
+        await db.execute("""INSERT INTO account_subject_plans(case_id,review_due,execute_due,approved_at,approval_sha256)
+            VALUES('erase',20,30,1,?)""", (stamp('b'),))
+        await db.execute("""INSERT INTO account_subject_actions
+            VALUES('erase','auth','web_auth','account-auth-artifacts',?,'verified',?,2)""",
+            (stamp('c'), stamp('d')))
+        await db.commit()
+    # Copy a consistent pre-erasure snapshot using the real SQLite backup API.
+    backups = [tmp_path/'backup-web', tmp_path/'backup-rights']
+    for source, target in zip((dbs.web, dbs.rights), backups, strict=True):
+        with sqlite3.connect(source) as source_db, sqlite3.connect(target) as copy:
+            source_db.backup(copy)
+        target.chmod(0o600)
+    op = str(uuid4())
+    args = ('erase', owner, op, stamp('b'), stamp('e'))
+    assert await _step(dbs, *args) == 'wallet_done'
+    assert not await wallet.trial('web', owner, claim=True)
+    assert await _step(dbs, *args) == 'login_done'
+    assert not await wallet.trial('web', owner, claim=True)
+    result = {'state':'completed','identifiers_destroyed':False,'online_web_login_and_trial_removed':True}
+    assert await erase(dbs, *args) == result
+    assert await erase(dbs, *args) == result
+    async with connect(dbs.rights, 5, readonly=True) as db:
+        for query in ("SELECT count(*) FROM image_changes WHERE member=? OR subject=?",
+                      "SELECT count(*) FROM image_lots WHERE member=? OR id='trial:'||?"):
+            async with db.execute(query, ('web:'+owner,)*2) as cursor:
+                assert (await cursor.fetchone())[0] == 0
+    assert await wallet.available('web', other, 'postcard') == 4
+    with sqlite3.connect(dbs.rights) as db:
+        with pytest.raises(sqlite3.IntegrityError, match='image_history_immutable'):
+            db.execute("DELETE FROM image_lots")
+    restored = Databases(dbs.receipts, backups[1], dbs.max, backups[0])
+    assert await erase(restored, *args) == result
+    other_login = (await repository.create_account_with_verified_email(email, verification=VerifiedIdentity(
+        'email', email, datetime.now(timezone.utc)))).id
+    assert other_login != owner and await wallet.trial('web', other_login, claim=True)

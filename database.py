@@ -81,9 +81,12 @@ async def prepare_bot_storage(*, initialize=None):
     elif authority is not None:
         raise ValueError('Split MAX runtime requires an existing payment database')
     if split:
+        from postcard_recovery import SCHEMA as POSTCARD_RECONCILIATION
+
         await authority.require_cohort(cutover)
         async with connect(DATABASE_PATH, 5) as db:
             await install_site_attribution(db)
+            await db.execute(POSTCARD_RECONCILIATION)
             await db.commit()
         return True
     await (init_db if initialize is None else initialize)()
@@ -354,6 +357,8 @@ async def init_db(*, database_path=None) -> None:
             template_id TEXT, data TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
             credit_source TEXT, result_url TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        from postcard_recovery import SCHEMA as POSTCARD_RECONCILIATION
+        await db.execute(POSTCARD_RECONCILIATION)
         await db.execute(
             """CREATE TABLE IF NOT EXISTS newyear_card_intents (
                 user_id INTEGER PRIMARY KEY,
@@ -2494,13 +2499,19 @@ async def postcard_submission(request_id, user_id):
         if row is None:
             return False
         authority = max_client()
+        submitted = True
         if authority is not None and row[0] != 'admin':
-            if not await max_submit(authority, user_id, 'builder:' + request_id):
-                return False
+            operation = 'builder:' + request_id
+            submitted = await max_submit(authority, user_id, operation)
+            if not submitted:
+                reference = await authority.find(user_id, operation)
+                saved = await authority.get_reservation(user_id, reference)
+                if saved.state not in ('submitting', 'uncertain'):
+                    return False
         await db.execute("""UPDATE postcard_requests SET status='submitting',updated_at=CURRENT_TIMESTAMP
             WHERE request_id=? AND user_id=?""", (request_id, user_id))
         await db.commit()
-        return True
+        return submitted
 
 
 async def postcard_generated(request_id,user_id,url):

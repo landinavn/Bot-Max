@@ -110,6 +110,7 @@ async def main() -> None:
         animation_task = None
         payment_incident_task = None
         cleanup_alert_task = None
+        postcard_recovery_task = None
         studio_task = None
         dm_task = None
         musical_worker = PaidMusicalWorker(bot, bot_link=config.bot_link,admin_user_id=config.admin_user_id)
@@ -146,10 +147,20 @@ async def main() -> None:
 
             if alerts_enabled(config.admin_user_id):
                 cleanup_alert_task = asyncio.create_task(cleanup_alerts(bot, config.admin_user_id))
+            from entitlements.image_ipc import max_client
+
+            authority = max_client() if split_payment and not emergency_hold else None
+            if authority is not None:
+                from postcard_recovery import run_worker
+
+                postcard_recovery_task = asyncio.create_task(run_worker(DATABASE_PATH, authority, bot, config.admin_user_id))
             logger.info("Запуск получения обновлений MAX.")
             await dispatcher.start_polling(bot)
         finally:
             try:
+                if postcard_recovery_task is not None:
+                    postcard_recovery_task.cancel()
+                    await asyncio.gather(postcard_recovery_task, return_exceptions=True)
                 if cleanup_alert_task is not None:
                     cleanup_alert_task.cancel()
                     await asyncio.gather(cleanup_alert_task, return_exceptions=True)

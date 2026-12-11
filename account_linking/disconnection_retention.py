@@ -11,7 +11,7 @@ from accounts.storage import connect
 from entitlements.link_review import checked_evidence
 from entitlements.repository import one
 
-from .retention_fence import fenced, pending, production_databases
+from .retention_fence import external_exposure, fenced, pending, production_databases
 
 DAY = 86400
 ELIGIBLE = """
@@ -65,6 +65,8 @@ async def apply_one(databases, operation, clearance_file, *, clock=time.time):
         reason = await pending(dbs, link['account_id'], link['max_user_id'], now)
         if reason is not None:
             return {'state': 'held', 'reason': reason}
+        if await external_exposure(dbs, link['account_id'], link['max_user_id']):
+            return {'state': 'held', 'reason': 'external_obligation_exposure'}
         await web.execute("""UPDATE account_link_operations
             SET max_user_id=NULL,max_claimed_at=NULL,max_confirmed_at=NULL,session_id=NULL,
                 code_mac=NULL,attempts=0,reason=NULL WHERE operation_id=?""", (operation,))

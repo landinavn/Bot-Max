@@ -15,8 +15,7 @@ from media_lifecycle_runtime import mark_completed_context
 from media_retention_policy import AFTER_REMOVAL, AT_DELIVERY, BEFORE_UPLOAD, max_notice_active
 import database
 from postcard_design import EVENTS, STYLES, SUBJECTS, TEMPLATE_GROUPS, build_prompt
-from image_service import (generate_builder_postcard, validate_card_text, ImageModerationError,
-    GenerationNotConfigured, UnsupportedPhotoFormatError)
+from image_service import generate_builder_postcard, validate_card_text
 from private_media import retain_image_url, is_private
 from legacy_image_storage import owned_delivery
 from safe_logging import get_logger
@@ -97,38 +96,91 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
         if not row:
             await reply(event,'Этот черновик не найден. Откройте создание открыток заново.');return
         data=json.loads(row['data'])
+        from entitlements.image_ipc import max_client
+        from entitlements.errors import EntitlementError
+        from payment_receipts.guard import PaymentAuthorizationError
+        from payment_receipts.registry import RegistryUnavailable
+        from postcard_recovery import recover_private_result, result_scope
+
+        authority = max_client() if row['credit_source'] != 'admin' else None
+        if row['status'] == 'submitting' and authority is not None:
+            try:
+                saved = await recover_private_result(user, key)
+                if saved is not None:
+                    await database.postcard_generated(key, user, saved)
+                    row = await database.get_postcard_request(key, user)
+            except Exception as exc:
+                logger.event('request_failed', product='postcards', error=exc)
         if row['status'] in ('draft', 'reserved'):
             from commercial_recovery import require
             try:require('postcards')
             except Exception:
                 await reply(event,'Создание открыток временно недоступно. Кредит не списан.');return
-            if row['status'] == 'draft' and not await database.reserve_postcard_credit(
-                    key, user, admin=admin_user_id is not None and user == admin_user_id):
-                await payment_needed(event,key,user);return
-            await reply(event,'⏳ Генерирую открытку… Кредит спишется после успешной генерации.')
-            if not await database.postcard_submission(key,user):return
+            if row['status'] == 'draft':
+                try:
+                    reserved = await database.reserve_postcard_credit(key, user, admin=admin_user_id == user)
+                except (EntitlementError, PaymentAuthorizationError, RegistryUnavailable):
+                    await reply(event,'Не удалось подтвердить доступную генерацию. Проверьте прежние заявки '
+                                'или обратитесь в поддержку. Новый запрос не отправлен.')
+                    return
+                if not reserved:
+                    await payment_needed(event,key,user);return
+            await reply(event,'⏳ Генерирую открытку. Одна генерация временно зарезервирована до подтверждения результата.')
+            try:
+                dispatch = await database.postcard_submission(key,user)
+            except (EntitlementError, PaymentAuthorizationError, RegistryUnavailable):
+                dispatch = False
+            if not dispatch:
+                await reply(event,'Генерация ожидает сверки. Повторный запрос не отправлен.');return
             try:
                 kwargs=({'newyear_template': data['template'][3:], 'people_count':data['people_count'], 'age_group':data['age_group']}
                         if (data.get('template') or '').startswith('ny_') else {})
-                urls=await generator(data.get('photo'),build_prompt(data),data['text'],**kwargs)
+                with result_scope(user, key):
+                    urls=await generator(data.get('photo'),build_prompt(data),data['text'],**kwargs)
                 if len(urls)!=1 or not isinstance(urls[0],str) or not (urls[0].startswith('https://') or is_private(urls[0])):
                     raise RuntimeError('Invalid generated postcard reference')
-            except (ImageModerationError,GenerationNotConfigured,UnsupportedPhotoFormatError):
-                await database.fail_postcard_request(key,user)
-                await reply(event,'Не удалось создать открытку. Кредит не списан. Начните заново с другим фото или описанием.',attachments=[confirmation_keyboard(key)]);return
             except Exception as exc:
-                from entitlements.image_ipc import max_client
+                from postcard_recovery import REFUSALS, classify, register_failure
 
-                if max_client() is not None:
-                    await database.fail_postcard_request(key, user, definitive=False)
+                category = classify(exc)
+                authority = max_client() if admin_user_id != user and row['credit_source'] != 'admin' else None
+                if authority is not None:
+                    try:
+                        recovered = await register_failure(database.DATABASE_PATH, authority, user, key, category)
+                    except Exception as recovery_error:
+                        logger.event('request_failed',product='postcards',error=recovery_error)
+                        recovered = 'waiting'
+                    if recovered == 'closed':
+                        await reply(event,'Сервис отклонил запрос. Резерв освобождён, генерация снова доступна.',
+                                    attachments=[confirmation_keyboard(key)])
+                        return
+                elif category in REFUSALS:
+                    await database.fail_postcard_request(key,user)
+                    await reply(event,'Сервис отклонил запрос. Генерация снова доступна.',
+                                attachments=[confirmation_keyboard(key)])
+                    return
                 logger.event('request_failed',product='postcards',error=exc)
-                await reply(event,'Не удалось подтвердить результат генерации. Кредит не списан. Не запускайте её повторно: обратитесь в поддержку с номером '+key+'.');return
-            await database.postcard_generated(key,user,urls[0])
+                await reply(event,'Результат не подтверждён. Зарезервированная генерация временно недоступна '
+                            'до проверки. Повторный запрос не отправлен. Номер для поддержки: '+key+'.')
+                return
+            try:
+                await database.postcard_generated(key,user,urls[0])
+            except Exception as exc:
+                logger.event('request_failed',product='postcards',error=exc)
+                await reply(event,'Результат ожидает сверки. Откройте эту же заявку, чтобы проверить выдачу. '
+                            'Новый запрос в сервис не отправлялся.')
+                return
             row=await database.get_postcard_request(key,user)
         if row['status']=='awaiting_credit':
             # Another image operation may have consumed the balance. Recover the saved result without another API call.
-            if not await database.postcard_generated(key,user,row['result_url']):
-                await payment_needed(event,key,user);return
+            try:
+                if not await database.postcard_generated(key,user,row['result_url']):
+                    await payment_needed(event,key,user);return
+            except Exception as exc:
+                logger.event('request_failed',product='postcards',error=exc)
+                await reply(event,'Открытка сохранена. Повторите получение позже. '
+                            'Резерв сохранён, повторной генерации не будет.')
+                return
             row=await database.get_postcard_request(key,user)
         if row['status'] in ('generated','delivered'):
             from media_lifecycle_graph import _created
@@ -164,10 +216,11 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
             except Exception as exc:
                 logger.event('request_failed',product='postcards',error=exc)
                 await reply(event,'Открытка сохранена. Нажмите кнопку ещё раз — повторим только отправку, без новой генерации и списания.',attachments=[result_keyboard(key)])
-        elif row['status'] in ('reserved','submitting'):
-            await reply(event,'Запрос уже зарегистрирован. Повторный платный запрос не отправлен. Для проверки обратитесь в поддержку с номером '+key+'.')
+        elif row['status'] in ('reserved','submitting','reconciling'):
+            await reply(event,'Запрос зарегистрирован. Генерация временно зарезервирована до сверки. '
+                        'Повторный запрос не отправлен. Номер для поддержки: '+key+'.')
         else:
-            await reply(event,'Этот запрос завершён без списания кредита. Нажмите «Начать заново».',attachments=[confirmation_keyboard(key)])
+            await reply(event,'Заявка закрыта. Резерв по ней больше не удерживается. Нажмите «Начать заново».',attachments=[confirmation_keyboard(key)])
 
     @router.message_callback(F.callback.payload.startswith(PREFIX))
     async def postcard_builder_callback(event,context):

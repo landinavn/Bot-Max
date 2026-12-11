@@ -48,6 +48,14 @@ CREATE TABLE IF NOT EXISTS image_trial_restrictions(
   basis TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('financial_evidence','legal_claim','statutory_obligation')),
   review_due INTEGER NOT NULL, recorded INTEGER NOT NULL CHECK(review_due>recorded)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS image_trial_erasure_pending(
+  member TEXT PRIMARY KEY, operation TEXT NOT NULL UNIQUE,
+  approval TEXT NOT NULL, clearance TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS image_trial_erasure_events(
+  operation TEXT PRIMARY KEY, approval TEXT NOT NULL, clearance TEXT NOT NULL,
+  completed INTEGER NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS image_lots(
   id TEXT PRIMARY KEY, member TEXT NOT NULL, channel TEXT NOT NULL CHECK(channel IN ('max','web')),
   bucket TEXT NOT NULL CHECK(bucket IN ('paid','restricted','trial','legacy')),
@@ -139,7 +147,7 @@ class ImageAuthority:
                     await db.execute(statement)
             # Guard immutable evidence independently of application entrypoints.
             for table in ('image_links', 'image_trials', 'image_lots', 'image_purchases',
-                          'image_allocations', 'image_changes', 'image_imports', 'image_historical_transfers', 'image_historical_scopes', 'image_link_successors', 'image_closed_trial_lots', 'image_trial_restrictions'):
+                          'image_allocations', 'image_changes', 'image_imports', 'image_historical_transfers', 'image_historical_scopes', 'image_link_successors', 'image_closed_trial_lots', 'image_trial_restrictions', 'image_trial_erasure_events'):
                 for verb in ('update', 'delete'):
                     await db.execute(f'''CREATE TRIGGER IF NOT EXISTS {table}_no_{verb}
                         BEFORE {verb.upper()} ON {table} BEGIN SELECT RAISE(ABORT,'image_history_immutable'); END''')
@@ -245,7 +253,8 @@ class ImageAuthority:
                     'free_trial_used': bool(claimed)}
 
     async def _trial_restricted(self, db, members):
-        return bool(await one(db, 'SELECT 1 FROM image_trial_restrictions WHERE member IN (?,?)', members))
+        return bool(await one(db, '''SELECT 1 FROM image_trial_restrictions WHERE member IN (?,?)
+            UNION ALL SELECT 1 FROM image_trial_erasure_pending WHERE member IN (?,?) LIMIT 1''', (*members, *members)))
 
     async def trial(self, channel, owner, *, claim=False):
         actor = member(channel, owner)
@@ -328,7 +337,8 @@ class ImageAuthority:
                 await self._change(db, actor, 'reserve', found['id'], (generation, product), key)
                 return self._reservation(found, owner)
             if channel == 'max' and await one(db, '''SELECT 1 FROM image_reservations
-                    WHERE member=? AND state IN ('reserved','submitting','uncertain')''', (actor,)):
+                    WHERE member=? AND (state IN ('reserved','submitting') OR
+                    (state='uncertain' AND generation NOT GLOB 'builder:*'))''', (actor,)):
                 raise Conflict('An earlier MAX image operation requires reconciliation')
             members = await self._members(db, actor)
             await self._require_no_link_review(db, members)
@@ -354,11 +364,13 @@ class ImageAuthority:
                 WHERE member=? AND (id=? OR generation=?)''', (actor, identifier, generation))
             return self._reservation(found, owner) if found else None
 
-    async def move(self, channel, owner, identifier, target, key, verification=None, *, dispatch=False):
+    async def move(self, channel, owner, identifier, target, key, verification=None, *, dispatch=False, operator=False):
         actor = member(channel, owner)
         token(identifier)
         token(key)
         outcomes = {'committed': ('success',), 'released': ('failed', 'not_submitted')}
+        if operator and channel == 'max':
+            outcomes['released'] += ('compensated',)
         if target in outcomes:
             if type(verification) is not VerifiedOutcome or verification.outcome not in outcomes[target]:
                 raise InvalidOperation('Verified generation outcome required')
@@ -378,6 +390,10 @@ class ImageAuthority:
                 if evidence and evidence[0] == 'not_submitted':
                     if found['state'] != 'reserved':
                         raise InvalidTransition('Submission has already started')
+                if evidence and evidence[0] == 'compensated' and (
+                        not found['generation'].startswith('builder:') or found['product'] != 'postcard'
+                        or found['state'] not in ('submitting', 'uncertain')):
+                    raise InvalidTransition('Compensation requires a dispatched builder reservation')
                 await db.execute('UPDATE image_reservations SET state=? WHERE id=?', (target, identifier))
                 found['state'] = target
             return inserted if dispatch else self._reservation(found, owner)

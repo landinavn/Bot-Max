@@ -364,6 +364,10 @@ class GenerationNotConfigured(RuntimeError):
 class ImageGenerationError(RuntimeError):
     """Ошибка загрузки исходного фото или API генерации."""
 
+    def __init__(self, message, *, category=None):
+        super().__init__(message)
+        self.generation_category = category
+
 
 class ImageModerationError(ImageGenerationError):
     """Сервис отклонил сцену; повторять тот же запрос автоматически не следует."""
@@ -417,7 +421,7 @@ def _raise_api_error(response: httpx.Response) -> None:
         raise UnsupportedPhotoFormatError("Фото не удалось прочитать. Используйте PNG, JPEG или WebP.")
     if response.status_code == 415:
         raise UnsupportedPhotoFormatError("Формат фото не поддерживается API.")
-    raise ImageGenerationError(f"API генерации вернул ошибку HTTP {response.status_code}.")
+    raise ImageGenerationError(f"API генерации вернул ошибку HTTP {response.status_code}.", category='provider_http')
 
 
 def postcard_correction_payload(text):
@@ -764,7 +768,7 @@ async def _generate_image_bytes(
                 payload = response.json()
             except ValueError as exc:
                 logger.event('invalid_response', level=logging.ERROR, product='image', http_status=response.status_code)
-                raise ImageGenerationError("OpenAI вернул некорректный JSON.") from exc
+                raise ImageGenerationError("OpenAI вернул некорректный JSON.", category='response_invalid') from exc
     except APIStatusError as exc:
         _raise_api_error(exc.response)
     except (asyncio.TimeoutError, APITimeoutError) as exc:
@@ -772,13 +776,13 @@ async def _generate_image_bytes(
         raise GenerationTimeoutError("Превышено время ожидания ответа API.") from exc
     except (aiohttp.ClientError, APIConnectionError) as exc:
         logger.event('request_failed', level=logging.ERROR, product='image', error=exc)
-        raise ImageGenerationError(f"Ошибка API: {exc}") from exc
+        raise ImageGenerationError("Не удалось подтвердить ответ API.", category='transport_failure') from exc
     except ImageGenerationError:
         # HTTP-ответ уже записан в _raise_api_error; сохранить тип ошибки.
         raise
     except Exception as exc:
         logger.event('request_failed', level=logging.ERROR, product='image', error=exc)
-        raise ImageGenerationError(f"Ошибка API: {exc}") from exc
+        raise ImageGenerationError("Не удалось подтвердить результат API.") from exc
 
     try:
         items = payload["data"]
@@ -815,7 +819,7 @@ async def _generate_image_bytes(
                 raise ValueError("Invalid PNG response")
             images.append(image_bytes)
     except (KeyError, IndexError, TypeError, ValueError, binascii.Error) as exc:
-        raise ImageGenerationError("В ответе OpenAI нет корректного PNG-изображения.") from exc
+        raise ImageGenerationError("В ответе OpenAI нет корректного PNG-изображения.", category='response_invalid') from exc
     return images
 
 
@@ -862,6 +866,20 @@ def _store_image(client, config: Config, image_path: Path) -> str:
     generation_policy(config)
     if private_enabled(config):
         from private_media import store_path
+        from postcard_recovery import storage_access, storage_operation
+
+        operation = storage_operation()
+        if operation is not None:
+            from private_media import PrivateMedia, media_limit
+
+            if not 0 < image_path.stat().st_size <= media_limit('image/png'):
+                raise ImageGenerationError('Размер открытки превышает лимит.', category='result_storage')
+            service = PrivateMedia(config)
+            try:
+                return service.put(image_path.read_bytes(), 'image/png', storage_access(),
+                                   operation_id=operation, mark_order=False)
+            finally:
+                service.close()
         return store_path(config,image_path,'image/png',purpose='image-output')
     from photo_slot_recovery import current_key
     key = current_key() or f"vision-boards/{uuid4().hex}.png"
@@ -972,7 +990,8 @@ async def _generate_and_store(
     except (ConnectTimeoutError, ReadTimeoutError) as exc:
         raise GenerationTimeoutError("Хранилище не ответило вовремя.") from exc
     except (BotoCoreError, ClientError) as exc:
-        raise ImageGenerationError("Не удалось подключиться к хранилищу или сохранить плакат.") from exc
+        raise ImageGenerationError("Не удалось подключиться к хранилищу или сохранить плакат.",
+                                   category='result_storage') from exc
     finally:
         if client is not None:
             await asyncio.to_thread(client.close)

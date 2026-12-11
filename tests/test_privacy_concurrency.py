@@ -35,7 +35,14 @@ async def test_withdrawal_overtakes_full_normal_queue_and_next_part_is_blocked(o
         assert await asyncio.to_thread(started.wait, 2)
         jobs = [asyncio.create_task(send_marketing(bot, user_id=USER, campaign='TEST-priority', part=n))
                 for n in range(1, 5)]
-        await asyncio.sleep(0)
+        # Marketing now checks the native restriction SQLite before it can
+        # enter the registry executor. One event-loop turn cannot fill the queue.
+        async with asyncio.timeout(3):
+            while True:
+                with owner.executor._ready:
+                    if len(owner.executor._queues[False]) == len(jobs):
+                        break
+                await asyncio.sleep(0.005)
         assert (await send_marketing(bot, user_id=USER, campaign='TEST-over-limit')).status is MarketingStatus.HOLD
 
         revoke = asyncio.create_task(owner.withdraw(MAX, doc.kind, Scope(), doc.reference, str(uuid4())))

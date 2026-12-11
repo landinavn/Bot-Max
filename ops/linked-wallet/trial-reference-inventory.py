@@ -2,8 +2,10 @@
 import argparse
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 
 RULES = {
     'accounts': {'id': 'case_and_order_join'},
@@ -72,10 +74,16 @@ def main():
     args = parser.parse_args()
     keys = ()
     if args.private_keys:
-        from payment_receipts.registry import verify_private_file
-
-        verify_private_file(args.private_keys)
-        source = json.loads(args.private_keys.read_bytes())
+        descriptor = os.open(args.private_keys, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or info.st_size > 8192):
+                parser.error('Supply a bounded private key list owned by the operator.')
+            body = stream.read(8193)
+        if len(body) > 8192:
+            parser.error('The key list is too large.')
+        source = json.loads(body)
         if not isinstance(source, list) or not 1 <= len(source) <= 16 or any(
                 type(value) not in (str,int) or not 1 <= len(str(value)) <= 256 for value in source):
             parser.error('Supply a bounded list of exact scalar values.')

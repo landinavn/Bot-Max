@@ -74,7 +74,7 @@ async def recover_private_result(owner, request_id):
             access = replace(storage_access(), role='service')
             service = PrivateMedia(config)
             try:
-                return PREFIX + service.recover_write(access, storage_operation())
+                return PREFIX + service.recover_write(access, storage_operation(), observe_lifecycle=True)
             finally:
                 service.close()
 

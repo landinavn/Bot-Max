@@ -456,12 +456,20 @@ class PrivateMedia:
                 raise MediaAccessDenied('Media operation has a different order')
             return dict(row)
 
-    def recover_write(self, access, operation_id):
+    def recover_write(self, access, operation_id, *, observe_lifecycle=False):
         """Recover an existing PUT by verified metadata. This path cannot send a PUT."""
         row = self.operation_record(access, operation_id)
         if access.role != 'service' or row['state'] not in ('submitting', 'ready'):
             raise MediaWriteUncertain('Storage submission has no completion evidence')
-        self._verify_head(row, self._head(row))
+        reference = PREFIX + row['id']
+        if observe_lifecycle:
+            from media_lifecycle_runtime import register_s3, require_readable
+
+            require_readable(reference)
+        head = self._head(row)
+        self._verify_head(row, head)
+        if observe_lifecycle:
+            register_s3(reference, row['bucket'], row['object_key'], head, access.owner.identifier)
         self._ready(row['id'])
         return row['id']
 

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from email import policy
 from email.parser import BytesParser
 import re
+import socket
 import socketserver
 import sqlite3
 import ssl
@@ -27,6 +28,10 @@ GUEST = 'guest@example.test'
 
 
 class MailHandler(socketserver.StreamRequestHandler):
+    def setup(self):
+        super().setup()
+        self.request.settimeout(3)
+
     def handle(self):
         def reply(data):
             self.wfile.write(data + b'\r\n')
@@ -102,6 +107,7 @@ def last_code(server):
 @pytest.mark.asyncio
 async def test_real_owner_registration_sessions_permissions_and_no_commerce(tmp_path, monkeypatch):
     folder = tmp_path / 'data'
+    monkeypatch.setattr(socket, 'getfqdn', lambda: 'client.example.test')
     with mailbox(tmp_path) as (smtp, cert):
         configure(folder, monkeypatch.setenv, smtp.server_address[1], cert)
         await configured_cabinet().prepare()

@@ -193,6 +193,10 @@ async def test_payment_writer_cannot_write_after_review_and_can_retry(retention_
 
     async def racing_writer(*args):
         assert await pending(*args) is None
+        for path in (dbs.receipts, dbs.rights, dbs.web):
+            with sqlite3.connect(path, timeout=0) as writer:
+                with pytest.raises(sqlite3.OperationalError, match='locked'):
+                    writer.execute('BEGIN IMMEDIATE')
         with sqlite3.connect(dbs.max, timeout=0) as writer:
             with pytest.raises(sqlite3.OperationalError, match='locked'):
                 writer.execute(sql)
@@ -240,8 +244,8 @@ async def test_terminated_web_trial_is_restricted_and_paid_rights_stay(retention
     async with connect(dbs.web, 10) as db:
         await db.execute("INSERT INTO account_privacy_cases VALUES('case',?,'delete','restricted',1)", (owner,))
         await db.execute("INSERT INTO account_link_restrictions VALUES(?,'case',1)", (owner,))
-        await db.execute("""INSERT INTO account_subject_plans(case_id,review_due,execute_due,approved_at)
-            VALUES('case',20,30,1)""")
+        await db.execute("""INSERT INTO account_subject_plans(case_id,review_due,execute_due,approved_at,approval_sha256)
+            VALUES('case',20,30,1,?)""", (stamp('b'),))
         await db.commit()
     result = await restrict(dbs,'case','web',owner,stamp('f'),stamp('a'),'financial_evidence',100,clock=lambda:2)
     assert result == {'state':'processing_restricted','identifiers_destroyed':False}

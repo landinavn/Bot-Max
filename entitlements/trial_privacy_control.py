@@ -36,7 +36,7 @@ async def restrict(databases, case, channel, owner, termination, basis, purpose,
         record = await one(web, """SELECT c.account_id,n.max_user_id FROM account_privacy_cases c
             JOIN account_subject_plans p ON p.case_id=c.id
             LEFT JOIN account_subject_native n ON n.case_id=c.id
-            WHERE c.id=? AND c.kind='delete' AND p.approved_at IS NOT NULL
+            WHERE c.id=? AND c.kind='delete' AND p.approved_at IS NOT NULL AND p.approval_sha256 IS NOT NULL
             AND c.state IN ('restricted','reviewed','closed')""", (case,))
         if record is None:
             raise ValueError('An approved termination case is required.')

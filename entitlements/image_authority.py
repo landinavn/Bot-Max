@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS image_closed_trial_lots(
 CREATE TABLE IF NOT EXISTS image_trials(
   member TEXT PRIMARY KEY, claimed INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS image_trial_restrictions(
+  member TEXT PRIMARY KEY, case_id TEXT NOT NULL, termination TEXT NOT NULL,
+  basis TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('financial_evidence','legal_claim','statutory_obligation')),
+  review_due INTEGER NOT NULL, recorded INTEGER NOT NULL CHECK(review_due>recorded)
+) STRICT;
 CREATE TABLE IF NOT EXISTS image_lots(
   id TEXT PRIMARY KEY, member TEXT NOT NULL, channel TEXT NOT NULL CHECK(channel IN ('max','web')),
   bucket TEXT NOT NULL CHECK(bucket IN ('paid','restricted','trial','legacy')),
@@ -128,15 +133,16 @@ class ImageAuthority:
         return int(self.clock())
 
     async def install(self):
-        async with connect(self.path, 10) as db:
-            await db.executescript(SCHEMA)
+        async with connect(self.path, 10) as db, transaction(db):
+            for statement in SCHEMA.split(';'):
+                if statement.strip():
+                    await db.execute(statement)
             # Guard immutable evidence independently of application entrypoints.
             for table in ('image_links', 'image_trials', 'image_lots', 'image_purchases',
-                          'image_allocations', 'image_changes', 'image_imports', 'image_historical_transfers', 'image_historical_scopes', 'image_link_successors', 'image_closed_trial_lots'):
+                          'image_allocations', 'image_changes', 'image_imports', 'image_historical_transfers', 'image_historical_scopes', 'image_link_successors', 'image_closed_trial_lots', 'image_trial_restrictions'):
                 for verb in ('update', 'delete'):
                     await db.execute(f'''CREATE TRIGGER IF NOT EXISTS {table}_no_{verb}
                         BEFORE {verb.upper()} ON {table} BEGIN SELECT RAISE(ABORT,'image_history_immutable'); END''')
-            await db.commit()
 
     async def provisioned(self, cohort):
         token(cohort)
@@ -173,6 +179,8 @@ class ImageAuthority:
                 raise Conflict('Image wallet link already bound')
             return
         await self._require_no_link_review(db, (web, max_id))
+        if await self._trial_restricted(db, (web, max_id)):
+            raise Conflict('A linked account has been terminated')
         await self._change(db, web, 'link_confirmed', max_id, proof, 'link:' + digest(proof))
         await db.execute('INSERT INTO image_link_successors VALUES(?,?,?)', (web, max_id, proof))
 
@@ -228,23 +236,30 @@ class ImageAuthority:
             await db.execute('BEGIN')
             members = await self._members(db, actor)
             lots = await self._availability(db, members, product='postcard')
-            claimed = await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', members)
+            claimed = await self._trial_restricted(db, members)
+            if not claimed:
+                claimed = await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', members)
             return {'balance': sum(r['available'] for r in lots if r['channel'] == 'max' and r['bucket'] != 'restricted'),
                     'promo_image_balance': sum(r['available'] for r in lots if r['channel'] == 'max' and r['bucket'] == 'restricted'),
                     'shared_web_image_balance': sum(r['available'] for r in lots if r['channel'] == 'web'),
                     'free_trial_used': bool(claimed)}
+
+    async def _trial_restricted(self, db, members):
+        return bool(await one(db, 'SELECT 1 FROM image_trial_restrictions WHERE member IN (?,?)', members))
 
     async def trial(self, channel, owner, *, claim=False):
         actor = member(channel, owner)
         if not claim:
             async with connect(self.path, 10, readonly=True) as db:
                 await db.execute('BEGIN')
-                return not await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)',
-                                     await self._members(db, actor))
+                members = await self._members(db, actor)
+                return not (await self._trial_restricted(db, members) or
+                            await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', members))
         async with connect(self.path, 10) as db, transaction(db):
             members = await self._members(db, actor)
             await self._require_no_link_review(db, members)
-            if await one(db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', members):
+            if await self._trial_restricted(db, members) or await one(
+                    db, 'SELECT 1 FROM image_trials WHERE member IN (?,?)', members):
                 return False
             now = self.now()
             await self._change(db, actor, 'trial_claimed', actor, 1, 'trial:' + actor)

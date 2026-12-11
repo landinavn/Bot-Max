@@ -1,3 +1,5 @@
+import json
+import sqlite3
 import time
 from uuid import uuid4
 
@@ -7,11 +9,67 @@ from accounts import AccountRepository
 from accounts.migrations import migrate
 from accounts.storage import connect
 from account_linking import disconnection_retention, privacy_review, subject_execution as execution
+from account_linking.retention_fence import Databases, fenced
+from entitlements.image_authority import ImageAuthority
+from entitlements.trial_privacy_control import restrict
 from max_subject_requests import decide, install, permits, queue_condition
+from payment_receipts.registry import ReceiptRegistry
 
 
 def stamp(char):
     return char * 64
+
+
+@pytest.fixture
+async def retention_databases(tmp_path):
+    import database
+    import ded_moroz
+    import ded_moroz_sales
+
+    native = tmp_path / 'native.sqlite'
+    await database.init_db(database_path=native)
+    native.chmod(0o600)
+    await install(native)
+    async with connect(native, 10) as db:
+        await ded_moroz.init_tables(db)
+        await ded_moroz_sales.init_tables(db)
+        await db.commit()
+    receipt_root = tmp_path / 'receipts'
+    receipt_root.mkdir()
+    registry = ReceiptRegistry(receipt_root)
+    registry.provision()
+    rights = tmp_path / 'rights.sqlite'
+    rights.touch(mode=0o600)
+    await ImageAuthority(rights).install()
+    web = tmp_path / 'web.sqlite'
+    web.touch(mode=0o600)
+    await migrate(web)
+    return Databases(registry.path, rights, native, web)
+
+
+def clearance(tmp_path, operation, reviewed_at):
+    path = tmp_path / 'clearance'
+    path.write_text(json.dumps({'reviewed_at': reviewed_at, 'operations': {operation: stamp('c')}}))
+    path.chmod(0o600)
+    return path
+
+
+async def eligible_link(path, *, same_account=False):
+    owner = (await AccountRepository(path).create_account()).id
+    key = str(uuid4())
+    async with connect(path, 10) as db:
+        await db.execute("""INSERT INTO account_link_operations
+        (operation_id,account_id,created_at,expires_at,max_user_id,max_claimed_at,max_confirmed_at,completed_at,state)
+        VALUES(?,?,1,10,42,2,3,4,'completed')""", (key, owner))
+        await db.execute('INSERT INTO account_link_endings VALUES(?,?,?)', (key, key, 8))
+        await db.execute("INSERT INTO account_link_evidence VALUES(?,?,?,?,?,'web','accept')",
+                         (key, str(uuid4()), 'version', stamp('a'), 4))
+        if same_account:
+            await db.execute("""INSERT INTO account_link_operations
+                (operation_id,account_id,created_at,expires_at,max_user_id,max_claimed_at,max_confirmed_at,completed_at,state)
+                VALUES(?,?,20,29,42,21,22,23,'completed')""", (str(uuid4()), owner))
+        await db.commit()
+    return owner, key
 
 
 async def test_max_restriction_is_persistent_and_order_exception_is_exact(tmp_path):
@@ -73,23 +131,14 @@ async def test_request_separates_external_request_evidence_and_completion(tmp_pa
     assert (await execution.complete(path, case, close=True))['state'] == 'closed'
 
 
-async def test_disconnection_minimization_preserves_evidence_and_active_operation(tmp_path):
-    path = tmp_path / 'accounts.sqlite'
-    path.touch()
-    await migrate(path)
-    owner = (await AccountRepository(path).create_account()).id
-    ended, active = str(uuid4()), str(uuid4())
-    async with connect(path, 10) as db:
-        await db.executemany("""INSERT INTO account_link_operations
-        (operation_id,account_id,created_at,expires_at,max_user_id,max_claimed_at,max_confirmed_at,completed_at,state)
-        VALUES(?,?,1,10,42,2,3,?,'completed')""", [(ended,owner,4),(active,owner,30)])
-        await db.execute('INSERT INTO account_link_endings VALUES(?,?,?)', (ended,'case',8))
-        await db.execute("INSERT INTO account_link_evidence VALUES(?,?,?,?,?,'web','accept')",
-                         (ended,str(uuid4()),'version',stamp('a'),4))
-        await db.commit()
-    assert await disconnection_retention.sweep(path, 1, now=90000) == {'eligible':1,'applied':0}
-    assert (await disconnection_retention.sweep(path, 1, apply=True, clearance={ended:stamp('b')}, now=90000))['applied'] == 1
-    async with connect(path, 10) as db:
+async def test_disconnection_minimization_preserves_evidence_and_active_operation(retention_databases, tmp_path):
+    dbs = retention_databases
+    _, ended = await eligible_link(dbs.web, same_account=True)
+    moment = 30*86400 + 8
+    clear = clearance(tmp_path, ended, moment)
+    assert await disconnection_retention.sweep(dbs.web, 1, now=90000) == {'eligible':1,'applied':0}
+    assert (await disconnection_retention.apply_one(dbs, ended, clear, clock=lambda: moment))['state'] == 'applied'
+    async with connect(dbs.web, 10) as db:
         async with db.execute('SELECT max_user_id FROM account_link_operations ORDER BY completed_at') as cursor:
             assert [row[0] for row in await cursor.fetchall()] == [None,42]
         async with db.execute('SELECT count(*) FROM account_link_evidence') as cursor:
@@ -115,33 +164,97 @@ async def test_max_only_case_and_profile_minimization_leave_financial_state(tmp_
             assert tuple(await cursor.fetchone()) == (3,1,0,None)
     assert (await execution.status(web,'max-case'))['state'] == 'waiting_identity'
 
-async def test_scheduled_ended_link_requires_fresh_clearance_and_rechecks_web_holds(tmp_path):
-    import json
-
-    path = tmp_path / 'accounts.sqlite'
-    path.touch()
-    await migrate(path)
-    owner = (await AccountRepository(path).create_account()).id
-    key = str(uuid4())
-    clear = tmp_path / 'clearance'
-    async with connect(path, 10) as db:
-        await db.execute("""INSERT INTO account_link_operations
-        (operation_id,account_id,created_at,expires_at,max_user_id,max_claimed_at,max_confirmed_at,completed_at,state)
-        VALUES(?,?,1,10,42,2,3,4,'completed')""", (key,owner))
-        await db.execute('INSERT INTO account_link_endings VALUES(?,?,?)', (key,'finished-link',8))
-        await db.commit()
-    stamp_now = 30*86400 + 8
-    clear.write_text(json.dumps({'reviewed_at':stamp_now,'operations':{key:stamp('c')}}))
-    clear.chmod(0o600)
-    assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now-1))['applied'] == 0
-    assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now+3600))['applied'] == 0
-    await privacy_review.register(path,'test-hold',owner,'restrict')
-    assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now))['applied'] == 0
-    async with connect(path,10) as db:
+async def test_scheduled_ended_link_requires_fresh_clearance_and_rechecks_web_holds(retention_databases, tmp_path):
+    dbs = retention_databases
+    owner, key = await eligible_link(dbs.web)
+    moment = 30*86400 + 8
+    clear = clearance(tmp_path, key, moment)
+    for time in (moment-1, moment+3600):
+        result = await disconnection_retention.apply_one(dbs, key, clear, clock=lambda: time)
+        assert result == {'state':'held','reason':'clearance_missing_or_expired'}
+    await privacy_review.register(dbs.web,'test-hold',owner,'restrict')
+    assert (await disconnection_retention.apply_one(dbs, key, clear, clock=lambda: moment))['reason'] == 'link_ineligible'
+    async with connect(dbs.web,10) as db:
         await db.execute("UPDATE account_privacy_cases SET state='closed' WHERE id='test-hold'")
         await db.commit()
-    for expected in [1,0]:
-        assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now))['applied'] == expected
+    for expected in ['applied', 'already_applied']:
+        assert (await disconnection_retention.apply_one(dbs, key, clear, clock=lambda: moment))['state'] == expected
+
+
+async def test_payment_writer_cannot_write_after_review_and_can_retry(retention_databases, tmp_path, monkeypatch):
+    from account_linking.retention_fence import pending
+
+    dbs = retention_databases
+    _, key = await eligible_link(dbs.web)
+    moment = 30*86400 + 8
+    clear = clearance(tmp_path, key, moment)
+    sql = """INSERT INTO payment_orders(order_id,user_id,credits,amount_kopecks,product_name)
+             VALUES('invoice',42,1,1,'synthetic')"""
+
+    async def racing_writer(*args):
+        assert await pending(*args) is None
+        with sqlite3.connect(dbs.max, timeout=0) as writer:
+            with pytest.raises(sqlite3.OperationalError, match='locked'):
+                writer.execute(sql)
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(disconnection_retention, 'pending', racing_writer)
+        assert (await disconnection_retention.apply_one(dbs, key, clear, clock=lambda: moment))['state'] == 'applied'
+    with sqlite3.connect(dbs.max, timeout=0) as writer:
+        writer.execute(sql)
+    _, second = await eligible_link(dbs.web)
+    clear = clearance(tmp_path, second, moment)
+    assert (await disconnection_retention.apply_one(dbs, second, clear, clock=lambda: moment))['reason'] == 'max_invoice'
+
+
+async def test_fence_releases_all_partial_locks_and_aborts_uncommitted_update(retention_databases):
+    dbs = retention_databases
+    with sqlite3.connect(dbs.web, timeout=0) as blocker:
+        blocker.execute('BEGIN IMMEDIATE')
+        from accounts.errors import AccountStoreBusy
+
+        with pytest.raises(AccountStoreBusy):
+            async with fenced(dbs):
+                pytest.fail('A competing writer must prevent the operation')
+        for path in (dbs.receipts, dbs.rights, dbs.max):
+            with sqlite3.connect(path, timeout=0) as writer:
+                writer.execute('BEGIN IMMEDIATE')
+    with pytest.raises(RuntimeError, match='interrupted'):
+        async with fenced(dbs) as sources:
+            await sources['web'].execute("CREATE TABLE roll_back(value)")
+            raise RuntimeError('interrupted')
+    with sqlite3.connect(dbs.web, timeout=0) as writer:
+        assert writer.execute("SELECT name FROM sqlite_schema WHERE name='roll_back'").fetchone() is None
+
+
+async def test_terminated_web_trial_is_restricted_and_paid_rights_stay(retention_databases):
+    from entitlements.image_authority import VerifiedImagePurchase
+    from entitlements.errors import Conflict
+
+    dbs = retention_databases
+    owner = (await AccountRepository(dbs.web).create_account()).id
+    wallet = ImageAuthority(dbs.rights)
+    assert await wallet.trial('web', owner, claim=True)
+    await wallet.record_purchase(VerifiedImagePurchase('web', owner, stamp('e'), 'invoice', 4, 500))
+    async with connect(dbs.web, 10) as db:
+        await db.execute("INSERT INTO account_privacy_cases VALUES('case',?,'delete','restricted',1)", (owner,))
+        await db.execute("INSERT INTO account_link_restrictions VALUES(?,'case',1)", (owner,))
+        await db.execute("""INSERT INTO account_subject_plans(case_id,review_due,execute_due,approved_at)
+            VALUES('case',20,30,1)""")
+        await db.commit()
+    result = await restrict(dbs,'case','web',owner,stamp('f'),stamp('a'),'financial_evidence',100,clock=lambda:2)
+    assert result == {'state':'processing_restricted','identifiers_destroyed':False}
+    assert not await wallet.trial('web', owner, claim=True)
+    assert await wallet.available('web', owner, 'postcard') == 4
+    with pytest.raises(Conflict, match='terminated'):
+        await wallet.link(owner,42,'link')
+    assert (await restrict(dbs,'case','web',owner,stamp('f'),stamp('a'),'financial_evidence',
+                           100,clock=lambda:3))['state'] == 'already_restricted'
+    with sqlite3.connect(dbs.rights) as db:
+        assert db.execute('SELECT count(*) FROM image_purchases').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM image_trials').fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM image_changes WHERE action='trial_claimed'").fetchone()[0] == 1
 
 
 async def test_trial_review_does_not_change_wallet_history(tmp_path):
@@ -158,3 +271,45 @@ async def test_trial_review_does_not_change_wallet_history(tmp_path):
     assert result['counts']['trial_markers']==1 and result['counts']['journal_references']==1
     assert result['identifiers_destroyed'] is False
     assert path.read_bytes()==before
+
+
+async def test_killed_writer_leaves_link_for_safe_retry(retention_databases, tmp_path):
+    import asyncio
+    import sys
+
+    dbs = retention_databases
+    _, key = await eligible_link(dbs.web)
+    moment = 30*86400 + 8
+    clear = clearance(tmp_path, key, moment)
+    worker = await asyncio.create_subprocess_exec(
+        sys.executable, '-c', '''
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1])
+db.execute('BEGIN IMMEDIATE')
+db.execute("UPDATE account_link_operations SET max_user_id=NULL WHERE operation_id=?", (sys.argv[2],))
+print('locked', flush=True)
+time.sleep(30)
+''', str(dbs.web), key, stdout=asyncio.subprocess.PIPE)
+    try:
+        assert await asyncio.wait_for(worker.stdout.readline(), 5) == b'locked\n'
+    finally:
+        if worker.returncode is None:
+            worker.kill()
+        await worker.wait()
+    assert await disconnection_retention.sweep(dbs.web, 30, now=moment) == {'eligible':1,'applied':0}
+    assert (await disconnection_retention.apply_one(dbs, key, clear, clock=lambda: moment))['state'] == 'applied'
+
+
+async def test_restriction_upgrade_preserves_existing_journal(retention_databases):
+    path = retention_databases.rights
+    wallet = ImageAuthority(path)
+    assert await wallet.trial('max', 42, claim=True)
+    with sqlite3.connect(path) as db:
+        db.execute('DROP TABLE image_trial_restrictions')
+        before = db.execute('SELECT * FROM image_changes').fetchall()
+    await wallet.install()
+    await wallet.install()
+    assert not await wallet.trial('max', 42, claim=True)
+    with sqlite3.connect(path) as db:
+        assert before == db.execute('SELECT * FROM image_changes').fetchall()
+        assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]

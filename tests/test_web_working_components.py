@@ -562,7 +562,8 @@ async def test_working_cabinet_uses_real_adapters_and_protects_stages(tmp_path, 
             custom = {**draft, 'design': {'event': 'newyear', 'subject': 'person',
                                           'style': 'photo', 'details': 'Снежный лес'}}
             assert (await browser.post(editor_path, headers=headers, json=custom)).json()['error']['code'] == 'design_consent_required'
-            assert (await browser.get('/api/v1/account/orders')).json()['items'][0]['id'] == created.json()['id']
+            account_orders = (await browser.get('/api/v1/account/orders')).json()['items']
+            assert {item['id'] for item in account_orders} == {created.json()['id'], created_family.json()['id']}
             assert (await browser.get('/api/v1/commerce/postcards')).status_code == 404
             first = created.json()
             assert len(first['photos']) == 2 and first['photos'][0]['id'] == first['slot']

@@ -81,5 +81,8 @@ async def test_default_factories_keep_legacy_database_and_web_routes_inert(credi
     assert (await credit_db.get_user(123))['balance'] == 2
     with closing(sqlite3.connect(credit_db.DATABASE_PATH)) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    site_attribution_tables = {'web_max_starts', 'web_max_invoice_sources'}
+    assert site_attribution_tables <= tables
     assert not any(name.startswith(('web_', 'entitlement_', 'consent_', 'account_', 'receipt_'))
-                   or name in ('media_objects','accounts') for name in tables)
+                   or name in ('media_objects','accounts')
+                   for name in tables - site_attribution_tables)

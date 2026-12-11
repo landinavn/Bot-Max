@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS image_reservations(
   generation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('reserved','submitting','uncertain','committed','released')),
   created INTEGER NOT NULL, UNIQUE(member,generation)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS image_builder_approvals(
+  reservation TEXT PRIMARY KEY REFERENCES image_reservations(id),
+  evidence TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS image_allocations(
   reservation TEXT PRIMARY KEY REFERENCES image_reservations(id),
   lot TEXT NOT NULL REFERENCES image_lots(id)
@@ -147,7 +151,7 @@ class ImageAuthority:
                     await db.execute(statement)
             # Guard immutable evidence independently of application entrypoints.
             for table in ('image_links', 'image_trials', 'image_lots', 'image_purchases',
-                          'image_allocations', 'image_changes', 'image_imports', 'image_historical_transfers', 'image_historical_scopes', 'image_link_successors', 'image_closed_trial_lots', 'image_trial_restrictions', 'image_trial_erasure_events'):
+                          'image_allocations', 'image_changes', 'image_imports', 'image_historical_transfers', 'image_historical_scopes', 'image_link_successors', 'image_closed_trial_lots', 'image_trial_restrictions', 'image_trial_erasure_events', 'image_builder_approvals'):
                 for verb in ('update', 'delete'):
                     await db.execute(f'''CREATE TRIGGER IF NOT EXISTS {table}_no_{verb}
                         BEFORE {verb.upper()} ON {table} BEGIN SELECT RAISE(ABORT,'image_history_immutable'); END''')
@@ -363,6 +367,62 @@ class ImageAuthority:
             found = await one(db, '''SELECT * FROM image_reservations
                 WHERE member=? AND (id=? OR generation=?)''', (actor, identifier, generation))
             return self._reservation(found, owner) if found else None
+
+    async def approve_builder_compensation(self, owner, request_id, evidence):
+        """Persist the operator's approval before attempting any native write."""
+        actor = member('max', owner)
+        from entitlements.link_review import checked_evidence
+
+        checked_evidence(evidence)
+        operation = 'builder:' + token(request_id)
+        async with connect(self.path, 10) as db, transaction(db):
+            found = await one(db, """SELECT id,state FROM image_reservations
+                WHERE member=? AND generation=? AND product='postcard'""", (actor, operation))
+            if found is None:
+                raise NotFound('Builder reservation missing')
+            previous = await one(db, 'SELECT evidence FROM image_builder_approvals WHERE reservation=?',
+                                 (found['id'],))
+            if previous is not None:
+                if previous['evidence'] != evidence:
+                    raise Conflict('Builder approval already exists')
+                return
+            if found['state'] not in ('submitting', 'uncertain'):
+                raise InvalidTransition('Compensation requires a dispatched builder reservation')
+            await db.execute('INSERT INTO image_builder_approvals VALUES(?,?)', (found['id'], evidence))
+
+    async def builder_approval(self, owner, request_id):
+        actor = member('max', owner)
+        async with connect(self.path, 10, readonly=True) as db:
+            return await one(db, """SELECT p.evidence,r.id FROM image_builder_approvals p
+                JOIN image_reservations r ON r.id=p.reservation
+                WHERE r.member=? AND r.generation=? AND r.product='postcard'""",
+                             (actor, 'builder:' + token(request_id)))
+
+    async def resume_builder_compensation(self, max_path, owner, request_id):
+        operation = 'builder:' + token(request_id)
+        actor = member('max', owner)
+        async with connect(max_path, 5, readonly=True) as db:
+            native = await one(db, """SELECT r.evidence FROM postcard_recovery r
+                JOIN postcard_requests p USING(request_id) WHERE p.user_id=? AND p.request_id=?
+                AND p.status='reconciling' AND p.result_url IS NULL AND r.closed_at IS NULL
+                AND r.decision='operator_compensation'""", (owner, request_id))
+        if native is None:
+            return False
+        key = 'builder-recovery:' + operation
+        approval = await self.builder_approval(owner, request_id)
+        if approval is None:
+            # Accept legacy operations only when the exact ledger release already committed.
+            async with connect(self.path, 10, readonly=True) as db:
+                prior = await one(db, """SELECT c.facts FROM image_changes c
+                    JOIN image_reservations r ON r.id=c.subject WHERE c.id=? AND c.member=?
+                    AND c.action='released' AND r.member=c.member AND r.generation=?
+                    AND r.product='postcard' AND r.state='released'""", (key, actor, operation))
+            return prior is not None and prior['facts'] == digest(('compensated', native['evidence']))
+        if approval['evidence'] != native['evidence']:
+            return False
+        result = await self.move('max', owner, approval['id'], 'released', key,
+                                 VerifiedOutcome('compensated', approval['evidence']), operator=True)
+        return result.state == 'released'
 
     async def move(self, channel, owner, identifier, target, key, verification=None, *, dispatch=False, operator=False):
         actor = member(channel, owner)

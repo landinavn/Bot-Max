@@ -88,6 +88,12 @@ def wallet_action(authority, web_path, channel, *, max_path=None, read_only=Fals
         if op == 'find' and set(args) <= {'identifier', 'generation'}:
             result = await authority.find(channel, owner, **args)
             return asdict(result) if result else None
+        if channel == 'max' and max_path is not None and set(args) == {'request_id'}:
+            if op == 'builder_approval':
+                approval = await authority.builder_approval(owner, args['request_id'])
+                return approval['evidence'] if approval is not None else None
+            if op == 'resume_builder_compensation':
+                return await authority.resume_builder_compensation(max_path, owner, args['request_id'])
         if op == 'committed_trial' and channel == 'max' and set(args) == {'identifier'}:
             return await authority.committed_trial(owner, **args)
         if op == 'dispatch' and channel == 'max' and set(args) == {'identifier', 'key'}:

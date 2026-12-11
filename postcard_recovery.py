@@ -17,6 +17,7 @@ from accounts.storage import connect, transaction
 from entitlements.link_review import checked_evidence
 from entitlements.models import VerifiedOutcome, token
 from entitlements.repository import one, rows
+from media_lifecycle_runtime import fenced
 from safe_logging import get_logger
 
 logger = get_logger(__name__)
@@ -142,13 +143,14 @@ async def finish(path, owner, request_id, release):
     async with connect(path, 5, readonly=True) as db:
         item = await one(db, """SELECT r.* FROM postcard_recovery r JOIN postcard_requests p USING(request_id)
             WHERE r.request_id=? AND p.user_id=?""", (request_id, owner))
-    if not item or not item['decision']:
-        return 'waiting'
-    if item['closed_at'] is not None:
-        return 'closed'
-    # The durable intent already excludes publishing a late result. Another
-    # runner can perform the same wallet write, with the same idempotency key.
-    await release(owner, 'builder:' + request_id, item['decision'], item['evidence'])
+        if not item or not item['decision']:
+            return 'waiting'
+        if item['closed_at'] is not None:
+            return 'closed'
+        # Keep the MAX connection open for the restricted SQLite reader in
+        # WAL mode. The SELECT cursor is closed before the wallet call.
+        # The durable intent excludes publishing a late result.
+        await release(owner, 'builder:' + request_id, item['decision'], item['evidence'])
     async with connect(path, 5) as db, transaction(db):
         current = await one(db, 'SELECT closed_at FROM postcard_recovery WHERE request_id=?', (request_id,))
         if current['closed_at'] is not None:
@@ -203,42 +205,90 @@ def authority_release(wallet):
     return release
 
 
-async def run_worker(path, client, bot, admin_id, *, alert_after=900, interval=60):
+@fenced
+async def recover_pending(path, client, item):
+    from database import postcard_generated
+    from private_media import Access, Owner, media_scope
+
+    owner, key = item['user_id'], item['request_id']
+    if item['decision'] == 'provider_refusal':
+        return await finish(path, owner, key, client_release(client))
+    if item['status'] == 'submitting':
+        evidence = await client.call(owner, 'builder_approval', request_id=key)
+        if evidence is not None:
+            state = await record(path, owner, key, 'unknown', decision='operator_compensation', evidence=evidence)
+            if state != 'decided':
+                return state
+        else:
+            with media_scope(Access(Owner('max', str(owner)), 'service', 'builder:' + key)):
+                saved = await recover_private_result(owner, key)
+            if saved is not None and await postcard_generated(key, owner, saved):
+                return 'generated'
+            return 'waiting'
+    if item['status'] == 'awaiting_credit':
+        if await postcard_generated(key, owner, item['result_url']):
+            return 'generated'
+        return 'waiting'
+
+    async def release(*_):
+        if not await client.call(owner, 'resume_builder_compensation', request_id=key):
+            async with connect(path, 5, readonly=True) as db:
+                current = await one(db, 'SELECT closed_at FROM postcard_recovery WHERE request_id=?', (key,))
+            if current is None or current['closed_at'] is None:
+                raise ValueError('Builder compensation requires confirmed operator evidence.')
+
+    return await finish(path, owner, key, release)
+
+
+async def recovery_pass(path, client, bot, admin_id, *, alert_after, reminder_after, after=''):
     from entitlements.image_ipc import max_failure
 
+    now = int(time.time())
+    cutoff = now - alert_after
+    async with connect(path, 5) as db, transaction(db):
+        await db.execute("""INSERT OR IGNORE INTO postcard_recovery(request_id,category,recorded_at)
+            SELECT request_id,CASE WHEN status='awaiting_credit' THEN 'saved_result' ELSE 'unknown' END,
+                CAST(strftime('%s',updated_at) AS INTEGER)
+            FROM postcard_requests p WHERE status IN ('submitting','awaiting_credit') AND credit_source IS NOT 'admin'
+            AND CAST(strftime('%s',updated_at) AS INTEGER)<=?
+            AND NOT EXISTS (SELECT 1 FROM postcard_recovery r WHERE r.request_id=p.request_id)
+            ORDER BY p.updated_at,p.request_id LIMIT 20""", (cutoff,))
+    async with connect(path, 5, readonly=True) as db:
+        queued = await rows(db, """SELECT r.*,p.user_id,p.status,p.result_url FROM postcard_recovery r
+            JOIN postcard_requests p USING(request_id) WHERE r.closed_at IS NULL
+            AND p.status IN ('submitting','awaiting_credit','reconciling')
+            AND (r.decision IS NOT NULL OR r.recorded_at<=?)
+            AND r.request_id>? ORDER BY r.request_id LIMIT 20""", (cutoff, after))
+    for item in queued:
+        owner, key = item['user_id'], item['request_id']
+        try:
+            outcome = await recover_pending(path, client, item)
+            if outcome != 'waiting':
+                continue
+            if item['decision'] is None and item['status'] == 'submitting':
+                await max_failure(client, owner, 'builder:' + key)
+        except Exception as error:
+            logger.event('request_failed', product='postcards', error=error)
+        try:
+            if admin_id is not None and (
+                    item['notified_at'] is None or item['notified_at'] <= now - reminder_after):
+                sent = await bot.send_message(user_id=admin_id, text=(
+                    f'Открытка {key} ожидает проверки. Категория: {item["category"]}.'))
+                if sent is not None:
+                    async with connect(path, 5) as db, transaction(db):
+                        await db.execute("UPDATE postcard_recovery SET notified_at=? WHERE request_id=?",
+                                         (now, key))
+        except Exception as error:
+            logger.event('request_failed', product='postcards', error=error)
+    return queued[-1]['request_id'] if len(queued) == 20 else ''
+
+
+async def run_worker(path, client, bot, admin_id, *, alert_after=900, interval=60, reminder_after=86400):
+    after = ''
     while True:
         try:
-            async with connect(path, 5) as db, transaction(db):
-                await db.execute("""INSERT OR IGNORE INTO postcard_recovery(request_id,category,recorded_at)
-                    SELECT request_id,CASE WHEN status='awaiting_credit' THEN 'saved_result' ELSE 'unknown' END,
-                        CAST(strftime('%s',updated_at) AS INTEGER)
-                    FROM postcard_requests WHERE status IN ('submitting','awaiting_credit') AND credit_source IS NOT 'admin'
-                    AND CAST(strftime('%s',updated_at) AS INTEGER)<=?""",
-                                 (int(time.time()) - alert_after,))
-            async with connect(path, 5, readonly=True) as db:
-                queued = await rows(db, """SELECT r.*,p.user_id,p.status FROM postcard_recovery r
-                    JOIN postcard_requests p USING(request_id) WHERE r.closed_at IS NULL
-                    AND p.status IN ('submitting','awaiting_credit','reconciling')
-                    AND (r.decision='provider_refusal' OR
-                         (r.notified_at IS NULL AND (r.decision IS NOT NULL OR r.recorded_at<=?)))
-                    ORDER BY r.recorded_at LIMIT 20""", (int(time.time()) - alert_after,))
-            for item in queued:
-                try:
-                    owner, key = item['user_id'], item['request_id']
-                    if item['decision'] == 'provider_refusal':
-                        await finish(path, owner, key, client_release(client))
-                        continue
-                    if item['decision'] is None and item['status'] == 'submitting':
-                        await max_failure(client, owner, 'builder:' + key)
-                    if admin_id is not None:
-                        sent = await bot.send_message(user_id=admin_id, text=(
-                            f'Открытка {key} ожидает проверки. Категория: {item["category"]}.'))
-                        if sent is not None:
-                            async with connect(path, 5) as db, transaction(db):
-                                await db.execute("UPDATE postcard_recovery SET notified_at=? WHERE request_id=?",
-                                                 (int(time.time()), key))
-                except Exception as error:
-                    logger.event('request_failed', product='postcards', error=error)
+            after = await recovery_pass(path, client, bot, admin_id, alert_after=alert_after,
+                                        reminder_after=reminder_after, after=after)
         except Exception as error:
             logger.event('request_failed', product='postcards', error=error)
         await asyncio.sleep(interval)
@@ -272,14 +322,29 @@ def main():
 
     async def apply():
         path, owner, key = profile.max.database, approval['owner'], args.request_id
+        wallet = ImageAuthority(args.register)
         async with connect(path, 5, readonly=True) as db:
-            prior = await one(db, 'SELECT decision FROM postcard_recovery WHERE request_id=?', (key,))
-        if prior and prior['decision'] == 'provider_refusal':
-            return await finish(path, owner, key, authority_release(ImageAuthority(args.register)))
+            prior = await one(db, """SELECT p.status,p.result_url,r.decision,r.evidence,r.closed_at
+                FROM postcard_requests p LEFT JOIN postcard_recovery r USING(request_id)
+                WHERE p.request_id=? AND p.user_id=? AND p.credit_source IS NOT 'admin'""", (key, owner))
+        if prior is None:
+            raise ValueError('Expected an owned paid or trial builder request.')
+        checked_evidence(approval['evidence'])
+        if prior['decision'] == 'operator_compensation' and prior['evidence'] != approval['evidence']:
+            raise ValueError('Recovery already has a different decision.')
+        if prior['closed_at'] is not None:
+            return 'closed'
+        if prior['decision'] == 'provider_refusal':
+            return await finish(path, owner, key, authority_release(wallet))
+        if prior['status'] not in ('submitting', 'reconciling') or prior['result_url'] is not None:
+            return 'result_or_state_changed'
+        if prior['status'] == 'reconciling' and await wallet.resume_builder_compensation(path, owner, key):
+            return await finish(path, owner, key, authority_release(wallet))
+        await wallet.approve_builder_compensation(owner, key, approval['evidence'])
         state = await record(path, owner, key, 'unknown', decision='operator_compensation',
                              evidence=approval['evidence'])
         if state == 'decided':
-            return await finish(path, owner, key, authority_release(ImageAuthority(args.register)))
+            return await finish(path, owner, key, authority_release(wallet))
         return state
 
     print(json.dumps({'state': asyncio.run(apply())}))

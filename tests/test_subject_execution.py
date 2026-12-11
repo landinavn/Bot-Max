@@ -88,7 +88,7 @@ async def test_disconnection_minimization_preserves_evidence_and_active_operatio
                          (ended,str(uuid4()),'version',stamp('a'),4))
         await db.commit()
     assert await disconnection_retention.sweep(path, 1, now=90000) == {'eligible':1,'applied':0}
-    assert (await disconnection_retention.sweep(path, 1, apply=True, evidence=stamp('b'), now=90000))['applied'] == 1
+    assert (await disconnection_retention.sweep(path, 1, apply=True, clearance={ended:stamp('b')}, now=90000))['applied'] == 1
     async with connect(path, 10) as db:
         async with db.execute('SELECT max_user_id FROM account_link_operations ORDER BY completed_at') as cursor:
             assert [row[0] for row in await cursor.fetchall()] == [None,42]
@@ -114,3 +114,47 @@ async def test_max_only_case_and_profile_minimization_leave_financial_state(tmp_
         async with db.execute('SELECT balance,free_trial_used,is_active,last_active_at FROM users') as cursor:
             assert tuple(await cursor.fetchone()) == (3,1,0,None)
     assert (await execution.status(web,'max-case'))['state'] == 'waiting_identity'
+
+async def test_scheduled_ended_link_requires_fresh_clearance_and_rechecks_web_holds(tmp_path):
+    import json
+
+    path = tmp_path / 'accounts.sqlite'
+    path.touch()
+    await migrate(path)
+    owner = (await AccountRepository(path).create_account()).id
+    key = str(uuid4())
+    clear = tmp_path / 'clearance'
+    async with connect(path, 10) as db:
+        await db.execute("""INSERT INTO account_link_operations
+        (operation_id,account_id,created_at,expires_at,max_user_id,max_claimed_at,max_confirmed_at,completed_at,state)
+        VALUES(?,?,1,10,42,2,3,4,'completed')""", (key,owner))
+        await db.execute('INSERT INTO account_link_endings VALUES(?,?,?)', (key,'finished-link',8))
+        await db.commit()
+    stamp_now = 30*86400 + 8
+    clear.write_text(json.dumps({'reviewed_at':stamp_now,'operations':{key:stamp('c')}}))
+    clear.chmod(0o600)
+    assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now-1))['applied'] == 0
+    assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now+3600))['applied'] == 0
+    await privacy_review.register(path,'test-hold',owner,'restrict')
+    assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now))['applied'] == 0
+    async with connect(path,10) as db:
+        await db.execute("UPDATE account_privacy_cases SET state='closed' WHERE id='test-hold'")
+        await db.commit()
+    for expected in [1,0]:
+        assert (await disconnection_retention.scheduled(path,clear,apply=True,now=stamp_now))['applied'] == expected
+
+
+async def test_trial_review_does_not_change_wallet_history(tmp_path):
+    from entitlements.image_authority import ImageAuthority
+    from entitlements.trial_privacy_review import inspect
+
+    path = tmp_path/'wallet.sqlite'
+    path.touch()
+    wallet = ImageAuthority(path)
+    await wallet.install()
+    assert await wallet.trial('max',42,claim=True)
+    before = path.read_bytes()
+    result = await inspect(path,'max',42)
+    assert result['counts']['trial_markers']==1 and result['counts']['journal_references']==1
+    assert result['identifiers_destroyed'] is False
+    assert path.read_bytes()==before

@@ -1,0 +1,19 @@
+[Unit]
+Description=Minimize approved ended Bot-Max account links
+After=botmax-web-owner.service
+ConditionPathExists=/etc/botmax-linked/allow-ended-link-minimization
+
+[Service]
+Type=oneshot
+User=997
+Group=botmax-web-owner
+SupplementaryGroups=botmax-wallet-web-db
+WorkingDirectory=/opt/botmax-linked-20261210/web-subject
+ExecStart=/opt/botmax-web-owner/venv/bin/python -B -m account_linking.disconnection_retention /var/lib/botmax-web-owner/accounts.sqlite3 --clearance /var/lib/botmax-web-owner/privacy/ended-link-clearance.json --apply
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/botmax-web-owner
+RestrictAddressFamilies=AF_UNIX

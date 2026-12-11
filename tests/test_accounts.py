@@ -27,7 +27,7 @@ def snapshot(path):
     with sqlite3.connect('file:'+str(path)+'?mode=ro', uri=True) as db:
         names=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
         return {name:(db.execute('SELECT sql FROM sqlite_master WHERE name=?',(name,)).fetchone()[0],
-                      db.execute('SELECT * FROM "'+name.replace('"','""')+'" ORDER BY rowid').fetchall()) for name in names}
+                      sorted(db.execute('SELECT * FROM "'+name.replace('"','""')+'"').fetchall(), key=repr)) for name in names}
 
 
 @pytest.fixture

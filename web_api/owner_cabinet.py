@@ -187,6 +187,12 @@ def configured_cabinet():
 
 
 def owner_app():
+    if os.getenv('WEB_WORKING_COMMERCE') == 'true':
+        if not os.getenv('WEB_IMAGE_ROUTES'):
+            raise ValueError('The deployed cabinet requires an explicit Web image allowlist')
+        from .closed_runtime import closed_app
+
+        return closed_app()
     from .app import create_app
 
     cabinet = configured_cabinet()

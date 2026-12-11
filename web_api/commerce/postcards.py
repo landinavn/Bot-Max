@@ -105,7 +105,9 @@ class Postcards:
     async def _hold(self, row):
         if row['reservation_id']:
             current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
-            if current.state not in ('committed', 'released'):
+            if current.state == 'released':
+                return await self._set(row, 'blocked')
+            if current.state == 'submitting':
                 await self._change_credit(row, 'mark_uncertain', 'uncertain')
         return await self._set(row, 'unknown')
 
@@ -185,7 +187,7 @@ class Postcards:
 
         reservation = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
         if reservation.state == 'released':
-            return await self._set(row, 'unknown')
+            return await self._set(row, 'blocked')
         if not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
             return await self._hold(row)
         await self._change_credit(row, 'commit', 'commit', VerifiedOutcome('success', asset.sha256))
@@ -287,8 +289,13 @@ class Postcards:
             if saved:
                 row = await self._set(row, 'running', reservation=saved)
         privacy = self.privacy
-        if row['state'] == 'blocked' and row['reservation_id']:
-            return row
+        if row['reservation_id']:
+            if row['state'] == 'blocked':
+                return row
+            if self.store.working:
+                reservation = await self.ledger.get_reservation(owner, row['reservation_id'])
+                if reservation.state == 'released':
+                    return await self._set(row, 'blocked')
         text, image = (privacy.operation(row, lane) for lane in ('text', 'image'))
         text_state, image_state = await self._states(text, image)
         if row['reservation_id'] and (text_state is State.CANCELLED or image_state is State.CANCELLED):

@@ -13,7 +13,7 @@ import { MediaServices } from "./fulfillment.tsx";
 import type { FulfillmentOrder } from "./fulfillment.tsx";
 
 type Offer = { code: string; credits: number; amount_kopecks: number; currency: "RUB"; version: string };
-type Catalogue = { mode?: "TEST" | "working"; items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean };
+type Catalogue = { mode?: "TEST" | "working"; items: Offer[]; terms_accepted: boolean; sales_open: boolean; generation_enabled: boolean; editor_enabled: boolean; image_routes?: string[] | null; other_services?: boolean };
 type Checkout = PaymentLink & { id: string; package: Offer; state: keyof typeof checkoutStates; simulator: string | null;
   draft_id: string | null; draft_product: "postcard" | "vision_board" | null };
 type Draft = {
@@ -83,7 +83,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       setLoaded(true);
       return;
     }
-    if (offers.editor_enabled && params.has("fulfillment")) {
+    if (offers.editor_enabled && offers.other_services !== false && params.has("fulfillment")) {
       const saved = params.get("fulfillment") ?? "";
       if (saved !== "new") {
         if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(saved)) throw new ApiError("not_found");
@@ -93,7 +93,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       setLoaded(true);
       return;
     }
-    if (offers.editor_enabled && params.has("service")) {
+    if (offers.editor_enabled && offers.other_services !== false && params.has("service")) {
       if (params.get("service") === "order") {
         const saved = params.get("draft") ?? "";
         if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(saved)) throw new ApiError("not_found");
@@ -111,7 +111,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       setCheckout(null);
       setStep("simulator");
       try {
-        if (offers.editor_enabled) {
+        if (offers.editor_enabled && offers.other_services !== false) {
           try {
             setReturnedFulfillment(await api.commerceGet<FulfillmentOrder>("/fulfillment/checkout/" + id.replace(/^web-/, "")));
             setStep("fulfillment");
@@ -180,10 +180,10 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
       {catalogue?.generation_enabled && <button className={step === "studio" ? "button" : "button secondary"}
         disabled={!!busy} onClick={() => run("Обновляем права…", async () => {
           await refreshOptions(); setStep("studio");
-        })}>Создать открытку</button>}
-      {catalogue?.editor_enabled && <button className={step === "services" ? "button" : "button secondary"}
+        })}>Создать изображение</button>}
+      {catalogue?.editor_enabled && catalogue.other_services !== false && <button className={step === "services" ? "button" : "button secondary"}
         disabled={!!busy} onClick={() => setStep("services")}>Песни и музыка</button>}
-      {catalogue?.editor_enabled && <button className={step === "fulfillment" ? "button" : "button secondary"}
+      {catalogue?.editor_enabled && catalogue.other_services !== false && <button className={step === "fulfillment" ? "button" : "button secondary"}
         disabled={!!busy} onClick={() => setStep("fulfillment")}>Фотосессии и видео</button>}
       <a className="text-link" href="/account/balance" onClick={navigate("/account/balance")}>Баланс и права</a>
     </div>
@@ -251,7 +251,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
           await refreshOptions(); setStep("studio");
         })}>Перейти к созданию</button>}
     </section>}
-    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate} working={working}
+    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate} working={working} imageRoutes={catalogue.image_routes ?? undefined}
       initialDraft={returnedImage?.id ?? (returned ? checkout?.draft_id ?? undefined : undefined)}
       initialProduct={returnedImage?.product ?? (returned ? checkout?.draft_product ?? undefined : undefined)} />}
     {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}

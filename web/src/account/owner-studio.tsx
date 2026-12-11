@@ -1,3 +1,5 @@
+import { Commerce } from "./commerce.tsx";
+import { AdminReport } from "./admin.tsx";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { products } from "../catalog.ts";
@@ -224,12 +226,12 @@ function StudioMaxLink({ api, initiallyLinked, signInAgain }: {
   }} />;
 }
 
-function Dashboard({ api, linkingEnabled }: { api: AccountApi; linkingEnabled: boolean }) {
+function Dashboard({ api, linkingEnabled, imageCommerce }: { api: AccountApi; linkingEnabled: boolean; imageCommerce: boolean }) {
   return <>
     <section className="studio-hero" aria-labelledby="studio-welcome">
       <div className="studio-hero-copy">
         <h1 id="studio-welcome">Подарок с вашей<br className="studio-hero-break" /> историей</h1>
-        <p>Выберите открытку, песню или видео и посмотрите, каким может быть ваш подарок.</p>
+        <p>{imageCommerce ? "Создайте открытку или карту желаний." : "Выберите открытку, песню или видео и посмотрите, каким может быть ваш подарок."}</p>
         <a className="studio-button" href={catalogUrl}>Выбрать услугу <span aria-hidden="true">→</span></a>
       </div>
       <div className="studio-hero-art" aria-hidden="true">
@@ -240,7 +242,7 @@ function Dashboard({ api, linkingEnabled }: { api: AccountApi; linkingEnabled: b
     <section className="studio-section" aria-labelledby="studio-featured">
       <div className="studio-section-heading"><h2 id="studio-featured">Выберите идею</h2>
         <a className="studio-inline" href={catalogUrl}>Все услуги <span aria-hidden="true">→</span></a></div>
-      <ServiceGrid items={featured} />
+      {imageCommerce ? <Commerce api={api} navigate={() => () => {}} /> : <ServiceGrid items={featured} />}
     </section>
     <DataQuery load={api.overview}>{overview => <div className="studio-overview-grid">
       <section className="studio-section" aria-labelledby="studio-recent">
@@ -302,8 +304,8 @@ function Settings({ api, linkingEnabled, busy, signOut }: {
   </div>;
 }
 
-export function OwnerStudio({ api, path, admin, linkingEnabled, busy, error, signOut }: {
-  api: AccountApi; path: string; admin: boolean; linkingEnabled: boolean; busy: boolean; error: string; signOut: (all: boolean) => void;
+export function OwnerStudio({ api, path, admin, linkingEnabled, imageCommerce = false, busy, error, signOut }: {
+  api: AccountApi; path: string; admin: boolean; linkingEnabled: boolean; imageCommerce?: boolean; busy: boolean; error: string; signOut: (all: boolean) => void;
 }) {
   const page = pageFor(path);
   const [menu, setMenu] = useState(false);
@@ -340,12 +342,12 @@ export function OwnerStudio({ api, path, admin, linkingEnabled, busy, error, sig
     <main className="studio-main" id="studio-main" tabIndex={-1}>
       {error && <p className="studio-error" role="alert">{error}</p>}
       {page !== "home" && <div className="studio-page-heading"><h1>{title}</h1>
-        {page === "services" && <p>Посмотрите примеры и тарифы. Заказы сейчас оформляются в MAX.</p>}
+        {page === "services" && !imageCommerce && <p>Посмотрите примеры и тарифы. Заказы сейчас оформляются в MAX.</p>}
         {page === "balance" && <p>{linkingEnabled ? "Генерации открыток и карт желаний" : "Права, доступные в кабинете Web. Общий баланс с MAX пока закрыт."}</p>}
       </div>}
-      {page === "home" ? <Dashboard api={api} linkingEnabled={linkingEnabled} />
-        : page === "services" ? <ServiceGrid items={products} />
-        : page === "orders" ? <OrdersPanel api={api} readOnly empty={<StudioEmpty icon="orders" title="Заказов в Web пока нет">
+      {page === "home" ? <Dashboard api={api} linkingEnabled={linkingEnabled} imageCommerce={imageCommerce} />
+        : page === "services" ? (imageCommerce ? <Commerce api={api} navigate={() => () => {}} /> : <ServiceGrid items={products} />)
+        : page === "orders" ? <OrdersPanel api={api} readOnly={!imageCommerce} working={imageCommerce} empty={<StudioEmpty icon="orders" title="Заказов в Web пока нет">
             Здесь будут появляться статусы ваших заказов на сайте.
           </StudioEmpty>} />
         : page === "works" ? <WorksPanel api={api} showNotice={false}
@@ -359,6 +361,7 @@ export function OwnerStudio({ api, path, admin, linkingEnabled, busy, error, sig
                 Активные пакеты MAX можно посмотреть в боте.
               </StudioEmpty>}</DataQuery>
         : page === "settings" ? <Settings api={api} linkingEnabled={linkingEnabled} busy={busy} signOut={signOut} />
+        : admin && imageCommerce ? <AdminReport api={api} />
         : admin ? <DataQuery load={api.ownerSummary}>{summary => <section className="studio-admin-grid" aria-label="Сводка Web">
             {([["Учётные записи Web", summary.accounts], ["Заказы Web", summary.orders], ["Работы Web", summary.works]] as const).map(([label, total]) =>
               <div className="studio-admin-card" key={label}><h2>{label}</h2><strong>{total}</strong></div>)}

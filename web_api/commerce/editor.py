@@ -82,6 +82,8 @@ async def editor_row(db, owner, identifier):
 class Editor:
     def __init__(self, commerce, directory, *, private_media=None):
         self.store = commerce.store
+        self.commerce = commerce
+        self.image_routes = getattr(commerce, 'image_routes', None)
         self.finance = commerce.finance
         self.postcards = commerce.postcards
         self.privacy = commerce.consent
@@ -140,7 +142,16 @@ class Editor:
             'error': job['error'] if job else None,
         }
 
+    def allows_route(self, product, theme):
+        route = 'vision_board' if product == 'vision_board' else ('builder' if theme == 'builder' else 'postcard')
+        return self.image_routes is None or route in self.image_routes
+
+    def require_route(self, product, theme):
+        if not self.allows_route(product, theme):
+            raise APIError(404, 'not_found')
+
     async def create(self, owner, command, theme, product='postcard', design=None):
+        self.require_route(product, theme)
         photo_kinds = ()
         themes = VISION if product == 'vision_board' else (
             {'winter': THEMES['winter']} if self.private_media else THEMES)
@@ -207,6 +218,7 @@ class Editor:
 
     async def editable(self, db, owner, identifier):
         row = await self.with_payment(db, await editor_row(db, owner, identifier))
+        self.require_route(row['product'], row['theme'])
         self.active(row)
         if await one(db, 'SELECT 1 FROM web_postcard_jobs WHERE draft_id=?', (identifier,)):
             raise APIError(409, 'draft_locked')
@@ -218,6 +230,7 @@ class Editor:
         if not row:
             raise APIError(404, 'not_found')
         row = self.with_payment_local(db, dict(row))
+        self.require_route(row['product'], row['theme'])
         self.active(row)
         if db.execute('SELECT 1 FROM web_postcard_jobs WHERE draft_id=?', (identifier,)).fetchone():
             raise APIError(409, 'draft_locked')

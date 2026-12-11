@@ -54,9 +54,8 @@ class LocalPayformReply:
         return Session()
 
 
-@pytest.mark.parametrize(('broker', 'split_rights'), [(False, False), (True, False), (True, True)])
-async def test_production_shape_uses_common_form_signature_receipt_and_distinct_grants(
-        tmp_path, monkeypatch, broker, split_rights):
+async def live_payform(tmp_path, monkeypatch, *, split_rights, web_db=None, clock=None):
+    existing_web = web_db is not None
     cfg = SimpleNamespace(prodamus_domain='fixture.payform.ru', prodamus_secret_key='synthetic-form-key',
                           prodamus_return_url='https://max.ru/example_bot',
                           prodamus_webhook_url='https://app.wish-bot.ru/prodamus/webhook', bot_link='https://max.ru/example_bot')
@@ -67,13 +66,13 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     subprocess.run(['/usr/bin/openssl','genpkey','-algorithm','ED25519','-out',str(private)], check=True)
     subprocess.run(['/usr/bin/openssl','pkey','-in',str(private),'-pubout','-out',str(public)], check=True)
     private.chmod(0o600)
-    max_db, web_db = tmp_path / 'bot.sqlite3', tmp_path / 'accounts.sqlite3'
+    max_db, web_db = tmp_path / 'bot.sqlite3', web_db or tmp_path / 'accounts.sqlite3'
     for path in (max_db, web_db):
-        path.touch(mode=0o600)
+        if not path.exists():
+            path.touch(mode=0o600)
     await database.init_db(database_path=max_db)
     await migrate(web_db)
-    owner = (await AccountRepository(web_db).create_account()).id
-    assert owner
+    owner = None if existing_web else (await AccountRepository(web_db).create_account()).id
     profile = SplitPayment(public, public_pin(public), 10001, Endpoint(tmp_path/'signer',10001),
                            Writer(max_db, Endpoint(tmp_path/'max',10002)), Writer(web_db, Endpoint(tmp_path/'web',10003)))
     # This unit test exercises actual Ed25519 permits in-process. OS identity isolation
@@ -81,7 +80,9 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     monkeypatch.setattr(SplitPayment, 'verify_target', lambda self, audience: None)
     root = tmp_path / 'registry'
     root.mkdir(mode=0o700)
-    scope = LiveSettlement(root, payments, witness, profile, issue_enabled=True,
+    from time import time
+
+    scope = LiveSettlement(root, payments, witness, profile, issue_enabled=True, clock=clock or time,
                            transport=ProdamusPayform(payments, session=payform.session))
     identifier = scope.registry.provision()
     await scope.web.store.install()
@@ -91,13 +92,14 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
             await db.execute('INSERT INTO live_payment_scope VALUES (?)', (identifier,))
             await install_target_guard(db, identifier, audience, public, profile.public_pin)
             await db.commit()
+    authority = None
     if split_rights:
         from entitlements.image_authority import ImageAuthority
         from entitlements.image_cutover import Cutover, migrate_image_rights
 
         path = tmp_path / 'independent-image-register.sqlite3'
         path.touch(mode=0o600)
-        authority = ImageAuthority(path)
+        authority = ImageAuthority(path, clock=scope.clock)
         await authority.install()
         await migrate_image_rights(authority, Cutover(max_db, web_db, scope.form.merchant_id, 'linux-rehearsal'))
         scope.image_authority = authority
@@ -113,6 +115,17 @@ async def test_production_shape_uses_common_form_signature_receipt_and_distinct_
     monkeypatch.setattr(SplitPayment, 'sign', sign)
     monkeypatch.setattr(SplitPayment, 'apply', apply)
 
+    return SimpleNamespace(scope=scope, cfg=cfg, payform=payform, profile=profile, owner=owner, authority=authority,
+                           max_db=max_db, web_db=web_db, witness=witness, root=root, payments=payments)
+
+
+@pytest.mark.parametrize(('broker', 'split_rights'), [(False, False), (True, False), (True, True)])
+async def test_production_shape_uses_common_form_signature_receipt_and_distinct_grants(
+        tmp_path, monkeypatch, broker, split_rights):
+    fixture = await live_payform(tmp_path, monkeypatch, split_rights=split_rights)
+    scope, cfg, payform, profile, owner, authority, max_db, web_db, witness, root, payments = (
+        fixture.scope, fixture.cfg, fixture.payform, fixture.profile, fixture.owner, fixture.authority,
+        fixture.max_db, fixture.web_db, fixture.witness, fixture.root, fixture.payments)
     cmd = str(uuid4())
     if broker:
         dispatch = link_action(scope, issue_enabled=True)

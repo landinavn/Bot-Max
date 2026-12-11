@@ -87,12 +87,14 @@ function cardDesign(form: HTMLFormElement) {
   return { ...Object.fromEntries(values), people: Number(values.get("people")), photos };
 }
 
-export function PostcardEditor({ api, navigate, initialDraft, initialProduct, working = false }: {
-  api: AccountApi; navigate: Navigate; initialDraft?: string; initialProduct?: Product; working?: boolean;
+export function PostcardEditor({ api, navigate, initialDraft, initialProduct, working = false, imageRoutes }: {
+  api: AccountApi; navigate: Navigate; initialDraft?: string; initialProduct?: Product; working?: boolean; imageRoutes?: string[];
 }) {
   const [data, setData] = useState<Options>();
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [product, setProduct] = useState<Product>(initialProduct ?? "postcard");
+  const postcardEnabled = !imageRoutes || imageRoutes.some(route => route === "postcard" || route === "builder");
+  const visionEnabled = !imageRoutes || imageRoutes.includes("vision_board");
+  const [product, setProduct] = useState<Product>(initialProduct ?? (postcardEnabled ? "postcard" : "vision_board"));
   const requestedDraft = useRef(initialDraft);
   const [theme, setTheme] = useState("winter");
   const title = product === "vision_board" ? "Карта желаний" : working ? "Открытки" : "Новогодняя открытка";
@@ -152,8 +154,8 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
         command.current = crypto.randomUUID();
         setProduct(event.target.value as Product);
       }}>
-        <option value="postcard">{working ? "Открытки" : "Новогодняя открытка"}</option>
-        <option value="vision_board">Карта желаний</option>
+        {(postcardEnabled || product === "postcard") && <option value="postcard">{working ? "Открытки" : "Новогодняя открытка"}</option>}
+        {(visionEnabled || product === "vision_board") && <option value="vision_board">Карта желаний</option>}
       </select>
     </label>
     {data && <p>Доступные генерации: <strong>{data.available}</strong></p>}
@@ -170,7 +172,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
             setDraft(null); setError(""); command.current = crypto.randomUUID();
           }}>Новый черновик</button>}
       </div>
-      {!draft ? <form className="account-form" onChange={() => { command.current = crypto.randomUUID(); }} onSubmit={event => {
+      {!draft ? (!Object.keys(data.themes).length ? <Notice>Создание новых работ в этом разделе приостановлено.</Notice> : <form className="account-form" onChange={() => { command.current = crypto.randomUUID(); }} onSubmit={event => {
         event.preventDefault();
         const design = theme === "builder" ? cardDesign(event.currentTarget) : undefined;
         if (!busy) void run("Создаём черновик…", async () => {
@@ -184,7 +186,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
         </label>
         {theme === "builder" && data.builder && <BuilderFields builder={data.builder} busy={!!busy} />}
         <button className="button" disabled={!!busy}>Создать черновик</button>
-      </form> : <>
+      </form>) : <>
         <div><Status>{draft.product === "vision_board" && draft.state === "ready" ? "Карта желаний готова" : states[draft.state]}</Status></div>
         <p>{draft.title ?? data.themes[draft.theme]}</p>
         {draft.error && <p role="alert" className="account-error">{message(new ApiError(draft.error))}</p>}
@@ -196,7 +198,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
         {draft.state === "ready" && draft.work_id && <>
           <DataQuery load={loadWork}>{work => <WorkList api={api} works={[work]} />}</DataQuery>
           <a className="text-link" href="/account/works" onClick={navigate("/account/works")}>Открыть «Мои работы»</a>
-          {draft.product === "postcard" && <a className="text-link"
+          {!imageRoutes && draft.product === "postcard" && <a className="text-link"
             href={(working ? "/account?" : "/account?test=postcard&") + "service=musical_upsell&work=" + encodeURIComponent(draft.work_id)}>
             Добавить персональную песню
           </a>}

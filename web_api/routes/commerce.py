@@ -42,6 +42,8 @@ class Catalogue(StrictSchema):
     generation_enabled: bool
     editor_enabled: bool
     can_report: bool = False
+    image_routes: list[str] | None = None
+    other_services: bool = True
 
 
 class CheckoutRequest(StrictSchema):
@@ -139,12 +141,17 @@ def draft_view(row):
 async def packages(request: Request):
     authenticated = await owner(request)
     backend = request.app.state.commerce
+    routes = getattr(backend, 'image_routes', None)
+    generation_enabled = (backend.worker_available if routes is not None else
+                          request.app.state.settings.web_postcard_generation_enabled or request.app.state.settings.working_commerce)
     return {'items': [asdict(item) for item in image_offers(int(backend.payment.web.clock())).values()],
             'terms_accepted': await backend.consent.terms(authenticated),
-            'sales_open': backend.payment.web.issue_enabled,
+            'sales_open': backend.payment.web.issue_enabled and (routes is None or backend.wallet_ready and backend.worker_available),
             'mode': 'working' if request.app.state.settings.working_commerce else 'TEST',
             'can_report': authenticated in request.app.state.settings.admin_accounts,
-            'generation_enabled': request.app.state.settings.web_postcard_generation_enabled or request.app.state.settings.working_commerce,
+            'generation_enabled': generation_enabled,
+            'image_routes': sorted(routes) if routes is not None else None,
+            'other_services': routes is None,
             'editor_enabled': request.app.state.settings.web_postcard_upload_enabled}
 
 
@@ -154,6 +161,8 @@ async def checkout(request: Request, body: CheckoutRequest):
     backend = request.app.state.commerce
     if not await backend.consent.terms(authenticated):
         raise APIError(409, 'terms_required')
+    if request.app.state.settings.working_commerce:
+        await backend.require_sale_wallet()
     row = await backend.payment.create(authenticated, body.package, body.idempotency_key)
     return await checkout_view(row, backend.payment)
 

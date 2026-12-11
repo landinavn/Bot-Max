@@ -21,15 +21,14 @@ def _uuid(value):
     return isinstance(value, str) and str(UUID(value)) == value
 
 
-def link_action(scope, *, issue_enabled, report_accounts=()):
+def link_action(scope, *, issue_enabled, report_accounts=(), image_packages_only=False):
     if (type(scope) is not LiveSettlement or type(issue_enabled) is not bool
             or len(report_accounts) > 20 or any(not _uuid(owner) for owner in report_accounts)):
         raise ValueError('Expected the witnessed live payment authority')
 
     async def create(data):
         if data.get('action') == 'report':
-            from web_api.routes.admin import period, snapshot
-            from web_api.security import APIError
+            from .commerce_report import CommerceReportError, period, snapshot
 
             if (set(data) != {'action', 'owner', 'start', 'end'} or not _uuid(data['owner'])
                     or data['owner'] not in report_accounts
@@ -38,7 +37,7 @@ def link_action(scope, *, issue_enabled, report_accounts=()):
                 raise ValueError('Commercial report access denied')
             try:
                 return await snapshot(scope, *period(scope, data['start'], data['end']))
-            except APIError as error:
+            except CommerceReportError as error:
                 raise ValueError('Commercial report is unavailable') from error
         read_status = data.get('action') == 'status'
         fields = {'owner', 'order_num', 'action'} if read_status else {'owner', 'order_num'}
@@ -55,6 +54,12 @@ def link_action(scope, *, issue_enabled, report_accounts=()):
                 raise ValueError('No saved order for this Web owner')
             return await scope.registry.order_state(order_num)
         intent = await scope.web.store.issued_intent(order_num, paid_at=now)
+        if image_packages_only:
+            from entitlements.image_ipc import eligible_web_owner
+
+            if (not intent or intent.order.product != 'postcards'
+                    or not await eligible_web_owner(scope.checkout_path, owner)):
+                raise ValueError('Only unrestricted Web image purchases can submit new invoices')
         if not intent or not view or view.intent != intent:
             raise ValueError('No valid stored attempt for this Web owner')
 
@@ -77,6 +82,8 @@ def link_action(scope, *, issue_enabled, report_accounts=()):
             return link
         fresh = await scope.web.store.issued_intent(order_num, paid_at=int(scope.clock()))
         if fresh != intent or int(scope.clock()) >= intent.deadline:
+            return None
+        if image_packages_only and not await eligible_web_owner(scope.checkout_path, owner):
             return None
         try:
             link = await scope.web.send_claimed_link(intent)

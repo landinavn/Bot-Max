@@ -118,7 +118,8 @@ async def run(args):
         for channel, path in sockets:
             endpoint = socket_endpoint(path, profile.writer(channel).endpoint.uid)
             action = wallet_action(authority, config.web_database, channel, max_path=config.max_database,
-                                   read_only=channel == 'web' and args.web_read_only)
+                                   read_only=channel == 'web' and args.web_read_only,
+                                   images_only=channel == 'web' and getattr(args, 'web_images_only', False))
             server = await listen(endpoint.path, endpoint.uid, action)
             stack.callback(endpoint.path.unlink, missing_ok=True)
             await stack.enter_async_context(server)
@@ -157,7 +158,9 @@ def main():
         else:
             command.add_argument('--max-socket', type=Path, required=True)
             command.add_argument('--web-socket', type=Path, required=True)
-            command.add_argument('--web-read-only', action='store_true')
+            modes = command.add_mutually_exclusive_group()
+            modes.add_argument('--web-read-only', action='store_true')
+            modes.add_argument('--web-images-only', action='store_true')
     command = sub.add_parser('hold-refund')
     command.add_argument('channel', choices=('max', 'web'))
     command.add_argument('order')

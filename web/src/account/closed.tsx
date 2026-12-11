@@ -25,7 +25,7 @@ function Cabinet() {
   const [imageBalance, setImageBalance] = useState<number | null>();
   const [working, setWorking] = useState(false);
   const [operator, setOperator] = useState(false);
-  const [ownerMode, setOwnerMode] = useState<{ admin: boolean; max_linking?: boolean } | null>();
+  const [ownerMode, setOwnerMode] = useState<{ admin: boolean; max_linking?: boolean; image_commerce?: boolean } | null>();
   const [roleError, setRoleError] = useState("");
   const [roleAttempt, setRoleAttempt] = useState(0);
   const noticeDialog = useRef<HTMLDialogElement>(null);
@@ -140,7 +140,7 @@ function Cabinet() {
   }
 
   if (ownerMode && session) return <OwnerStudio api={api} path={accountMode} admin={ownerMode.admin}
-    linkingEnabled={ownerMode.max_linking === true} busy={busy} error={error}
+    linkingEnabled={ownerMode.max_linking === true} imageCommerce={ownerMode.image_commerce === true} busy={busy} error={error}
     signOut={all => void perform(() => signOut(all))} />;
 
   if (booting || (session && ownerMode === undefined)) return <StudioLoginFrame>
@@ -154,7 +154,7 @@ function Cabinet() {
   if (!session) return <StudioLoginFrame>
     <h1 id="studio-login-title">{challenge ? "Введите код" : "Вход в кабинет"}</h1>
     <p>{challenge ? "Если адрес разрешён, код для входа придёт на " + email.trim() + "." :
-      "Войдите по адресу электронной почты, подтверждённому владельцем сайта."}</p>
+      "Укажите электронную почту, чтобы получить код для входа."}</p>
     {error && <p className="studio-error" role="alert">{error}</p>}
     <form className="studio-auth-form" onSubmit={event => {
       event.preventDefault();

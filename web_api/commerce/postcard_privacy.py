@@ -25,8 +25,9 @@ POLICY = ApprovedPolicy(PRODUCT, (
 
 
 class PostcardPrivacy:
-    def __init__(self, backend, key):
+    def __init__(self, backend, key, *, terms_sha256=None):
         self.backend = backend
+        self.terms_sha256 = terms_sha256
         self.service = backend.service
         self.mapper = ScopeMapper(key)
         from web_api.privacy_backend import WorkingWebPrivacy
@@ -88,8 +89,17 @@ class PostcardPrivacy:
                                 actor.subject.identifier, scope.order_id, scope.material_id,
                                 row['theme'], *material, lane)
 
+    def _active_terms(self):
+        if self.terms_sha256 is None:
+            return True
+        document = self.service.current_document(Permission.TERMS)
+        return bool(document and document.reference.sha256 == self.terms_sha256)
+
+    async def active_terms(self):
+        return await self.backend.run(self._active_terms)
+
     async def terms(self, owner):
-        return await self.backend.run(lambda: self.service.has_permission(
+        return await self.backend.run(lambda: self._active_terms() and self.service.has_permission(
             Actor.from_web(owner), Permission.TERMS, Scope()))
 
     def permissions(self, row):

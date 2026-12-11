@@ -194,7 +194,8 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
     app.state.settings=settings
     app.state.owner_cabinet = owner_cabinet
     app.state.auth=AuthService(settings.database,auth_settings,sender,clock=clock,timeout=settings.database_timeout,
-                               approved_emails=owner_cabinet.approved if owner_cabinet is not None else None)
+                               approved_emails=owner_cabinet.approved if owner_cabinet is not None else
+                               commerce_backend.approved_emails if settings.working_commerce else None)
     app.state.linking=None
     app.state.image_wallet = None
     if settings.environment == 'production':
@@ -215,6 +216,8 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
         if owner_cabinet is not None:
             verifier = registration_lookup(owner_cabinet.wallet.endpoint, cohort=owner_cabinet.wallet.cohort)
+        elif settings.working_commerce and commerce_backend.image_routes is not None:
+            verifier = registration_lookup(commerce_backend.finance.endpoint, cohort=commerce_backend.finance.cohort)
         else:
             verifier = configured_lookup() if settings.environment == 'production' else None
         async def current_linking_terms():
@@ -295,6 +298,10 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
 
         account_data_backend = owner_cabinet.data
         app.include_router(owner_routes.router)
+    elif settings.working_commerce and commerce_backend.cabinet is not None:
+        from .routes import owner_cabinet as owner_routes
+
+        app.include_router(owner_routes.router)
     if account_data_backend is not None:
         from .routes import account_data
 
@@ -309,10 +316,10 @@ def create_app(settings: APISettings | None=None, *, sender=None, auth_settings=
             from .routes import service_orders
 
             app.include_router(service_orders.router)
-            if settings.admin_accounts:
-                from .routes import admin
+        if settings.admin_accounts:
+            from .routes import admin
 
-                app.include_router(admin.router)
+            app.include_router(admin.router)
         if commerce_backend.fulfillment is not None:
             from .routes import fulfillment
 

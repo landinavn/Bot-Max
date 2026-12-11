@@ -1,0 +1,34 @@
+[Unit]
+Description=Restricted Prodamus Web image package links and commercial reports
+Requires=botmax-wallet-controller.service botmax-web-owner.service
+After=botmax-wallet-controller.service botmax-web-owner.service
+
+[Service]
+Type=exec
+User=993
+Group=botmax-wallet-auth
+SupplementaryGroups=botmax-wallet-max-db botmax-wallet-web-db botmax-wallet-max-rpc botmax-wallet-web-rpc
+WorkingDirectory=/opt/botmax-linked-20261210/app-subject
+EnvironmentFile=/etc/botmax-linked/roles.env
+EnvironmentFile=/etc/botmax-linked/web-payform.env
+ExecStartPre=/opt/botmax-linked-20261210/venv/bin/python -B /opt/botmax-linked-20261210/app-subject/ops/linked-wallet/prepare-sockets.py /run/botmax-linked/web-payform/payform.sock
+ExecStart=/opt/botmax-linked-20261210/venv/bin/python -B -m payment_receipts.live_runtime links /etc/botmax-linked/profile.json /etc/botmax-linked/form.json --root /var/lib/botmax-wallet-payments/receipts --witness /var/lib/botmax-wallet-witness/witness --image-register /var/lib/botmax-wallet-rights/image.sqlite3 --image-cohort ${BOTMAX_WALLET_COHORT} --link-socket /run/botmax-linked/web-payform/payform.sock --image-packages-only
+UMask=0077
+RuntimeDirectory=botmax-web-payform-tmp
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/run/botmax-web-payform-tmp
+ReadWritePaths=/var/lib/botmax-wallet-payments /var/lib/botmax-wallet-witness /run/botmax-linked/web-payform
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryHigh=95M
+MemoryMax=120M
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

@@ -144,13 +144,14 @@ async def options(request: Request, product: ImageProduct = 'postcard'):
     row = await editor.postcards.latest(authenticated, editor=True, product=product)
     themes = VISION if product == 'vision_board' else ({'winter': THEMES['winter']} if editor.private_media else THEMES)
     builder = None
-    if editor.store.working and product == 'postcard':
+    if editor.store.working and product == 'postcard' and editor.allows_route(product, 'builder'):
         from web_api.commerce.max_images import builder_catalog
 
         catalog = builder_catalog()
         builder = {key: catalog[key] for key in ('events', 'styles', 'subjects', 'max_people', 'max_photos')}
         builder['templates'] = {event: list(templates) for event, templates in catalog['templates'].items()}
         themes = {'builder': 'Конструктор открыток', **themes}
+    themes = {key: value for key, value in themes.items() if editor.allows_route(product, key)}
     return {'themes': themes, 'latest': await editor.status(row) if row else None, 'wish_limit': 200 if editor.private_media else 300,
             'available': await editor.finance.get_available(authenticated, 'image_credit', product), 'builder': builder}
 
@@ -314,11 +315,12 @@ async def review(request: Request, identifier: UUIDText):
     payment = backend.payment
     checkout = await checkout_view(await payment.read(authenticated, linked['order_num'][4:]), payment) if linked else None
     accepted = await backend.consent.terms(authenticated)
+    enabled = editor.allows_route(row['product'], row['theme'])
     return {'draft': await editor.status(row), 'available': available, 'after_generation': available-1 if available else None,
-            'trial_available': not available and await eligible_for_trial(
+            'trial_available': enabled and not available and await eligible_for_trial(
                 editor.store, authenticated, shared=editor.finance is not backend.data.ledger,
                 authority=backend.data.image_wallet),
-            'sales_open': payment.web.issue_enabled, 'terms_accepted': accepted, 'offers': [asdict(item) for item in image_offers(int(payment.web.clock())).values()], 'checkout': checkout}
+            'sales_open': enabled and payment.web.issue_enabled, 'terms_accepted': accepted, 'offers': [asdict(item) for item in image_offers(int(payment.web.clock())).values()], 'checkout': checkout}
 
 
 @router.post('/{identifier}/checkout', response_model=CheckoutView)
@@ -334,12 +336,15 @@ async def _draft_checkout(request, identifier, body):
     editor = worker(request).editor
     row = await editor.read(authenticated, identifier)
     editor.active(row)
+    editor.require_route(row['product'], row['theme'])
     if not complete(row):
         raise APIError(409, 'draft_incomplete')
     await editor.require_all(row)
     backend = request.app.state.commerce
     if not await backend.consent.terms(authenticated):
         raise APIError(409, 'terms_required')
+    if request.app.state.settings.working_commerce:
+        await backend.require_sale_wallet()
     current = await backend.payment.create(authenticated, body.package, body.idempotency_key, draft=identifier)
     return await checkout_view(current, backend.payment)
 

@@ -128,7 +128,11 @@ async def run(args):
                     or path in {profile.signer.path, profile.max.endpoint.path, profile.web.endpoint.path}):
                 raise ValueError('Use a distinct absolute Web link socket')
             report_accounts = tuple(filter(None, os.getenv('WEB_COMMERCE_REPORT_ACCOUNTS', '').split(',')))
-            action = link_action(scope, issue_enabled=args.issue_links, report_accounts=report_accounts)
+            issue = os.getenv('WEB_PAYFORM_ISSUE_LINKS', 'false')
+            if issue not in ('true', 'false'):
+                raise ValueError('Invalid Web Payform issue switch')
+            action = link_action(scope, issue_enabled=args.issue_links or issue == 'true', report_accounts=report_accounts,
+                                 image_packages_only=args.image_packages_only)
         else:
             if not args.private_key:
                 raise ValueError('Signer requires its private Ed25519 key')
@@ -163,9 +167,10 @@ def main():
     parser.add_argument('--image-register', type=Path)
     parser.add_argument('--image-cohort')
     parser.add_argument('--issue-links', action='store_true')
+    parser.add_argument('--image-packages-only', action='store_true')
     parser.add_argument('--port', type=int, default=4287)
     args = parser.parse_args()
-    if args.issue_links and args.role != 'links':
+    if (args.issue_links or args.image_packages_only) and args.role != 'links':
         parser.error('Only the link broker can enable link issuance')
     if not 1024 <= args.port <= 65535:
         parser.error('A nonprivileged loopback port is required')

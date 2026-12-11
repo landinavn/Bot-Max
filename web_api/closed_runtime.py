@@ -34,7 +34,6 @@ def closed_app():
     sender = ClosedSender(approved, mail)
     if not settings.working_commerce:
         return create_app(settings, sender=sender)
-    from account_linking.ipc import configured_image_wallet
     from privacy.repository import WorkingPrivacyRepository
     from .commerce.working import WorkingCommerce, WorkingProfile
     from .privacy_backend import WorkingWebPrivacy
@@ -42,7 +41,31 @@ def closed_app():
     if not approved:
         raise ValueError('Closed commerce requires an approved account email list')
     privacy = WorkingWebPrivacy(WorkingPrivacyRepository(settings.web_privacy_registry))
-    commerce = WorkingCommerce(settings, privacy, configured_image_wallet(), WorkingProfile.from_env(),
-                               approved_emails=approved)
+    profile = WorkingProfile.from_env()
+    if profile.public_registration and not mail:
+        raise ValueError('Public signup requires an approved SMTP transport')
+    from account_linking.ipc import configured_image_wallet
+
+    finance = configured_image_wallet(cohort=os.getenv('WEB_IMAGE_AUTHORITY_COHORT') if profile.image_routes is not None else None)
+    if profile.image_routes is not None and (finance is None or finance.cohort is None):
+        raise ValueError('Web images require the pinned common wallet cohort')
+    commerce = WorkingCommerce(settings, privacy, finance, profile, approved_emails=approved)
+    if profile.image_routes is not None:
+        from dataclasses import replace
+        from pathlib import Path
+        from .owner_cabinet import OwnerCabinet, _addresses
+
+        cabinet_settings = replace(settings, working_commerce=False, web_commerce_enabled=False,
+            web_account_data_enabled=False, web_postcard_upload_enabled=False, web_postcard_ai_enabled=False,
+            web_postcard_private_media_enabled=False, web_prodamus_enabled=False, payment_receipt_enforcement=False,
+            max_linking_enabled=False, admin_accounts=(), article_database=None, article_editors=(),
+            public_stats_database=None, public_stats_readers=(), fulfillment_operators=())
+        commerce.cabinet = OwnerCabinet(cabinet_settings, Path(os.environ['BOTMAX_OWNER_DATA_ROOT']),
+            approved, _addresses('BOTMAX_CLOSED_ADMIN_EMAILS'),
+            account_reader_gid=int(os.environ['BOTMAX_OWNER_ACCOUNT_READER_GID']))
+        if commerce.cabinet.shared_accounts_gid is None:
+            raise ValueError('Web images require the prepared shared read-only accounts layout')
+        if profile.public_registration:
+            sender = mail
     return create_app(settings, sender=sender, privacy_backend=privacy, account_data_backend=commerce.data,
                       commerce_backend=commerce, editor_backend=commerce.worker)

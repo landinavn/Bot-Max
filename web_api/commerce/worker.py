@@ -30,6 +30,9 @@ class PostcardWorker:
     async def submit(self, owner, identifier):
         editor = self.editor
         row = await editor.read(owner, identifier)
+        editor.require_route(row['product'], row['theme'])
+        if editor.image_routes is not None and not editor.commerce.worker_available:
+            raise APIError(503, 'generation_unavailable')
         # An exact repeated command is observational. Recovery uses the durable job.
         async with connect(editor.store.path, 3, readonly=True) as db:
             previous = await one(db, 'SELECT error FROM web_postcard_jobs WHERE draft_id=? AND owner=?',
@@ -137,6 +140,11 @@ class PostcardWorker:
         async def allowed():
             fresh = await editor.read(owner, identifier)
             try:
+                if editor.image_routes is not None and (
+                        not editor.allows_route(fresh['product'], fresh['theme'])
+                        or not await editor.commerce.allows_account(owner)
+                        or not await editor.privacy.active_terms()):
+                    return False
                 if fresh['cancelled'] or editor.expired(fresh) or not sources:
                     return False
                 rows = card_materials.source_rows(fresh)

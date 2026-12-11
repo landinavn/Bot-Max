@@ -47,11 +47,44 @@ async def sync_identity(authority, web_path, channel, owner):
                              'confirmed-operation:' + row['operation_id'])
 
 
-def wallet_action(authority, web_path, channel, *, max_path=None, read_only=False):
+async def eligible_web_owner(path, owner):
+    async with connect(path, 5, readonly=True) as db:
+        return bool(await one(db, """SELECT 1 FROM account_identities i
+            WHERE i.account_id=? AND i.provider='email' AND i.verified_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM account_link_restrictions r WHERE r.account_id=i.account_id)""", (owner,)))
+
+
+async def check_image_call(authority, path, owner, op, args):
+    import re
+
+    if op in ('reserve', 'trial') or op == 'move' and args.get('target') == 'submitting':
+        if not await eligible_web_owner(path, owner):
+            raise InvalidOperation('Web account is unavailable for new image operations')
+    if op == 'reserve':
+        generation = args.get('generation')
+        pattern = r'web-postcard:([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):generation'
+        match = re.fullmatch(pattern, generation) if isinstance(generation, str) else None
+        if not match:
+            raise InvalidOperation('Expected a Web image editor reservation')
+        async with connect(path, 5, readonly=True) as db:
+            draft = await one(db, """SELECT p.product FROM web_postcards p JOIN web_postcard_jobs j
+                ON j.draft_id=p.id AND j.owner=p.owner WHERE p.owner=? AND p.id=?
+                AND p.editor=1 AND p.cancelled=0 AND j.state='running'""", (owner, match[1]))
+        if not draft or draft['product'] != args.get('product'):
+            raise InvalidOperation('Expected a running Web image draft')
+    if op == 'move':
+        reservation = await authority.find('web', owner, identifier=args.get('identifier'))
+        if not reservation or not reservation.generation_ref.startswith('web-postcard:'):
+            raise InvalidOperation('Expected a Web image editor reservation')
+
+
+def wallet_action(authority, web_path, channel, *, max_path=None, read_only=False, images_only=False):
     async def handle(params):
         if not isinstance(params, dict) or set(params) != {'owner', 'op', 'args'} or not isinstance(params['args'], dict):
             raise InvalidOperation('Invalid image wallet request')
         op, owner, args = params['op'], params['owner'], params['args']
+        if channel == 'web' and op == 'image_profile' and owner is None and not args:
+            return images_only and not read_only
         if read_only and op not in ('provisioned', 'registered_max', 'available'):
             raise InvalidOperation('This wallet endpoint only allows balance reads')
         if op == 'provisioned' and owner is None and set(args) == {'cohort'}:
@@ -73,6 +106,8 @@ def wallet_action(authority, web_path, channel, *, max_path=None, read_only=Fals
             member(channel, owner)
         except InvalidIdentity as error:
             raise InvalidOperation('Invalid image owner') from error
+        if channel == 'web' and images_only:
+            await check_image_call(authority, web_path, owner, op, args)
         await sync_identity(authority, web_path, channel, owner)
         if op == 'available' and set(args) == {'product'}:
             return await authority.available(channel, owner, **args)

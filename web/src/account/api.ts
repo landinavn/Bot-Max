@@ -296,7 +296,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
     validateSession: () => get<Account>("/me"),
     logout: () => post<{ status: "ok" }>("/auth/logout", {}),
     logoutAll: () => post<{ status: "ok" }>("/auth/logout-all", {}),
-    ownerMode: () => get<{ admin: boolean; max_linking?: boolean }>("/account/owner-mode"),
+    ownerMode: () => get<{ admin: boolean; max_linking?: boolean; image_commerce?: boolean }>("/account/owner-mode"),
     ownerSummary: () => get<{ accounts: number; orders: number; works: number }>("/admin/owner-cabinet"),
     accessPrivacy: () => request<{ version: string; text: string }>(prefix + "/auth/privacy-notice", undefined, false),
     identities: () => get<{ identities: Identity[] }>("/account/identities"),

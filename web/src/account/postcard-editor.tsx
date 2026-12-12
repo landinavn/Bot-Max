@@ -25,6 +25,7 @@ const labels: Partial<Record<Permission, string>> = {
 };
 
 const photoErrors: Record<string, string> = {
+  dispatch_not_started: "Запрос не был отправлен. Создайте новую открытку, чтобы продолжить.",
   unsupported_image: "Выберите JPEG, PNG или WebP.",
   invalid_image: "Файл повреждён или загружен не полностью.",
   image_type_mismatch: "Содержимое файла не соответствует выбранному формату.",
@@ -106,7 +107,6 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
   const command = useRef(crypto.randomUUID());
   const load = useCallback(async (initial: boolean) => {
     const current = await api.commerceGet<Options>(path + "?product=" + product);
-    setData(current);
     if (initial) {
       const resume = requestedDraft.current;
       if (resume) {
@@ -115,11 +115,12 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
         setDraft(original);
         requestedDraft.current = undefined;
       } else {
-        setDraft(current.latest);
+        setDraft(working && product === "postcard" ? null : current.latest);
       }
       setTheme(Object.keys(current.themes)[0]);
     }
-  }, [api, product]);
+    setData(current);
+  }, [api, product, working]);
   useEffect(() => { void load(true).catch(error => setError(message(error))); }, [load]);
 
   const ownerPath = draft ? path + "/" + draft.id : "";
@@ -149,6 +150,10 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
 
   if (working && product === "postcard" && data?.builder && (!draft || draft.theme === "builder")) {
     return <>
+      {!draft && data.latest?.state === "draft" && !data.latest.locked &&
+        <button className="text-link" onClick={() => {
+          setDraft(data.latest); setWizardKey(value => value + 1);
+        }}>Продолжить черновик</button>}
       {visionEnabled && <button className="text-link" onClick={() => {
         setData(undefined); setDraft(null); setProduct("vision_board");
       }}>Перейти к карте желаний</button>}
@@ -185,7 +190,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
         {draft && draft.state !== "queued" && draft.state !== "running" &&
           <button className="text-link" disabled={!!busy} onClick={() => {
             setDraft(null); setError(""); command.current = crypto.randomUUID();
-          }}>Новый черновик</button>}
+          }}>{product === "postcard" ? "Создать новую открытку" : "Новый черновик"}</button>}
       </div>
       {!draft ? (!Object.keys(data.themes).length ? <Notice>Создание новых работ в этом разделе приостановлено.</Notice> : <form className="account-form" onChange={() => { command.current = crypto.randomUUID(); }} onSubmit={event => {
         event.preventDefault();
@@ -490,8 +495,8 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
           <img src={workContent(work.id)} alt="Готовая открытка" referrerPolicy="no-referrer" />
           <a className="button" href={workContent(work.id).replace(/\/content$/, "/download")} download>Скачать открытку</a>
         </figure>}</DataQuery>}
-      {(draft.state === "ready" || draft.state === "blocked" || draft.state === "expired" || draft.state === "cancelled") &&
-        <div className="account-actions"><button className="button secondary" onClick={reset}>Создать ещё открытку</button>
+      {draft.state !== "queued" && draft.state !== "running" &&
+        <div className="account-actions"><button className="button secondary" disabled={busy} onClick={reset}>Создать новую открытку</button>
           <a className="text-link" href="/account/works">Мои работы</a></div>}
     </>}
     {draft?.slot && (uiStep === "result" || activePhoto >= 0) && <WithdrawalHistory api={api} route={route} includeCurrent={null} key={draft.id + draft.state + draft.slot} />}

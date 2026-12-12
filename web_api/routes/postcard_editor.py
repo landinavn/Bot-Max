@@ -86,7 +86,7 @@ class Draft(StrictSchema):
     blank_caption: bool
     locked: bool
     work_id: UUIDText | None
-    error: Literal['insufficient_image_credits', 'reconciliation_required', 'provider_blocked',
+    error: Literal['insufficient_image_credits', 'reconciliation_required', 'dispatch_not_started', 'provider_blocked',
                    'provider_rejected', 'provider_configuration', 'provider_rate_limit', 'provider_billing', 'provider_quota',
                    'provider_timeout', 'provider_unknown', 'provider_invalid_response', 'provider_moderation'] | None
 

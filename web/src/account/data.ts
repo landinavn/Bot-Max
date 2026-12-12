@@ -13,7 +13,7 @@ export const workStates = {
 export const orderStates = {
   awaiting_payment: "Ожидает оплаты", paid: "Оплачен", queued: "Ожидает генерации",
   running: "Выполняется", ready: "Готов", delivered: "Доставлен",
-  needs_review: "Требует сверки", cancelled: "Отменён",
+  failed: "Ошибка", needs_review: "Требует сверки", cancelled: "Отменён",
 } as const;
 
 export type Product = keyof typeof workTypes;

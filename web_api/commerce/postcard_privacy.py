@@ -89,6 +89,28 @@ class PostcardPrivacy:
                                 actor.subject.identifier, scope.order_id, scope.material_id,
                                 row['theme'], *material, lane)
 
+    async def cancel_unstarted(self, row):
+        from privacy.dispatch import State, _append, _latest
+        from privacy.errors import PrivacyError
+
+        commands = tuple(self.operation(row, lane) for lane in ('text', 'image'))
+        safe = {State.PENDING, State.WAITING, State.AUTHORIZED, State.CLAIMED, State.BLOCKED, State.CANCELLED}
+
+        def close():
+            with self.service._repository._transaction(write=True) as db:
+                records = tuple(_latest(db, command) for command in commands)
+                if any(record and record[0] not in safe for record in records):
+                    return False
+                for command, record in zip(commands, records, strict=True):
+                    if record is None or record[0] is not State.CANCELLED:
+                        _append(db, command, State.CANCELLED, int(self.journal._clock()))
+                return True
+
+        try:
+            return await self.backend.run(close)
+        except PrivacyError:
+            return False
+
     async def completed_image(self, row):
         from privacy.dispatch import State, _latest
         from privacy.errors import PrivacyError

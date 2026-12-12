@@ -8,7 +8,7 @@ from web_api.schemas import StrictSchema
 Product = Literal['postcards', 'vision-board', 'photosessions', 'songs', 'musical-postcards',
                   'animation', 'cartoons', 'ded-moroz', 'custom', 'multstudio', 'custom-order']
 OrderState = Literal['awaiting_payment', 'paid', 'queued', 'running', 'ready', 'delivered',
-                     'needs_review', 'cancelled']
+                     'needs_review', 'cancelled', 'failed']
 WorkState = Literal['processing', 'ready', 'error', 'recovery', 'unavailable']
 WorkKind = Literal['image', 'audio', 'video']
 Unit = Literal['image_credit', 'photo_frame', 'animation', 'audio_order', 'musical_order',

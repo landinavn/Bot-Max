@@ -203,5 +203,35 @@ class PostcardWorker:
             job = await one(db, """SELECT * FROM web_postcard_jobs
                 WHERE draft_id=? AND owner=? AND state='done'""", (identifier, owner))
         if job and row['state'] == 'unknown':
+            if await self._close_unstarted(job, row):
+                return await self.editor.read(owner, identifier)
             return await self._attempt(job, allow_new=False)
         return row
+
+    async def _close_unstarted(self, job, row):
+        editor = self.editor
+        owner, identifier = row['owner'], row['id']
+        eligibility = editor.postcards.unlimited_owner
+        if (job['error'] != 'reconciliation_required' or row['reservation_id'] is not None
+                or row['result_hash'] or row['result_size'] or not row['private_provider']
+                or not editor.store.working or eligibility is None or not await eligibility(owner)):
+            return False
+        # A failed local write can leave a wallet reservation without a local marker.
+        # Leave that order for the regular recovery path.
+        if await editor.finance.find(owner, f'web-postcard:{identifier}:generation'):
+            return False
+        if not await editor.privacy.cancel_unstarted(row):
+            return False
+        async with editor.store.write() as db:
+            changed = await db.execute('''UPDATE web_postcards SET state='blocked'
+                WHERE id=? AND owner=? AND state='unknown' AND reservation_id IS NULL
+                AND result_hash IS NULL AND (result_size IS NULL OR result_size=0)
+                AND EXISTS (SELECT 1 FROM web_postcard_jobs WHERE draft_id=? AND owner=?
+                    AND state='done' AND error='reconciliation_required')''',
+                (identifier, owner, identifier, owner))
+            if changed.rowcount != 1:
+                return False
+            await db.execute('''UPDATE web_postcard_jobs SET error='dispatch_not_started'
+                WHERE draft_id=? AND owner=?''', (identifier, owner))
+        get_logger(__name__).event('completed', stage='web_postcard_closed_before_dispatch')
+        return True

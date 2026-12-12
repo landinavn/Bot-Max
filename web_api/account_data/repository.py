@@ -165,7 +165,7 @@ async def order_status(db, entry, native_owner):
             job = await one(db, 'SELECT state,error FROM web_postcard_jobs WHERE draft_id=? AND owner=?',
                             (record['id'], record['owner']))
             if job and job['error']:
-                return 'needs_review', True
+                return ('failed' if job['error'] == 'dispatch_not_started' else 'needs_review'), True
             if job and job['state'] in ('queued', 'running'):
                 return job['state'], True
         return {'draft': 'queued', 'running': 'running', 'blocked': 'needs_review',

@@ -201,14 +201,16 @@ function ServiceGrid({ items }: { items: readonly Product[] }) {
 
 const featured = products.slice(0, 3);
 
-function LinkedBalance({ api, expanded = false }: { api: AccountApi; expanded?: boolean }) {
+function LinkedBalance({ api, linkingEnabled = true, expanded = false }: {
+  api: AccountApi; linkingEnabled?: boolean; expanded?: boolean
+}) {
   return <DataQuery load={api.identities}>{profile => {
     const linked = profile.identities.some(identity => identity.provider === "max" && identity.verified);
     return <DataQuery load={api.imageBalance}>{balance => <div className="studio-balance-summary">
         <span className="studio-empty-mark"><Icon name="balance" /></span>
         <div><strong>{balance.unlimited ? "Безлимит" : balance.available.toLocaleString("ru-RU")}</strong>
           <p>{linked ? "Общий остаток для открыток и карт желаний" : "Доступно в Web для открыток и карт желаний"}</p></div>
-        {!linked ? <>
+        {!linked && linkingEnabled ? <>
           <p>После подтверждения привязки здесь будет общий баланс с MAX.</p>
           <a className="studio-inline" href={settingsUrl}>Привязать MAX <span aria-hidden="true">→</span></a>
         </> : expanded ? <p>Остаток учитывает использованные и зарезервированные генерации, а также возвраты.</p>
@@ -234,7 +236,9 @@ function Dashboard({ api, linkingEnabled, imageCommerce }: { api: AccountApi; li
       <div className="studio-hero-copy">
         <h1 id="studio-welcome">{seasonalTheme?.cabinetHeading ?? <>Подарок с вашей<br className="studio-hero-break" /> историей</>}</h1>
         <p>{seasonalTheme?.cabinetDescription ?? (imageCommerce ? "Создайте открытку или карту желаний." : "Выберите открытку, песню или видео и посмотрите, каким может быть ваш подарок.")}</p>
-        <a className="studio-button" href={catalogUrl}>Выбрать услугу <span aria-hidden="true">→</span></a>
+        <a className="studio-button" href={imageCommerce ? "/account/?section=services&create=postcard" : catalogUrl}>
+          {imageCommerce ? "Создать новую открытку" : "Выбрать услугу"} <span aria-hidden="true">→</span>
+        </a>
       </div>
       <div className="studio-hero-art" aria-hidden="true">
         <img className="studio-hero-photo-back" src={worksPath + cardArt + "-480.webp"} alt="" width="480" height="600" />
@@ -257,7 +261,7 @@ function Dashboard({ api, linkingEnabled, imageCommerce }: { api: AccountApi; li
       </section>
       <section className="studio-section" aria-labelledby="studio-rights-summary">
         <div className="studio-section-heading"><h2 id="studio-rights-summary">{linkingEnabled ? "Баланс генераций" : "Баланс Web"}</h2></div>
-        {linkingEnabled ? <LinkedBalance api={api} /> : <div className="studio-balance-summary">
+        {linkingEnabled || imageCommerce ? <LinkedBalance api={api} linkingEnabled={linkingEnabled} /> : <div className="studio-balance-summary">
           <span className="studio-empty-mark"><Icon name="balance" /></span>
           <div><strong>{overview.entitlements.rights.length ? "Ваши права в Web" : "Пока нет прав"}</strong>
             <p>Баланс в MAX доступен в боте.</p></div>
@@ -344,6 +348,8 @@ export function OwnerStudio({ api, path, admin, linkingEnabled, imageCommerce = 
     <main className="studio-main" id="studio-main" tabIndex={-1}>
       {error && <p className="studio-error" role="alert">{error}</p>}
       {page !== "home" && <div className="studio-page-heading"><h1>{title}</h1>
+        {(page === "orders" || page === "works") && imageCommerce &&
+          <a className="studio-button" href="/account/?section=services&create=postcard">Создать новую открытку</a>}
         {page === "services" && !imageCommerce && <p>Посмотрите примеры и тарифы. Заказы сейчас оформляются в MAX.</p>}
         {page === "balance" && <p>{linkingEnabled ? "Генерации открыток и карт желаний" : "Права, доступные в кабинете Web. Общий баланс с MAX пока закрыт."}</p>}
       </div>}
@@ -356,7 +362,7 @@ export function OwnerStudio({ api, path, admin, linkingEnabled, imageCommerce = 
             empty={filtered => <StudioEmpty icon="works" title={filtered ? "Работ этого типа пока нет" : "Здесь будут ваши работы"}>
               {filtered ? "Выберите другой тип в фильтре." : "Готовые открытки, фото и видео будут собраны здесь."}
             </StudioEmpty>} />
-        : page === "balance" && linkingEnabled ? <LinkedBalance api={api} expanded />
+        : page === "balance" && (linkingEnabled || imageCommerce) ? <LinkedBalance api={api} linkingEnabled={linkingEnabled} expanded />
         : page === "balance" ? <DataQuery load={api.entitlements}>{items => items.rights.length
             ? <Grants entitlements={{ ...items, shared_images: null, max_reference: null }} />
             : <StudioEmpty icon="balance" title="Нет доступных прав в Web" action={false}>

@@ -163,6 +163,7 @@ const orderDetails: Record<Order["state"], string> = {
   awaiting_payment: "Оплата пока не подтверждена.", paid: "Оплата подтверждена.",
   queued: "Заказ ожидает начала обработки.", running: "Обработка началась.",
   ready: "Результат подготовлен.", delivered: "Доставка подтверждена.",
+  failed: "Запрос генерации не был отправлен.",
   needs_review: "Состояние заказа требует ручной сверки.", cancelled: "Заказ отменён.",
 };
 
@@ -181,7 +182,7 @@ function OrderItem({ api, order, working, readOnly }: { api: AccountApi; order: 
       {!readOnly && details.resume_fulfillment && <a className="text-link"
         href={`${accountUrl}fulfillment=${encodeURIComponent(details.id)}`}>Продолжить заказ</a>}
       {!readOnly && details.resume_image && <a className="text-link"
-        href={`${accountUrl}image=${encodeURIComponent(details.id)}&product=${details.product === "vision-board" ? "vision_board" : "postcard"}`}>Открыть в редакторе</a>}
+        href={`${accountUrl}image=${encodeURIComponent(details.id)}&product=${details.product === "vision-board" ? "vision_board" : "postcard"}`}>{details.state === "needs_review" ? "Открыть сверку" : "Открыть в редакторе"}</a>}
     </>}</DataQuery></div>}
   </details>;
 }

@@ -64,6 +64,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [returned, setReturned] = useState(false);
+  const [editorKey, setEditorKey] = useState(0);
   const [returnedImage, setReturnedImage] = useState<{ id: string; product: "postcard" | "vision_board" }>();
   const key = useRef(crypto.randomUUID());
 
@@ -187,7 +188,9 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
         disabled={!!busy} onClick={() => setStep("shop")}>Пакеты</button>
       {catalogue?.generation_enabled && <button className={step === "studio" ? "button" : "button secondary"}
         disabled={!!busy} onClick={() => run("Обновляем права…", async () => {
-          await refreshOptions(); setStep("studio");
+          await refreshOptions();
+          setReturnedImage(undefined); setReturned(false);
+          setEditorKey(value => value + 1); setStep("studio");
         })}>Создать изображение</button>}
       {catalogue?.editor_enabled && catalogue.other_services !== false && <button className={step === "services" ? "button" : "button secondary"}
         disabled={!!busy} onClick={() => setStep("services")}>Песни и музыка</button>}
@@ -253,7 +256,7 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
           await refreshOptions(); setStep("studio");
         })}>Перейти к созданию</button>}
     </section>}
-    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor api={api} navigate={navigate} working={working} imageRoutes={catalogue.image_routes ?? undefined}
+    {step === "studio" && catalogue?.editor_enabled && <PostcardEditor key={editorKey} api={api} navigate={navigate} working={working} imageRoutes={catalogue.image_routes ?? undefined}
       initialDraft={returnedImage?.id ?? (returned ? checkout?.draft_id ?? undefined : undefined)}
       initialProduct={returnedImage?.product ?? (returned ? checkout?.draft_product ?? undefined : undefined)} />}
     {step === "studio" && !catalogue?.editor_enabled && options && <Studio api={api} options={options} draft={draft} setDraft={setDraft}

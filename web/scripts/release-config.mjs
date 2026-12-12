@@ -47,6 +47,7 @@ export function readReleaseConfig(file, mode, enableAnalytics = false) {
         new Date(date).toISOString().slice(0, 10) === date),
     mediaRetentionVerified: value => typeof value === 'boolean',
     publicStats: value => typeof value === 'boolean',
+    postcardWebOrders: value => typeof value === 'boolean',
   };
   for (const [key, value] of Object.entries(input)) {
     if (!Object.hasOwn(checks, key) || !checks[key](value)) throw Error('Invalid release setting: ' + key);

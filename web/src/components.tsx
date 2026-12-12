@@ -76,9 +76,10 @@ export function OrderAction({
         Веб-создание готовится
       </span>
     );
-  return (
+  const webPostcard = release.postcardWebOrders === true && product?.id === "postcards";
+  const maxAction = (
     <a
-      className={className}
+      className={webPostcard ? "button button-outline" : className}
       ref={maxLink}
       href={botUrl(destination)}
       data-max={product?.id ?? ""}
@@ -95,9 +96,14 @@ export function OrderAction({
         recordMaxClick(event.currentTarget, product?.id);
       }}
     >
-      {label ?? "Создать в MAX"}
+      {webPostcard ? "Продолжить в MAX" : label ?? "Создать в MAX"}
     </a>
   );
+  if (!webPostcard) return maxAction;
+  return <span className="hero-actions">
+    <a className="button" href="/account/?section=services&create=postcard">Создать на сайте</a>
+    {maxAction}
+  </span>;
 }
 export function Header() {
   const [open, setOpen] = useState(false);

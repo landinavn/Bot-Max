@@ -73,6 +73,13 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     setCatalogue(offers);
     setCheckout(latest.checkout);
     const params = new URLSearchParams(location.search);
+    if (params.get("create") === "postcard" && !params.has("image") && !params.has("checkout") &&
+        offers.mode === "working" && offers.editor_enabled && offers.generation_enabled &&
+        offers.image_routes?.some(route => route === "postcard" || route === "builder")) {
+      setStep("studio");
+      setLoaded(true);
+      return;
+    }
     if (offers.editor_enabled && params.has("image")) {
       const saved = params.get("image") ?? "";
       const product = params.get("product");

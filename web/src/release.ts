@@ -15,6 +15,7 @@ export interface ReleaseSettings {
   photoRules?: DocumentContent;
   metrikaCounterId?: string;
   publicStats?: boolean;
+  postcardWebOrders?: boolean;
   mediaRetentionVerified?: boolean;
 }
 

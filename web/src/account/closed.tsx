@@ -16,6 +16,8 @@ import "./commerce.css";
 import "../styles.css";
 import "./account.css";
 import "./owner-studio.css";
+import "../editorial.css";
+import "./editorial-studio.css";
 
 function Cabinet() {
   const [session, setSession] = useState<Account>();

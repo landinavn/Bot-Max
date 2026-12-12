@@ -1,3 +1,4 @@
+import { seasonId, SeasonalDecoration } from "./seasonal.tsx";
 import { articles } from "./articles.ts";
 import type { Article } from "./articles.ts";
 import { serviceSeo } from "./service-seo.ts";
@@ -30,6 +31,7 @@ function ProductPage({ route }: { route: Route }) {
   const seo = serviceSeo[route.path];
   const formatExample = ["multstudio", "custom-order"].includes(p.id) ? media.find(item => item.id === "mom") : undefined;
   const prices = seo.tariff ? tariffs[seo.tariff] : undefined;
+  const festivePostcards = p.id === "postcards" && seasonId === "new-year";
   const [family, setFamily] = useState(false);
   const destination = route.path === "/photosessions/new-year" ? "photosessions-new-year" :
     p.id === "ded-moroz" && family ? "ded-moroz-family" : undefined;
@@ -47,7 +49,8 @@ function ProductPage({ route }: { route: Route }) {
           {route.path.includes("/new-year") ? "Новогодняя фотосессия" : p.name}
         </span>
       </div>
-      <section className={"product-hero container " + p.color}>
+      <section className={"product-hero container " + p.color + (festivePostcards ? " season-stage" : "")}>
+        {festivePostcards && <SeasonalDecoration />}
         <div>
           <p className="eyebrow">{p.name}</p>
           <h1>{seo.heading}</h1>
@@ -72,6 +75,22 @@ function ProductPage({ route }: { route: Route }) {
           <figcaption>{p.id === "animation" ? "Пример оживления семейной фотографии" : formatExample ? "Пример мультформата из каталога" : "Реальный пример · ваш результат создаётся по вашим фото и словам"}</figcaption>
         </figure>
       </section>
+      {festivePostcards && <section className="section container" aria-labelledby="season-postcards-title">
+        <div className="season-postcard-collection">
+          <SeasonalDecoration />
+          <p className="eyebrow">Новогодняя коллекция</p>
+          <h2 id="season-postcards-title">Праздничные открытки для близких</h2>
+          <div className="season-postcard-grid">
+            {([["ny-card", "Семейная открытка"], ["ny-child", "Открытка для ребёнка"], ["ny-couple", "Открытка для двоих"]] as const).map(([id, title]) => {
+              const art = media.find(item => item.id === id);
+              return art && <article className="season-postcard-card" key={id}>
+                <Picture src={art.poster} alt={art.title} sizes="(max-width: 760px) 90vw, 30vw" />
+                <div><h3>{title}</h3><OrderAction product={p} label="Создать открытку в MAX" /></div>
+              </article>;
+            })}
+          </div>
+        </div>
+      </section>}
       {p.id === "ded-moroz" && (
         <section id="family" className="section container">
           <SectionHeading
@@ -276,7 +295,7 @@ export function App({ route }: { route: Route }) {
         Перейти к содержимому
       </a>
       <Header />
-      <main id="main">
+      <main id="main" className="gift-storefront" data-season={seasonId}>
         {route.kind === "home" ? (
           <Home />
         ) : route.kind === "product" ? (

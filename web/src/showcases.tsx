@@ -1,3 +1,4 @@
+import { seasonalTheme, SeasonalDecoration } from "./seasonal.tsx";
 import { publicHref } from "./release.ts";
 import { commonFAQ, products } from "./catalog.ts";
 import { media, season, seasonalCards } from "./config.ts";
@@ -26,7 +27,8 @@ export function PhotosShowcase() {
 }
 export function Home() {
   return <>
-    <section className="hero hero-v13 container">
+    <section className={"hero hero-v13 container" + (seasonalTheme ? " season-stage" : "")}>
+      <SeasonalDecoration />
       <div className="hero-copy">
         <p className="eyebrow">Искусственный интеллект. Настоящие чувства.</p>
         <h1>Маленькое волшебство <em>для больших эмоций</em></h1>
@@ -35,13 +37,14 @@ export function Home() {
         <p className="trial-note">Создание — в MAX. Первая генерация открытки бесплатная.<br/>Другие продукты оплачиваются отдельно.</p>
       </div>
       <div className="hero-mosaic" aria-label="Реальные примеры персональных подарков">
-        <figure className="hero-feature"><Picture src={work('family-2').poster} alt="Светлая семейная нейрофотосессия, коллекция кадров" eager sizes="(max-width: 767px) 52vw, 30vw"/><figcaption>Близкие люди. Новые истории.</figcaption></figure>
+        <figure className="hero-feature"><Picture src={work(seasonalTheme?.heroWork ?? 'family-2').poster} alt={work(seasonalTheme?.heroWork ?? 'family-2').title} eager sizes="(max-width: 767px) 52vw, 30vw"/><figcaption>Близкие люди. Новые истории.</figcaption></figure>
         {[["woman-red","Индивидуальная фотосессия","/photosessions","woman"],["granddaughter","Открытка для ребёнка","/postcards","child"],["seaside-home","Место для мечты","/vision-board","dream"],["santa","Поздравление Деда Мороза","/ded-moroz","santa"]].map(([id,label,path,style])=><a className={'hero-tile hero-'+style} href={publicHref(path)} key={id}><Picture src={work(id).poster} alt={label} sizes="(max-width: 767px) 28vw, 14vw"/><span>{label}</span></a>)}
         <span className="mosaic-spark" aria-hidden="true">✧</span>
       </div>
     </section>
     <div className="promise-strip"><div className="container"><span>Ваше фото</span><span>Ваши слова</span><span>Подарок с личной историей</span></div></div>
-    {season.enabled && <section id="new-year" className="season-section container reveal"><div className="season-panel season-v13">
+    {seasonalTheme && <section id="new-year" className="season-section container reveal"><div className="season-panel season-v13">
+      <SeasonalDecoration />
       <div className="season-heading"><div><p className="eyebrow">Новогодняя коллекция · 2027</p><h2>Дарите тепло.<br/><em>Создавайте чудеса.</em></h2></div><p>{season.text}</p></div>
       <div className="season-grid">{seasonalCards.map(card=><a className="season-card" key={card.path} href={publicHref(card.path)}><Picture src={work(card.mediaId).poster} alt={work(card.mediaId).title} sizes="(max-width: 767px) 86vw, 23vw"/><div><h3>{card.title}</h3><p>{card.text}</p><span className="card-cta">{card.action}</span></div></a>)}</div>
     </div></section>}

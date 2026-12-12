@@ -5,6 +5,7 @@ import { App } from "./App.tsx";
 import { routeFor } from "./site.ts";
 import "./styles.css";
 import "./storefront13.css";
+import "./editorial.css";
 const route = routeFor(location.pathname);
 if (route.kind !== "private" && route.kind !== "notfound") initTrafficSource();
 initPublicStats(route);

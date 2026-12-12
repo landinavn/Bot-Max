@@ -1,3 +1,4 @@
+import { themeFor } from "./scripts/seasonal-theme.mjs";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +42,7 @@ export default defineConfig(({ command, mode, isPreview }) => {
     }],
     build: { manifest: false, target: "es2022" },
     define: {
+      __WISH_SEASON_THEME__: JSON.stringify(themeFor(process.env.WISH_SEASON_THEME)),
       __WISH_ARTICLES__: JSON.stringify(articles),
       __ACCOUNT_PREVIEW__: JSON.stringify(accountTest),
       __WISH_RELEASE__: JSON.stringify(readReleaseConfig(

@@ -1,3 +1,4 @@
+import { seasonId, seasonalTheme, SeasonalDecoration } from "../seasonal.tsx";
 import { Commerce } from "./commerce.tsx";
 import { AdminReport } from "./admin.tsx";
 import { useEffect, useRef, useState } from "react";
@@ -229,9 +230,10 @@ function StudioMaxLink({ api, initiallyLinked, signInAgain }: {
 function Dashboard({ api, linkingEnabled, imageCommerce }: { api: AccountApi; linkingEnabled: boolean; imageCommerce: boolean }) {
   return <>
     <section className="studio-hero" aria-labelledby="studio-welcome">
+      <SeasonalDecoration />
       <div className="studio-hero-copy">
-        <h1 id="studio-welcome">Подарок с вашей<br className="studio-hero-break" /> историей</h1>
-        <p>{imageCommerce ? "Создайте открытку или карту желаний." : "Выберите открытку, песню или видео и посмотрите, каким может быть ваш подарок."}</p>
+        <h1 id="studio-welcome">{seasonalTheme?.cabinetHeading ?? <>Подарок с вашей<br className="studio-hero-break" /> историей</>}</h1>
+        <p>{seasonalTheme?.cabinetDescription ?? (imageCommerce ? "Создайте открытку или карту желаний." : "Выберите открытку, песню или видео и посмотрите, каким может быть ваш подарок.")}</p>
         <a className="studio-button" href={catalogUrl}>Выбрать услугу <span aria-hidden="true">→</span></a>
       </div>
       <div className="studio-hero-art" aria-hidden="true">
@@ -249,7 +251,7 @@ function Dashboard({ api, linkingEnabled, imageCommerce }: { api: AccountApi; li
         <div className="studio-section-heading"><h2 id="studio-recent">Последние работы</h2>
           <a className="studio-inline" href="/account/works">Все работы <span aria-hidden="true">→</span></a></div>
         {overview.works.length ? <WorkList api={api} works={overview.works} /> :
-          <StudioEmpty icon="works" title="Пока нет работ" action={false}>
+          <StudioEmpty icon="works" title="Пока нет работ">
             Здесь появятся готовые работы из заказов на сайте.
           </StudioEmpty>}
       </section>
@@ -319,7 +321,7 @@ export function OwnerStudio({ api, path, admin, linkingEnabled, imageCommerce = 
     document.addEventListener("keydown", close);
     return () => document.removeEventListener("keydown", close);
   }, [menu]);
-  return <div className="studio-ui studio-layout">
+  return <div className="studio-ui studio-layout" data-season={seasonId}>
     <a className="studio-skip" href="#studio-main">К содержимому</a>
     <header className="studio-header">
       <StudioBrand />

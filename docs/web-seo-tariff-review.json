@@ -1,0 +1,58 @@
+{
+  "referenceCommit": "5ac47e70543965a692e22993d080f62429260194",
+  "ownerReportedProductionCommit": "a8df27b1fdb9313efca5c2eddfb6bf200b5d4361",
+  "productionPatchBase": "ea0110bfb1f2775404112673a69f23ba64bb30f8",
+  "reconstructedProductionTree": "aad2646d219b48a840cc93b348e7fa613cc2fe48",
+  "providedPatchSha256": "85c2778832eecfd149acb9e74d3428be9700ceaeedde7cd72847422e460918bf",
+  "patchChangesTariffTables": false,
+  "publicTariffs": {
+    "image": [
+      99,
+      199,
+      299,
+      799
+    ],
+    "photos": [
+      490,
+      690
+    ],
+    "songs": [
+      159,
+      290
+    ],
+    "music": [
+      299,
+      149
+    ],
+    "animation": [
+      249,
+      599,
+      899
+    ],
+    "cartoons": [
+      390,
+      590,
+      1290
+    ]
+  },
+  "santaRubles": [
+    790,
+    990
+  ],
+  "productionCommitAvailableInGit": false,
+  "santaCalendarChecks": 58,
+  "availability": {
+    "photos": "NY packages 590 and 990 are active code paths priced 490 and 690 RUB. Package id 1490 and the removed studio birthday route are not advertised as available.",
+    "animation": "199 RUB introductory price requires first-purchase eligibility in MAX; the public list shows the standard tariff.",
+    "santa": "Both variants have the published December schedule. Actual issue remains subject to DED_MOROZ_PUBLIC_ENABLED, commercial mode and service prerequisites.",
+    "assisted": "The storefront links to MAX for quote-based services. Multstudio requires STUDIO_ENABLED and operational readiness."
+  },
+  "limitation": "Reconstructed source and the owner-supplied file checksums were verified. Runtime flags, active dialogs, payment issuance and generation were not queried on the VPS.",
+  "sourceFileSha256": {
+    "database.py": "acab35c446f03541d08dcd2f65974a2bad5388a630ce81f30a644f03f85e6e0d",
+    "prodamus.py": "c082a06676d2ceb89e94ea2c9983ec517c7e818706b27df9a08ef865bf748efe",
+    "ded_moroz_sales.py": "bff7a32bfc26ec3e0e392818c13e53f58ffcee378b526e92748feac44e77551c",
+    "web/src/tariffs.ts": "4b3e4924765274fc46403b1fc8cbc8e949d17e0984b7cec9b465d1808698cd6c"
+  },
+  "productionTariffsVerified": true
+}

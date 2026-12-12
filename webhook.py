@@ -1,4 +1,5 @@
 """Асинхронный endpoint Prodamus; подтверждение только после коммита SQLite."""
+from safe_logging import get_logger
 
 import asyncio
 import json
@@ -12,8 +13,9 @@ from database import mark_photo_paid, mark_cartoon_paid, add_credits, mark_audio
 from database import mark_animation_paid
 from prodamus import ProdamusPayments, parse_form_fields, verify_signature
 from payment_incidents import record_payment_incident, resolve_payment_incident
+from payment_receipts.guard import PaymentAuthorizationError
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _unique_object(pairs):
@@ -25,8 +27,17 @@ def _unique_object(pairs):
     return result
 
 
-def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical_worker=None) -> web.Application:
+def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical_worker=None, synthetic_settlement=None, live_settlement=None) -> web.Application:
     app = web.Application(client_max_size=128 * 1024)
+    if synthetic_settlement is not None:
+        from payment_receipts.settlement import SyntheticSettlement
+        if live_settlement is not None or type(synthetic_settlement) is not SyntheticSettlement or any(
+            worker is not None for worker in (audio_worker, musical_worker)
+        ):
+            raise ValueError('Only an isolated synthetic payment scope is supported')
+        app.router.add_post('/prodamus/webhook', synthetic_settlement.webhook)
+        return app
+
     for worker in (audio_worker, musical_worker):
         if worker is not None:
             async def worker_context(app, worker=worker):
@@ -38,6 +49,15 @@ def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical
                 except asyncio.CancelledError:
                     pass
             app.cleanup_ctx.append(worker_context)
+
+    if live_settlement is not None:
+        from payment_receipts.live import LiveSettlement
+
+        if type(live_settlement) is not LiveSettlement:
+            raise ValueError('Expected the provisioned live payment authority')
+        live_settlement.verify_form(payments)
+        app.router.add_post('/prodamus/webhook', live_settlement.webhook)
+        return app
 
     async def payment_webhook(request: web.Request) -> web.Response:
         logger.info("HTTP POST Prodamus: уведомление об оплате.")
@@ -106,6 +126,9 @@ def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical
             )
             logger.info("Prodamus: %s.", "кредиты начислены" if credited else "повтор уведомления")
             return await accepted_payment(payment_id)
+        except PaymentAuthorizationError:
+            logger.error('Prodamus: начисление требует обязательного платёжного реестра.')
+            return web.Response(status=503, text='Please retry')
         except (ValueError, TypeError, UnicodeError, RecursionError, sqlite3.IntegrityError) as exc:
             if signed_success:
                 try:
@@ -113,8 +136,7 @@ def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical
                 except sqlite3.Error:
                     logger.error('Prodamus: не удалось сохранить проблему оплаты; требуется повтор уведомления.')
                     return web.Response(status=503, text='Please retry')
-                logger.error('Prodamus: отклонено успешное уведомление; payment_id=%s order_id=%s reason=%s',
-                             incident['provider_payment_id'], incident['merchant_order_id'], incident['reason_code'])
+                logger.event('payment_incident', level=logging.ERROR, product='payment')
             else:
                 logger.error("Prodamus: уведомление не соответствует сохранённому заказу или формату.")
             return web.Response(status=400, text="Invalid payment data")
@@ -127,9 +149,13 @@ def create_webhook_app(payments: ProdamusPayments, *, audio_worker=None, musical
 
 
 async def start_webhook_server(
-    payments: ProdamusPayments, host: str, port: int, *, audio_worker=None, musical_worker=None,
+    payments: ProdamusPayments, host: str, port: int, *, audio_worker=None, musical_worker=None, live_settlement=None,
 ) -> web.AppRunner:
-    runner = web.AppRunner(create_webhook_app(payments, audio_worker=audio_worker, musical_worker=musical_worker), access_log=None)
+    if live_settlement is not None:
+        await live_settlement._verify_scope()
+    app = create_webhook_app(payments, audio_worker=audio_worker, musical_worker=musical_worker,
+                             live_settlement=live_settlement)
+    runner = web.AppRunner(app, access_log=None)
     try:
         await runner.setup()
         await web.TCPSite(runner, host, port).start()

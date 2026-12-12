@@ -1,0 +1,31 @@
+[Unit]
+Description=Private MAX to Web linking broker
+ConditionPathExists=/etc/botmax-linked/allow-link
+Requires=botmax-wallet-register.service
+After=botmax-wallet-register.service
+
+[Service]
+Type=exec
+User=997
+Group=botmax-web-owner
+SupplementaryGroups=botmax-wallet-max-rpc botmax-wallet-web-rpc
+WorkingDirectory=/opt/botmax-linked-20261210/app
+EnvironmentFile=/etc/botmax-linked/web-paths.env
+ExecStartPre=/opt/botmax-linked-20261210/venv/bin/python -B /opt/botmax-linked-20261210/app/ops/linked-wallet/prepare-sockets.py /run/botmax-linked/link/link.sock
+ExecStart=/opt/botmax-linked-20261210/venv/bin/python -B -m account_linking.ipc /var/lib/botmax-web-owner/accounts.sqlite3 /run/botmax-linked/link/link.sock 994
+UMask=0077
+RuntimeDirectory=botmax-wallet-link-tmp
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/run/botmax-wallet-link-tmp
+ReadWritePaths=/var/lib/botmax-web-owner /run/botmax-linked/link
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryHigh=95M
+MemoryMax=120M
+Restart=on-failure
+RestartSec=3s

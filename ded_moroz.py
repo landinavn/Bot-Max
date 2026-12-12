@@ -1,4 +1,7 @@
 """Administrative Ded Moroz workflow. SQLite survives restart; paid POSTs never auto-repeat."""
+from media_policy import private_enabled,configured,ded_action,ded_action_policy,policy_scope,bind_operation,restore_operation,PolicyStore,Policy,private_references
+from safe_logging import get_logger
+from private_media import job_scope
 import asyncio
 import json
 import logging
@@ -13,6 +16,7 @@ from maxapi.types import CallbackButton, LinkButton, InputMedia
 from maxapi.enums import UploadType
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
+from media_retention import observe_delivery
 import database
 from config import Config, BASE_DIR
 from heygen import HeyGenAdapter
@@ -23,7 +27,7 @@ from ded_moroz_media import child_png as png_bytes
 import ded_moroz_sales as sales
 import ded_moroz_family as family
 
-logger=logging.getLogger(__name__)
+logger=get_logger(__name__)
 STUB='🎅 Поздравление от Деда Мороза уже в разработке! Скоро здесь можно будет заказать персональное видео с вашим ребёнком.'
 TEMPLATE=('[deep voice] Охо-хо-хо! '
     '[raspy] Здравствуй, [drawls] {name}! '
@@ -128,7 +132,9 @@ class Settings:
 
     def ready(self,config,*,avatar_known=False,stage='audio'):
         if stage not in ('audio','video'):raise ValueError('Неизвестный этап подготовки.')
-        if not config.storage_bucket or not config.storage_public_base_url:raise ValueError('Настройте Yandex Cloud STORAGE_BUCKET и STORAGE_PUBLIC_BASE_URL.')
+        from legacy_media import active
+        if not config.storage_bucket or (not active() and not config.storage_public_base_url):
+            raise ValueError('Настройте Yandex Cloud STORAGE_BUCKET и STORAGE_PUBLIC_BASE_URL.')
         if stage=='audio':
             if not self.heygen_key:raise ValueError('Задайте HEYGEN_API_KEY.')
             HeyGenTTSAdapter.identifier(self.voice_id)
@@ -211,6 +217,7 @@ async def update(key,**values):
 
 
 async def transition(key,user,status,new_status,*,version=None):
+    if configured() and new_status in ('audio_queued','video_queued'):await ded_action_policy(key,user)
     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
         cur=await db.execute('UPDATE ded_moroz_orders SET status=? WHERE id=? AND user_id=? AND status=?'+
             (' AND version=?' if version is not None else ''),(new_status,key,user,status,*(() if version is None else (version,))))
@@ -218,6 +225,19 @@ async def transition(key,user,status,new_status,*,version=None):
 
 
 async def begin(user, *, details=None, new=False, creation_key=None):
+    if not configured():return await _begin_order(user,details=details,new=new,creation_key=creation_key)
+    variant='family' if details and family.is_family(details) else 'single'
+    prior=(await read('SELECT * FROM ded_moroz_orders WHERE user_id=? AND creation_key=?',(user,creation_key)) if creation_key else
+           await read("SELECT * FROM ded_moroz_orders WHERE user_id=? AND COALESCE(json_extract(details,'$.variant'),'single')=? AND status NOT IN ('done','cancelled') ORDER BY rowid DESC LIMIT 1",(user,variant)) if not new else None)
+    if prior:selected=await ded_action_policy(prior['id'],user,ready=False)
+    else:selected=await bind_operation('ded_moroz',user,'ded-begin:'+uuid4().hex)
+    with policy_scope(selected):result=await _begin_order(user,details=details,new=new,creation_key=creation_key)
+    from private_media import Owner
+    await asyncio.to_thread(PolicyStore(Config.from_env()).bind,Policy('ded_moroz',selected.mode,'max',str(user),'ded_moroz:'+result['id']))
+    return result
+
+
+async def _begin_order(user, *, details=None, new=False, creation_key=None):
     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
         await db.execute('BEGIN IMMEDIATE');db.row_factory=aiosqlite.Row
         variant='family' if details and family.is_family(details) else 'single'
@@ -267,6 +287,7 @@ def default_text_for_retry(row):
     return tagged_text(json.loads(row['details']))
 
 
+@ded_action
 async def regenerate(key, user, version, *, admin=None):
     """One accepted request per preview; admin unlimited, ordinary users one retry."""
     row=await get(key)
@@ -283,6 +304,7 @@ async def regenerate(key, user, version, *, admin=None):
         return await finish_regeneration(db,cur,key,user)
 
 
+@ded_action
 async def approve(key, user, version):
     row=await get(key)
     if row and (row.get('payment_order_id') or family.is_family(row['details'])):
@@ -297,13 +319,14 @@ async def approve(key, user, version):
         await db.commit();return cur.rowcount==1
 
 
+@ded_action
 async def choose_audio(key,user,version,take,admin=None):
     row=await get(key)
     if not row or row['user_id']!=user or not await sales.allowed(row,admin):return False
     audio=await read('SELECT * FROM ded_moroz_audio_versions WHERE order_id=? AND version=?',(key,take))
     if (not audio or not audio['path'] or not audio['public_url'] or not audio['details']
         or audio['duration'] is None or audio['duration']>sales.MAX_SPEECH_SECONDS):
-        raise ValueError('Этот вариант недоступен или длиннее 70 секунд с заставкой. Выберите другой вариант.')
+        raise ValueError(f'Этот вариант недоступен или длиннее {sales.MAX_VIDEO_DURATION} с заставкой. Выберите другой вариант.')
     https_url(audio['public_url'])
     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
         cur=await db.execute("""UPDATE ded_moroz_orders SET status='video_queued',approved_audio_path=?,
@@ -336,6 +359,7 @@ async def request_edit(key,user,version,*,admin=None):
         await db.commit();return cur.rowcount==1
 
 
+@ded_action
 async def revised(key,user,text,*,admin=None):
     row=await get(key)
     if not row or row['user_id']!=user or row['status']!='editing':return False
@@ -358,6 +382,7 @@ async def select_fact(key,user,version,field):
         await db.commit();return cur.rowcount==1
 
 
+@ded_action
 async def apply_facts(key,user,version,*,admin=None):
     row=await get(key)
     if not row or row['user_id']!=user or row['version']!=version or row['status']!='editing' or row['edit_field']:return False
@@ -413,7 +438,7 @@ def question(field,user,admin):
     text=dict(QUESTIONS)[field]
     if user!=admin:
         chars,words=sales.LIMITS[field]
-        text+=f'\n\nДо {chars} символов и {words} слов, чтобы видео уложилось в 70 секунд.'
+        text+=f'\n\nДо {chars} символов и {words} слов, чтобы видео уложилось в {sales.MAX_VIDEO_DURATION}.'
     return text
 
 
@@ -423,6 +448,7 @@ def manual_audio_retry_allowed(row):
             and bool(row['text'] and (row['photo_path'] or family.is_family(row['details']))) and not any(row[x] for x in ('video_id','raw_path','output_path','output_url')))
 
 
+@ded_action
 async def retry_manual_audio(key,user,version,*,admin,config=None,settings=None):
     if admin is None or user!=admin:return False
     row=await get(key)
@@ -532,11 +558,18 @@ async def collect(event,context,admin,config=None,settings=None):
         if len(images)!=1:raise ValueError('Отправьте одну фотографию ребёнка — как фото или файл JPG/PNG.')
         assets=Assets(settings.root,config)
         attempt=uuid4().hex
-        source,_=await assets.download(images[0].payload.url,'bin',job_id=row['id'],name='child-source-'+attempt+'.bin',limit=20*1024*1024,accept='image/jpeg, image/png, image/webp')
+        from private_media import retain_image_url
+        source_url=await retain_image_url(images[0].payload.url)
+        source,_=await assets.download(source_url,'bin',job_id=row['id'],name='child-source-'+attempt+'.bin',limit=20*1024*1024,accept='image/jpeg, image/png, image/webp')
         png=await asyncio.to_thread(png_bytes,assets.path(source))
         path,_=await assets.write(png,'png',job_id=row['id'],name='child-photo-'+attempt+'.png')
-        alias=assets.path(f'ded_moroz_{user}/child_photo.png');alias.parent.mkdir(parents=True,exist_ok=True)
-        tmp=alias.with_name('.child-'+uuid4().hex+'.png');await asyncio.to_thread(tmp.write_bytes,png);await asyncio.to_thread(os.replace,tmp,alias)
+        alias=assets.path(f'ded_moroz_{user}/child_photo.png');alias.parent.mkdir(parents=True,exist_ok=True,mode=0o700 if private_enabled(assets.config) else 0o777)
+        tmp=alias.with_name('.child-'+uuid4().hex+'.png')
+        if private_enabled(assets.config):
+            fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,'wb') as output:output.write(png)
+        else:await asyncio.to_thread(tmp.write_bytes,png)
+        await asyncio.to_thread(os.replace,tmp,alias)
         url=await assets.publish(path)
         text=tagged_text(json.loads(row['details']))
         if family.is_family(row['details']):
@@ -679,7 +712,12 @@ class Worker:
             await db.execute("UPDATE ded_moroz_orders SET speech_provider_url=NULL,audio_path=?,status='audio_publish',error=NULL,next_attempt=0 WHERE id=?",(path,key))
             await db.commit()
 
+    @job_scope('ded_moroz')
     async def process(self,row):
+        from max_subject_requests import permits
+
+        if not await permits(row['user_id'], operation='ded_moroz:' + row['id']):
+            return
         key=row['id'];state=row['status']
         if not await sales.allowed(row,self.admin):return
         user=row['user_id']
@@ -730,19 +768,27 @@ class Worker:
                     buttons=b.as_markup()
             caption='🎧 Прослушайте озвучку Деда Мороза. Всё нравится?'
             if family.is_family(row['details']) and (not take or take['duration'] is None or take['duration']>sales.MAX_SPEECH_SECONDS):
-                caption+='\nОзвучка не укладывается в 70 секунд с заставкой. Сократите факты или пожелания; видео пока не запущено.'
+                caption+=f'\nОзвучка не укладывается в {sales.MAX_VIDEO_DURATION} с заставкой. Сократите факты или пожелания. Видео пока не запущено.'
             if row.get('payment_order_id'):
-                takes=await read('SELECT * FROM ded_moroz_audio_versions WHERE order_id=? AND public_url IS NOT NULL ORDER BY version LIMIT 2',(key,),all_rows=True)
+                takes=await read('''SELECT version,duration,path FROM ded_moroz_audio_versions
+                    WHERE order_id=? AND public_url IS NOT NULL AND version<=?
+                    AND (version=? OR ?<=1 OR duration<=?) ORDER BY version DESC LIMIT 2''',
+                    (key,row['version'],row['version'],row['version'],sales.MAX_SPEECH_SECONDS),all_rows=True)
+                takes.reverse()
                 b=InlineKeyboardBuilder()
                 for number,take in enumerate(takes,1):
                     if take['duration'] is not None and take['duration']<=sales.MAX_SPEECH_SECONDS:
-                        b.row(CallbackButton(text=f'✅ Оставить озвучку {number}',payload=f"dm_audio_choose:{key}:{row['version']}:{take['version']}"))
+                        label=f'✅ Оставить озвучку {number}' if len(takes)>1 else '✅ Оставить озвучку'
+                        b.row(CallbackButton(text=label,payload=f"dm_audio_choose:{key}:{row['version']}:{take['version']}"))
                 if can_regenerate(row,self.admin):b.row(CallbackButton(text='✏️ Изменить данные детей' if family.is_family(row['details']) else '✏️ Изменить данные ребёнка',payload='dm_audio_edit'))
                 b.row(CallbackButton(text='🆘 Поддержка',payload='help_support'))
                 buttons=b.as_markup()
                 if len(takes)>1:
                     previous=await self.bot.upload_media(InputMedia(path=str(self.assets.path(takes[0]['path'])),type=UploadType.AUDIO))
-                    if await self.bot.send_message(user_id=user,text='🎧 Вариант 1 — с первоначальными данными детей.' if family.is_family(row['details']) else '🎧 Вариант 1 — с первоначальными данными ребёнка.',attachments=[previous]) is None:raise RuntimeError('MAX не подтвердил вариант 1.')
+                    previous_caption='🎧 Вариант 1 — предыдущая озвучка.'
+                    if takes[0]['version']==0:
+                        previous_caption='🎧 Вариант 1 — с первоначальными данными детей.' if family.is_family(row['details']) else '🎧 Вариант 1 — с первоначальными данными ребёнка.'
+                    if await self.bot.send_message(user_id=user,text=previous_caption,attachments=[previous]) is None:raise RuntimeError('MAX не подтвердил вариант 1.')
                     caption='🎧 Вариант 2 — с изменёнными данными. Какую озвучку оставить для видео: 1 или 2?'
                 current=next((take for take in takes if take['version']==row['version']),None)
                 if current and current['duration'] is not None and current['duration']>sales.MAX_SPEECH_SECONDS:
@@ -758,6 +804,10 @@ class Worker:
             await update(key,preview_sent=1,preview_mid=mid,preview_version=row['version'])
             if needs_help:await update(key,status='manual',error='audio_ready:duration_limit')
         elif state=='video_queued':
+            from legacy_media import active, is_bucket_url
+            if active() and row.get('video_id'):
+                await update(key, status='polling')
+                return
             self.settings.ready(self.config,avatar_known=bool(await read('SELECT look_id FROM ded_moroz_avatar WHERE look_id IS NOT NULL')),stage='video')
             sources={'audio_path':row['approved_audio_path'] or row['audio_path']}
             if row['photo_path'] or not family.is_family(row['details']):sources['photo_path']=row['photo_path']
@@ -768,9 +818,11 @@ class Worker:
             if row.get('payment_order_id') or family.is_family(row['details']):
                 from media_service import audio_duration
                 if await audio_duration(self.assets.path(row['approved_audio_path'] or row['audio_path']))>sales.MAX_SPEECH_SECONDS:
-                    raise ValueError('Утверждённая озвучка не укладывается в 70 секунд с заставкой.')
+                    raise ValueError(f'Утверждённая озвучка не укладывается в {sales.MAX_VIDEO_DURATION} с заставкой.')
             avatar=await self.avatar()
             if not avatar:return
+            if is_bucket_url(approved_url):
+                approved_url = await self.assets.publish(sources['audio_path'])
             if not await transition(key,user,'video_queued','video_submitting'):return
             video=await self.heygen.create_video(avatar,approved_url,'dm-video-'+key)
             await update(key,video_id=video,status='polling')
@@ -801,7 +853,8 @@ class Worker:
                 self.assets.path(row['approved_audio_path'] or row['audio_path']),self.settings.examples,target,name,**title_options)
             if row.get('payment_order_id') or family.is_family(row['details']):
                 from media_service import audio_duration
-                if await audio_duration(target)>70:raise ValueError('Итоговое поздравление длиннее 70 секунд.')
+                if await audio_duration(target)>sales.MAX_VIDEO_SECONDS:
+                    raise ValueError(f'Итоговое поздравление длиннее {sales.MAX_VIDEO_DURATION}.')
             await update(key,output_path=target.relative_to(self.assets.root).as_posix(),status='publish')
         elif state=='publish':
             url=await self.assets.publish(row['output_path'])
@@ -823,6 +876,10 @@ class Worker:
             message=getattr(sent,'message',sent)
             mid=getattr(getattr(message,'body',None),'mid',None)
             if isinstance(mid,str):await update(key,result_mid=mid)
+            await observe_delivery('ded_moroz', key, user, sent, video,
+                                   inputs=tuple(row.get(field) for field in ('photo_url','audio_url','video_url','approved_audio_url'))
+                                   + tuple('studio-local:' + row[field] for field in ('photo_path','audio_path','raw_path','approved_audio_path') if row.get(field)),
+                                   outputs=(row.get('output_url'), 'studio-local:' + row['output_path']))
             async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                 await db.execute('BEGIN IMMEDIATE')
                 cursor=await db.execute('SELECT notified,status FROM ded_moroz_orders WHERE id=?',(key,))
@@ -838,7 +895,13 @@ class Worker:
         await sales.paid_notifications(self.bot)
         from ded_moroz_customer import process_auxiliary
         await process_auxiliary(self)
-        rows=await read("""SELECT o.* FROM ded_moroz_orders o WHERE
+        from accounts.storage import connect
+        from max_subject_requests import queue_condition
+
+        async with connect(database.DATABASE_PATH, 5, readonly=True) as db:
+            allowed_order = await queue_condition(db, 'o.user_id', "'ded_moroz:' || o.id")
+        rows=await read(f"""SELECT o.* FROM ded_moroz_orders o WHERE {allowed_order} AND
+
             (o.user_id=? OR EXISTS(SELECT 1 FROM ded_moroz_payments p WHERE p.order_id=o.payment_order_id
                 AND p.user_id=o.user_id AND p.claimed_id=o.id AND p.status='paid'))
             AND o.status NOT IN ('input','editing','done','cancelled','manual','audio_submitting','video_submitting')
@@ -866,7 +929,11 @@ class Worker:
         # Reuse a verified completed HeyGen MP3 if the process stopped before SQLite commit.
         if isinstance(self.tts,HeyGenTTSAdapter):
             rows=await read("SELECT * FROM ded_moroz_orders WHERE (user_id=? OR payment_order_id IN (SELECT order_id FROM ded_moroz_payments WHERE status='paid')) AND status='audio_submitting'",(self.admin,),all_rows=True)
+            from max_subject_requests import permits
+
             for row in rows:
+                if not await permits(row['user_id'], operation='ded_moroz:' + row['id']):
+                    continue
                 try:
                     path=await self.tts.cached_speech(row['text'],job_id=row['id'],version=row['version'])
                     if path:

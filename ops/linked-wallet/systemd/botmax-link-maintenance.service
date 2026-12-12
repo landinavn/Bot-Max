@@ -1,0 +1,19 @@
+[Unit]
+Description=Apply approved Bot-Max Web account-link retention rules
+ConditionPathExists=/etc/botmax-linked/allow-link-retention
+
+[Service]
+Type=oneshot
+User=997
+Group=botmax-web-owner
+WorkingDirectory=/opt/botmax-linked-20261210/web-app
+Environment=BOTMAX_LINK_RETENTION_DAYS=30
+EnvironmentFile=-/etc/botmax-linked/link-retention.env
+ExecStart=/opt/botmax-web-owner/venv/bin/python -B -m account_linking.maintenance /var/lib/botmax-web-owner/accounts.sqlite3 --retain-days ${BOTMAX_LINK_RETENTION_DAYS} --apply
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/botmax-web-owner
+RestrictAddressFamilies=AF_UNIX

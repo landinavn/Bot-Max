@@ -1,0 +1,49 @@
+.account-commerce-packages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: .75rem;
+}
+.account-commerce-packages label {
+  cursor: pointer;
+  padding: .85rem;
+}
+.account-commerce-packages label:has(input:checked) {
+  border-color: currentColor;
+}
+
+.account-postcard-preview {
+  display: grid;
+  gap: .75rem;
+  padding: 1rem;
+  margin: 0;
+  border-radius: 1rem;
+  max-width: 26rem;
+  color: #fff6ed;
+  background: #172e3b;
+}
+.account-postcard-preview.lights { background: #522c39; }
+.account-postcard-preview img {
+  width: 100%;
+  max-height: 250px;
+  object-fit: contain;
+  border-radius: .4rem;
+}
+.account-preview .account-postcard-preview p { color: inherit; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.account-field textarea { font: inherit; padding: .65rem; border-radius: .5rem; border: 1px solid #b89cae; }
+
+.account-consents { display: grid; gap: 6px; min-width: 0; }
+.account-consent { padding-block: 0; }
+.account-consent summary { padding-block: 11px; min-height: 44px; cursor: pointer; overflow-wrap: anywhere; }
+.account-consent summary span { color: var(--account-muted); font-weight: 500; }
+.account-consent-body { display: grid; gap: 7px; padding-block-end: 10px; }
+.account-consent-version { font-size: .85rem; font-weight: 600; }
+.account-consent-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.account-consent-withdrawal { border-top: 1px solid var(--account-border); }
+.account-consent-withdrawal summary { font-weight: 600; }
+.account-consent-body button.text-link { min-height: 44px; }
+
+@media (max-width: 767px) {
+  .account-preview .account-field :is(textarea, select, input) { font-size: max(1rem, 16px); min-width: 0; }
+  .account-postcard-preview { padding: .8rem; }
+  .account-postcard-preview img { max-height: min(230px, 42svh); }
+}

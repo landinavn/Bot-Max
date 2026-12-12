@@ -1,11 +1,13 @@
 """Локальная обработка медиа через ffmpeg и публикация результата в Object Storage."""
+from media_policy import private_enabled
+from safe_logging import get_logger
 
 import asyncio
 import json
 import logging
 import math
 import shutil
-import tempfile
+from media_scratch import temporary_media
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -13,9 +15,10 @@ from uuid import uuid4
 import httpx
 
 from config import Config
+import legacy_media
 from image_service import _storage_client
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 VIDEO_MERGE_POLICY = 'h264-aac-full-song-v2'
 MUSICAL_VIDEO_POLICY = 'static-image-h264-aac-full-song-v2'
 MUSICAL_VIDEO_WAIT_MESSAGE = (
@@ -59,6 +62,14 @@ async def audio_duration(source: Path) -> float:
 
 
 async def _download(http, url: str, path: Path, limit: int):
+    from private_media import is_private, read_bytes
+    if is_private(url):
+        from private_media import stream_to_path
+        await stream_to_path(url,path,limit=limit)
+        return
+    if legacy_media.is_bucket_url(url):
+        await legacy_media.stream(url, path, limit=limit)
+        return
     parsed = urlsplit(url)
     if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
         raise MediaServiceError('Для склейки нужны HTTPS-ссылки видео и аудио.')
@@ -76,8 +87,16 @@ async def _download(http, url: str, path: Path, limit: int):
 
 
 def _upload_video(client, settings, path: Path) -> str:
+    from private_media import generation_policy
+    generation_policy(settings)
+    if private_enabled(settings):
+        from private_media import store_path
+        return store_path(settings,path,'video/mp4',purpose='video-output')
     key = f'videos/{uuid4().hex}.mp4'
     with path.open('rb') as stream:
+        if legacy_media.active():
+            legacy_media.put_owned(client, settings, key, body=stream, mime='video/mp4', size=path.stat().st_size)
+            return legacy_media.locator(settings, key)
         client.put_object(Bucket=settings.storage_bucket, Key=key, Body=stream, ContentType='video/mp4',
                           ContentDisposition='inline; filename="musical-card.mp4"')
     base = settings.storage_public_base_url or f"https://storage.yandexcloud.net/{quote(settings.storage_bucket, safe='')}"
@@ -92,7 +111,7 @@ async def merge_video_and_audio(video_url: str, audio_url: str) -> str:
     settings = Config.from_env()
     client = await asyncio.to_thread(_storage_client, settings)
     try:
-        with tempfile.TemporaryDirectory(prefix='video-merge-') as directory:
+        with temporary_media(prefix='video-merge-') as directory:
             source_video, source_audio, target = (Path(directory)/name for name in ('video.mp4', 'audio.mp3', 'output.mp4'))
             logger.info('Скачиваю видео и песню для склейки.')
             async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
@@ -115,6 +134,25 @@ async def merge_video_and_audio(video_url: str, audio_url: str) -> str:
         await asyncio.to_thread(client.close)
 
 
+async def render_musical_files(image: Path, audio: Path, target: Path, *, binary=None) -> float:
+    """Encode the existing still-image musical card from already verified local files."""
+    binary = binary or shutil.which('ffmpeg')
+    if not binary:
+        raise MediaServiceError('Для музыкальной открытки установите ffmpeg.')
+    duration = await audio_duration(audio)
+    logger.info('Кодирую музыкальную открытку в MP4, длительность %.2f секунд.', duration)
+    # Масштабируем картинку один раз и повторяем готовый кадр на всю песню.
+    await run_media_process(binary, '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
+        '-y', '-framerate', '25', '-i', str(image), '-i', str(audio),
+        '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage',
+        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,tpad=stop_mode=clone:stop=-1', '-c:a', 'aac', '-b:a', '192k',
+        '-pix_fmt', 'yuv420p', '-t', f'{duration:.6f}', '-shortest', '-movflags', '+faststart',
+        '-map_metadata', '-1', '-map_chapters', '-1', str(target), timeout=600)
+    if not target.is_file() or not target.stat().st_size:
+        raise MediaServiceError('ffmpeg не создал музыкальную открытку.')
+    return duration
+
+
 async def create_musical_video(image_url: str, audio_url: str, *, animated_video_url: str | None = None) -> str:
     """Статичная картинка или готовая анимация и полная песня в MP4."""
     if animated_video_url is not None:
@@ -125,23 +163,13 @@ async def create_musical_video(image_url: str, audio_url: str, *, animated_video
     settings = Config.from_env()
     client = await asyncio.to_thread(_storage_client, settings)
     try:
-        with tempfile.TemporaryDirectory(prefix='musical-card-') as directory:
+        with temporary_media(prefix='musical-card-') as directory:
             image, audio, target = (Path(directory)/name for name in ('image.jpg', 'audio.mp3', 'output.mp4'))
             logger.info('Скачиваю картинку и полную песню для музыкальной открытки.')
             async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
                 await _download(http, image_url, image, 32 * 1024 * 1024)
                 await _download(http, audio_url, audio, 32 * 1024 * 1024)
-            duration = await audio_duration(audio)
-            logger.info('Кодирую музыкальную открытку в MP4, длительность %.2f секунд.', duration)
-            # Масштабируем картинку один раз и повторяем готовый кадр на всю песню.
-            await run_media_process(binary, '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-                '-y', '-framerate', '25', '-i', str(image), '-i', str(audio),
-                '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage',
-                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,tpad=stop_mode=clone:stop=-1', '-c:a', 'aac', '-b:a', '192k',
-                '-pix_fmt', 'yuv420p', '-t', f'{duration:.6f}', '-shortest', '-movflags', '+faststart',
-                '-map_metadata', '-1', '-map_chapters', '-1', str(target), timeout=600)
-            if not target.is_file() or not target.stat().st_size:
-                raise MediaServiceError('ffmpeg не создал музыкальную открытку.')
+            duration = await render_musical_files(image, audio, target, binary=binary)
             logger.info('Загружаю музыкальную открытку в Object Storage.')
             result = await asyncio.to_thread(_upload_video, client, settings, target)
             logger.info('Музыкальная открытка готова, длительность %.2f секунд.', duration)
@@ -150,11 +178,39 @@ async def create_musical_video(image_url: str, audio_url: str, *, animated_video
         await asyncio.to_thread(client.close)
 
 
+async def archive_video(video_url):
+    """Retain an already generated video before attempting its MAX delivery."""
+    if not legacy_media.active() or legacy_media.is_bucket_url(video_url):
+        return video_url
+    from private_media import is_private
+    if is_private(video_url):
+        return video_url
+    settings = Config.from_env()
+    with temporary_media(prefix='legacy-video-archive-') as directory:
+        path = Path(directory) / 'result.mp4'
+        async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
+            await _download(http, video_url, path, 128 * 1024 * 1024)
+        if not (await asyncio.to_thread(_has_mp4_header, path)):
+            raise MediaServiceError('Провайдер вернул файл в неподдерживаемом формате.')
+        client = await asyncio.to_thread(_storage_client, settings)
+        try:
+            return await asyncio.to_thread(_upload_video, client, settings, path)
+        finally:
+            await asyncio.to_thread(client.close)
+
+
+def _has_mp4_header(path):
+    with path.open('rb') as stream:
+        return stream.read(8)[4:] == b'ftyp'
+
+
 async def upload_video_for_max(bot, video_url: str):
+    from private_media import is_private,upload_for_max,current_access
+    if is_private(video_url):return await upload_for_max(bot,video_url,current_access(),kind='video')
     """Загрузить MP4 в MAX, чтобы отправить сам видеофайл вместе со ссылкой."""
     from maxapi.types import InputMedia
     from maxapi.enums.upload_type import UploadType
-    with tempfile.TemporaryDirectory(prefix='max-musical-video-') as directory:
+    with temporary_media(prefix='max-musical-video-') as directory:
         path = Path(directory)/'musical-card.mp4'
         async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
             await _download(http, video_url, path, 128 * 1024 * 1024)
@@ -169,10 +225,12 @@ async def upload_video_for_max(bot, video_url: str):
 
 
 async def upload_audio_for_max(bot, audio_url: str):
+    from private_media import is_private,upload_for_max,current_access
+    if is_private(audio_url):return await upload_for_max(bot,audio_url,current_access(),kind='audio')
     """Отправить короткое превью аудиовложением, без полного трека или картинки."""
     from maxapi.types import InputMedia
     from maxapi.enums.upload_type import UploadType
-    with tempfile.TemporaryDirectory(prefix='max-cartoon-preview-') as directory:
+    with temporary_media(prefix='max-cartoon-preview-') as directory:
         path = Path(directory)/'preview.mp3'
         async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as http:
             await _download(http, audio_url, path, 32 * 1024 * 1024)

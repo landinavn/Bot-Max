@@ -264,7 +264,9 @@ async def test_family_stats_separate_customer_interest_from_admin_tests(credit_d
     await database.increment_counter('dm_family_video_created',user_id=456)
     event=message_event('/stats')
     await call_handler(create_router(admin_user_id=456),'stats',event)
-    text=event.message.answer.await_args.args[0]
+    messages = [call.args[0] for call in event.message.answer.await_args_list]
+    assert all(0 < len(message) < 4000 for message in messages)
+    text = '\n'.join(messages).split('🎅 Семейное поздравление:', 1)[1]
     assert 'Нажатия пользователей: 1 | Начато: 0 | Готово: 0' in text
     assert 'Администратор — нажатия: 1, начато: 1, готово: 1' in text
     assert '3: 1' in text

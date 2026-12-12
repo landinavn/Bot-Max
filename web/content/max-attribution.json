@@ -1,0 +1,14 @@
+{
+  "sources": {
+    "yandex_paid": "Сайт — Яндекс Директ",
+    "yandex_organic": "Сайт — поиск Яндекса",
+    "google_organic": "Сайт — поиск Google",
+    "direct": "Сайт — прямые переходы",
+    "other": "Сайт — другие источники"
+  },
+  "destinations": [
+    "general", "postcards", "vision-board", "photosessions", "photosessions-new-year",
+    "musical-postcards", "songs", "animation", "cartoons", "ded-moroz",
+    "ded-moroz-family", "multstudio", "custom-order"
+  ]
+}

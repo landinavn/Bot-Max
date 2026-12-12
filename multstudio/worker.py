@@ -1,4 +1,7 @@
 """Durable admin-only worker. GET retries are safe; unknown paid POSTs are manual."""
+from safe_logging import get_logger
+from private_media import download_button
+from private_media import job_scope
 import asyncio
 import json
 import logging
@@ -12,7 +15,7 @@ from .prompts import validate_scene_image_references
 from .tts import validate_speech_snapshot
 from . import rules
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class Worker:
@@ -39,6 +42,7 @@ class Worker:
         await repo.update_job(job['id'],status='publishing')
         await self.publish_result(job)
 
+    @job_scope('studio')
     async def publish_result(self, job):
         _,result_url=await self.assets.result_for_job(job)
         current = await repo.job(job['id'])
@@ -47,6 +51,7 @@ class Worker:
         logger.info('Результат сохранён: %s',result_url)
         await self.notices()
 
+    @job_scope('studio')
     async def execute(self, item):
         key, kind = item['id'], item['kind']
         snap = json.loads(item['snapshot'])
@@ -231,7 +236,13 @@ class Worker:
     async def _notices(self):
         async with repo.connect() as db:
             items = await repo.rows(db, "SELECT * FROM cartoon_jobs WHERE status IN ('done','manual','failed','preflight_failed') AND notified=0 LIMIT 10")
+        from max_subject_requests import permits
+
         for item in items:
+            async with repo.connect() as db:
+                project = await repo.one(db, 'SELECT owner_id FROM cartoon_projects WHERE id=?', (item['project_id'],))
+            if project is None or not await permits(project['owner_id'], operation='multstudio:' + item['id']):
+                continue
             text = f"Мультстудия: {item['kind']}, задание {item['id']}, статус {item['status']}. "
             if item.get('error') and rules.VERSION in item['snapshot']:
                 text += item['error']+' '
@@ -250,6 +261,7 @@ class Worker:
                 logger.warning('Мультстудия: не доставлено уведомление job=%s kind=%s error=%s; повторится только доставка.',
                                item['id'],item['kind'],type(exc).__name__)
 
+    @job_scope('studio')
     async def send_result_to_admin(self, job_id, kind, public_url):
         """Send a retained result only; never enter generation or billing paths."""
         from maxapi.types import CallbackButton, LinkButton
@@ -299,9 +311,14 @@ class Worker:
             text='🎧 Озвучка готова'
         else:
             text='🎉 Мультфильм собран! Скачайте или отправьте в соцсети.'
-            keyboard.row(LinkButton(text='📥 Скачать MP4',url=public_url))
+            keyboard.row(download_button(text='📥 Скачать MP4',url=public_url))
         attachments.append(result_keyboard(keyboard))
-        return await self.bot.send_message(user_id=self.admin_id,text=text,attachments=attachments)
+        sent = await self.bot.send_message(user_id=self.admin_id, text=text, attachments=attachments)
+        from media_retention import observe_delivery
+
+        await observe_delivery("multstudio", job_id, self.admin_id, sent, media,
+                               outputs=(public_url, 'studio-local:' + asset['path']))
+        return sent
 
     async def lane(self):
         while True:

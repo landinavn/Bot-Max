@@ -1,0 +1,23 @@
+[Unit]
+Description=Bot-Max synthetic pilot SSH tunnel proxy
+Requires=botmax-pilot-netns.service
+After=botmax-pilot-netns.service botmax-pilot-ui.service
+PartOf=botmax-pilot.target
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/botmax-pilot/app
+NetworkNamespacePath=/run/netns/botmax-pilot
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+Environment=MAX_BOT_TOKEN=synthetic-test-token AWS_EC2_METADATA_DISABLED=true
+DynamicUser=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+InaccessiblePaths=/srv/botmax-pilot /run/botmax-pilot /var/lib/botmax-pilot-cabinet
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:4173

@@ -1,0 +1,24 @@
+[Unit]
+Description=Bot-Max synthetic pilot UI
+Requires=botmax-pilot-netns.service
+After=botmax-pilot-netns.service botmax-pilot-cabinet.service
+PartOf=botmax-pilot.target
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/botmax-pilot/app/web
+NetworkNamespacePath=/run/netns/botmax-pilot
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+Environment=MAX_BOT_TOKEN=synthetic-test-token AWS_EC2_METADATA_DISABLED=true
+DynamicUser=yes
+CacheDirectory=botmax-pilot-ui
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/srv/botmax-pilot /run/botmax-pilot /var/lib/botmax-pilot-cabinet
+ExecStart=/opt/botmax-pilot/bin/node /opt/botmax-pilot/app/web/node_modules/vite/bin/vite.js --config /opt/botmax-pilot/app/ops/closed-pilot/deploy/vite-pilot.mjs --configLoader runner --mode account-test --host 127.0.0.1 --port 4173 --strictPort

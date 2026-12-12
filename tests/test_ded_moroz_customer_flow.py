@@ -17,7 +17,7 @@ from test_ded_moroz import setup_dm,step
 from test_handlers import callback_event,message_event,ready_context,dispatch_callback,call_handler,event_replies
 from test_prodamus import payments,payment_config,client,post_notification
 from test_heygen_tts import mp3_bytes
-from test_ded_moroz_sales import receipt,campaign_clock
+from test_ded_moroz_sales import receipt,campaign_clock,stamp
 
 
 @pytest.fixture(scope='module')
@@ -130,7 +130,8 @@ def test_customer_field_limits(field,value):
     with pytest.raises(ValueError,match='сократите'):sales.validate_field(field,value)
 
 
-async def test_actual_audio_duration_blocks_paid_video_even_if_metadata_is_wrong(credit_db,customer_setup,monkeypatch):
+@pytest.mark.parametrize(('seconds','expected_status'), [(73.0,'polling'), (73.01,'manual')])
+async def test_actual_audio_duration_guards_paid_video(credit_db,customer_setup,monkeypatch,seconds,expected_status):
     import media_service
     worker,_=customer_setup
     pay=await sales.checkout(456);await sales.mark_paid(pay['order_id'],'paid-duration')
@@ -138,10 +139,10 @@ async def test_actual_audio_duration_blocks_paid_video_even_if_metadata_is_wrong
     await worker.assets.write(b'photo','png',job_id=key,name='child.png')
     await worker.assets.write(b'audio','mp3',job_id=key,name='speech.mp3')
     await dm.update(key,status='video_queued',photo_path=key+'/child.png',audio_path=key+'/speech.mp3',audio_url='https://storage.example/speech.mp3')
-    monkeypatch.setattr(media_service,'audio_duration',AsyncMock(return_value=67.0))
+    monkeypatch.setattr(media_service,'audio_duration',AsyncMock(return_value=seconds))
     await worker.tick()
-    assert (await dm.get(key))['status']=='manual'
-    worker.heygen.create_video.assert_not_awaited();worker.heygen.create_avatar.assert_not_awaited()
+    assert (await dm.get(key))['status']==expected_status
+    assert worker.heygen.create_video.await_count==(1 if expected_status=='polling' else 0)
 
 
 async def test_oversized_audio_cannot_be_approved(credit_db,customer_setup):
@@ -151,12 +152,95 @@ async def test_oversized_audio_cannot_be_approved(credit_db,customer_setup):
     row=await sales.claim(456,999);key=row['id']
     await dm.update(key,status='audio_ready',audio_path=key+'/long.mp3',audio_url='https://storage.example/long.mp3')
     async with aiosqlite.connect(database.DATABASE_PATH) as db:
-        await db.execute("INSERT INTO ded_moroz_audio_versions(order_id,version,text,provider_url,path,public_url,details,duration) VALUES (?,0,'текст','',?,?,?,67)",
+        await db.execute("INSERT INTO ded_moroz_audio_versions(order_id,version,text,provider_url,path,public_url,details,duration) VALUES (?,0,'текст','',?,?,?,73.01)",
             (key,key+'/long.mp3','https://storage.example/long.mp3','{}'));await db.commit()
     with pytest.raises(ValueError):await dm.approve(key,456,0)
     with pytest.raises(ValueError):await dm.choose_audio(key,456,0,0,999)
     assert (await dm.get(key))['status']=='audio_ready'
     worker.heygen.create_video.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('seconds','expected_status'), [(76.5,'publish'), (76.51,'manual')])
+async def test_muxed_video_uses_full_duration_limit(credit_db,customer_setup,monkeypatch,seconds,expected_status):
+    import media_service
+    import video_service
+
+    worker,_=customer_setup
+    invoice=await sales.checkout(456)
+    await sales.mark_paid(invoice['order_id'],'render-duration')
+    key=(await sales.claim(456,999))['id']
+    await dm.update(key,status='render',audio_path=key+'/speech.mp3',raw_path=key+'/source.mp4')
+    monkeypatch.setattr(media_service,'audio_duration',AsyncMock(return_value=seconds))
+    monkeypatch.setattr(video_service,'render_ded_moroz',AsyncMock())
+    await worker.tick()
+    assert (await dm.get(key))['status']==expected_status
+
+
+async def test_verified_review_mp3_resumes_family_order_at_customer_approval(credit_db,customer_setup,tmp_path,monkeypatch):
+    import aiosqlite
+    from ded_moroz_review_audio import review
+    from heygen_tts import HeyGenTTSAdapter
+    from media_service import audio_duration
+    from test_ded_moroz_family import details
+
+    worker,_=customer_setup
+    monkeypatch.setattr(database,'_now_ts',lambda:stamp(12,8))
+    provider=AsyncMock(side_effect=AssertionError('unexpected provider request'))
+    monkeypatch.setattr(HeyGenTTSAdapter,'check_voice',provider)
+    customer=456
+    invoice=await sales.checkout(customer,variant='family',children_count=2)
+    await sales.mark_paid(invoice['order_id'],'verified-review')
+    key=(await sales.claim(customer,999,payment_key=invoice['order_id']))['id']
+    facts=json.dumps(details(),ensure_ascii=False)
+    await dm.update(key,status='manual',error='audio_ready:duration_limit',details=facts,text='Предыдущая озвучка.')
+    async with aiosqlite.connect(database.DATABASE_PATH) as db:
+        await db.execute('UPDATE ded_moroz_orders SET version=1, regeneration_attempts=1 WHERE id=?',(key,))
+        for version in (0,1):
+            await db.execute('''INSERT INTO ded_moroz_audio_versions
+                (order_id,version,text,provider_url,public_url,path,duration,provider,voice_id,model,details)
+                VALUES (?,?,'Предыдущий вариант','',?,?,92.94,'heygen',?,?,?)''',
+                (key,version,f'https://storage.example/old-{version}.mp3',f'{key}/old-{version}.mp3',
+                 worker.settings.voice_id,worker.settings.tts_model,facts))
+        await db.commit()
+
+    stage=tmp_path/'review'
+    stage.mkdir(mode=0o700)
+    staged=dm.Assets(stage,worker.config)
+    adapter=HeyGenTTSAdapter(None,worker.settings.voice_id,staged,model=worker.settings.tts_model)
+    speech,manifest,_=adapter.names(key,2)
+    audio=staged.path(speech)
+    audio.parent.mkdir()
+    subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','sine=frequency=400:duration=72.15',
+                    '-c:a','libmp3lame',str(audio)],check=True)
+    (stage/'review.mp3').hardlink_to(audio)
+    revised='[deep voice] С Новым годом!'
+    measured=await audio_duration(audio)
+    assert measured==pytest.approx(72.18,abs=.05)
+    staged.path(manifest).write_text(json.dumps({'request_sha256':adapter.fingerprint(revised),
+        'audio_sha256':staged.checksum(audio),'delivery_sha256':adapter.delivery_hash(),'duration':measured}))
+
+    with pytest.raises(ValueError,match='контроль оплаты'):
+        await review(worker.assets,worker.settings,stage,key,123,revised,apply=True)
+    assert (await dm.get(key))['status']=='manual'
+    assert await review(worker.assets,worker.settings,stage,key,customer,revised)==measured
+    assert not worker.assets.path(f'{key}/review-v2.mp3').exists()
+    assert await review(worker.assets,worker.settings,stage,key,customer,revised,apply=True)==measured
+    with pytest.raises(ValueError,match='контроль оплаты'):
+        await review(worker.assets,worker.settings,stage,key,customer,revised,apply=True)
+    assert (await dm.get(key))['status']=='audio_publish'
+    await step(worker,key)
+    ready=await step(worker,key)
+    assert ready['status']=='audio_ready' and ready['version']==2 and ready['preview_sent']==1
+    assert ready['regeneration_attempts']==1 and ready['payment_order_id']==invoice['order_id']
+    assert [r['version'] for r in await dm.read('SELECT version FROM ded_moroz_audio_versions WHERE order_id=? ORDER BY version',(key,),all_rows=True)]==[0,1,2]
+    sent=worker.bot.send_message.await_args.kwargs
+    assert sent['user_id']==customer
+    assert sent['attachments'][1].payload.buttons[0][0].payload==f'dm_audio_choose:{key}:2:2'
+    worker.heygen.create_video.assert_not_awaited()
+    worker.tts.generate_speech.assert_not_awaited()
+    provider.assert_not_awaited()
+    assert await dm.choose_audio(key,customer,2,2,999)
+    assert (await dm.get(key))['approved_audio_path']==f'{key}/review-v2.mp3'
 
 
 async def test_payment_return_payload_opens_name_question_without_second_invoice(credit_db,customer_setup):

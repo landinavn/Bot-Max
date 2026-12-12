@@ -1,0 +1,11 @@
+{
+  "image_api_key": "<provider key>",
+  "image_model": "<approved model>",
+  "image_quality": "<approved quality>",
+  "bucket": "<private Web-only bucket>",
+  "storage_endpoint": "<approved HTTPS storage endpoint>",
+  "storage_region": "<storage region>",
+  "storage_access_key": "<restricted Web storage access key>",
+  "storage_secret_key": "<restricted Web storage secret>",
+  "storage_principals": "<verified storage access principal>"
+}

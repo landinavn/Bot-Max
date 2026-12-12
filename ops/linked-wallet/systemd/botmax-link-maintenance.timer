@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly Bot-Max Web linking retention sweep
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

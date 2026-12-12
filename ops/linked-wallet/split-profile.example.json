@@ -1,0 +1,14 @@
+{
+  "public_key": "/srv/botmax-pilot/public/permit.pem",
+  "public_pin": "ed25519:REPLACE_WITH_SHA256_OF_PUBLIC_PEM",
+  "controller_uid": 2101,
+  "signer": {"path": "/run/botmax-pilot/authority/signer.sock", "uid": 2101},
+  "max": {
+    "database": "/srv/botmax-pilot/max/target.sqlite3",
+    "socket": {"path": "/run/botmax-pilot/max/writer.sock", "uid": 2102}
+  },
+  "web": {
+    "database": "/srv/botmax-pilot/web/target.sqlite3",
+    "socket": {"path": "/run/botmax-pilot/web/writer.sock", "uid": 2103}
+  }
+}

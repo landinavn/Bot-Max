@@ -1,4 +1,5 @@
 """HeyGen v3: one explicit mutation; durable IDs are owned by ded_moroz."""
+from safe_logging import get_logger
 import logging
 import re
 from urllib.parse import quote
@@ -8,7 +9,7 @@ import httpx
 from multstudio.assets import https_url
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class HeyGenError(RuntimeError):
@@ -34,7 +35,7 @@ class HeyGenAdapter:
             response = await client.request(method, self.BASE+path, headers=headers, json=payload)
         if response.status_code not in (200,201,202):
             if method.upper() == 'POST' and path == '/v3/models/audio/tts' and response.status_code == 400:
-                logger.error("HeyGen TTS Error 400: %s",response.text.replace(self.key,"[redacted]"))
+                logger.event('api_error', level=logging.ERROR, product='ded_moroz', http_status=response.status_code)
             # Keep the exception generic; provider diagnostics stay in the server log.
             raise HeyGenError(f'HeyGen HTTP {response.status_code}. Проверьте задание перед новым платным запросом.',status_code=response.status_code)
         result=response.json()
@@ -58,6 +59,8 @@ class HeyGenAdapter:
                 'output_format':{'encoding':'mp3','sample_rate_hertz':44100,'bitrate_bps':192000}}
 
     async def generate_speech(self, text: str) -> str:
+        from private_media import mutation_policy
+        mutation_policy()
         """One synchronous speech POST; Instant voices use tags, not speed/pitch controls."""
         data=await self.request('POST','/v3/models/audio/tts',payload=self.speech_payload(text),timeout=180)
         url = data.get('audio_url')
@@ -67,6 +70,8 @@ class HeyGenAdapter:
         return url
 
     async def create_avatar(self, url, key):
+        from legacy_media import vendor_input
+        url = await vendor_input(url, 'heygen-avatar')
         https_url(url)
         data=await self.request('POST','/v3/avatars',payload={
             'type':'photo','name':'Ded Moroz','file':{'type':'url','url':url}},idempotency=key)
@@ -80,6 +85,40 @@ class HeyGenAdapter:
         return data.get('avatar_item',data)
 
     async def create_video(self, avatar_id, audio_url, key):
+        from legacy_media import vendor_input
+        audio_url = await vendor_input(audio_url, 'heygen-video')
+        return await self._video_with_audio_url(avatar_id, audio_url, key)
+
+    async def create_video_from_private_audio(self, avatar_id, store, reference, access, key, *, hosts,
+                                              authorize, ttl=300):
+        import asyncio
+        from urllib.parse import urlsplit
+
+        from commercial_recovery import require
+        from emergency_hold import require_operations_open
+        from private_media import Access, PrivateMedia, is_signed_url
+        from service_recovery import enabled as selective_recovery
+
+        require_operations_open()
+        require('ded_moroz')
+        if (selective_recovery() or type(store) is not PrivateMedia or type(access) is not Access
+                or access.role != 'service' or access.owner is None or access.owner.namespace != 'account'
+                or not access.private_required or not access.order_id
+                or not 1 <= ttl <= 300 or not await authorize()):
+            raise HeyGenError('Private audio transfer is unavailable.')
+        metadata = await asyncio.to_thread(store.stat, reference, access)
+        if metadata['content_type'] != 'audio/mpeg':
+            raise HeyGenError('Only approved MP3 speech can be submitted.')
+        signed = await asyncio.to_thread(store.presign, reference, access, ttl=ttl)
+        parsed = urlsplit(signed.url)
+        if (parsed.scheme != 'https' or parsed.hostname not in hosts or parsed.port not in (443, None)
+                or parsed.username or parsed.password or parsed.fragment or not parsed.path
+                or not 0 < signed.expires_at - int(store.clock()) <= ttl or not is_signed_url(signed.url)
+                or not await authorize()):
+            raise HeyGenError('Private audio transfer is unavailable.')
+        return await self._video_with_audio_url(avatar_id, signed.url, key)
+
+    async def _video_with_audio_url(self, avatar_id, audio_url, key):
         https_url(audio_url)
         data=await self.request('POST','/v3/videos',payload={
             'type':'avatar','avatar_id':self.identifier(avatar_id),'audio_url':audio_url,

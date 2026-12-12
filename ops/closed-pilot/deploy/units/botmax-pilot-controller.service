@@ -1,0 +1,26 @@
+[Unit]
+Description=Bot-Max synthetic pilot controller
+Requires=botmax-pilot-netns.service
+After=botmax-pilot-netns.service botmax-pilot-signer.service botmax-pilot-max.service botmax-pilot-web.service
+PartOf=botmax-pilot.target
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/botmax-pilot/app
+NetworkNamespacePath=/run/netns/botmax-pilot
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+Environment=MAX_BOT_TOKEN=synthetic-test-token AWS_EC2_METADATA_DISABLED=true
+User=botmax-pilot-auth
+Group=botmax-pilot-ipc
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/var/lib/botmax-pilot-cabinet /srv/botmax-pilot/keys
+ReadWritePaths=/run/botmax-pilot/authority /srv/botmax-pilot/state /srv/botmax-pilot/checkpoints/witness
+ExecStartPre=/opt/botmax-pilot/venv/bin/python /opt/botmax-pilot/app/ops/closed-pilot/deploy/verify.py wait-peers /srv/botmax-pilot/profile.json
+ExecStart=/opt/botmax-pilot/venv/bin/python -m payment_receipts.split controller /srv/botmax-pilot/profile.json --root /srv/botmax-pilot/state/authority --witness /srv/botmax-pilot/checkpoints/witness --secret-file /srv/botmax-pilot/state/fixture-secret --port 4287

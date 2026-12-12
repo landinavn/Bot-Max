@@ -1,0 +1,9 @@
+[Unit]
+Description=Review due Bot-Max disconnection minimizations hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

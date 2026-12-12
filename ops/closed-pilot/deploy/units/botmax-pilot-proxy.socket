@@ -1,0 +1,7 @@
+[Unit]
+Description=Bot-Max pilot access on host loopback
+PartOf=botmax-pilot.target
+
+[Socket]
+ListenStream=127.0.0.1:4173
+Service=botmax-pilot-proxy.service

@@ -1,0 +1,15 @@
+[Unit]
+Description=Bot-Max media lifecycle worker
+After=botmax.service
+ConditionPathExists=/etc/botmax/media-lifecycle.env
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root/Bot-Max
+EnvironmentFile=/etc/botmax/media-lifecycle.env
+ExecStart=/root/Bot-Max/ops/media-lifecycle/run-lifecycle.sh
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=90

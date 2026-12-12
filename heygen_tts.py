@@ -151,7 +151,7 @@ class HeyGenTTSAdapter:
             raise HeyGenSpeechError('voice_unavailable','Выбранный Instant-клон HeyGen не готов или недоступен.',safe_to_retry=True)
         return data
 
-    async def generate_speech(self,text,*,job_id=None,version=0):
+    async def generate_speech(self,text,*,job_id=None,version=0,authorize=None):
         job_id=job_id or uuid4().hex;text=prepare_speech_text(text)
         signature=self.fingerprint(text)
         cached=await self.cached_speech(text,job_id=job_id,version=version)
@@ -166,6 +166,8 @@ class HeyGenTTSAdapter:
             async with asyncio.timeout(240):
                 if not url:
                     await self.check_voice()
+                    if authorize is not None and not await authorize():
+                        raise HeyGenSpeechError('authorization','Озвучка больше не разрешена.',safe_to_retry=True)
                     post_started=True
                     try:url=await self.client.generate_speech(text)
                     except HeyGenError as exc:raise self.error(exc) from None

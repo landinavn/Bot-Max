@@ -1,4 +1,5 @@
 """Admin-reviewed launch campaign, durable recipients, no automatic broadcast."""
+from safe_logging import get_logger
 import asyncio
 import logging
 from datetime import datetime
@@ -13,11 +14,11 @@ import database
 import ded_moroz_sales as sales
 
 CAMPAIGN='ded_moroz_launch_20261116'
-logger=logging.getLogger(__name__)
+logger=get_logger(__name__)
 TEXT=('🎅 Дедушка Мороз готовит персональное поздравление вашему ребёнку!\n\n'
       'Укажите имя и несколько фактов: что ребёнок любит, чему научился и чем вас радует. '
       'Дед Мороз скажет об этом в видео! Фотография ребёнка появится в красивой новогодней рамке.\n\n'
-      '🎬 Прикреплён короткий пример — начало поздравления. Полный ролик около минуты, до 70 секунд. '
+      f'🎬 Прикреплён короткий пример — начало поздравления. Полный ролик около минуты, до {sales.MAX_VIDEO_DURATION}. '
       'Перед созданием видео можно прослушать озвучку, один раз исправить данные и выбрать первый или второй вариант.\n\n'
       +sales.PRICE_TEXT+'\n\nНажмите «Старт», чтобы заказать поздравление!')
 
@@ -44,6 +45,7 @@ async def preview(event,*,confirm=False):
 
 
 async def send(event,lock):
+    from privacy.marketing_gate import fingerprint_media, send_marketing
     from ded_moroz import read,tell
     from handlers import max_error_status
     today=datetime.fromtimestamp(database._now_ts(),ZoneInfo('Europe/Moscow')).date()
@@ -52,9 +54,16 @@ async def send(event,lock):
     if lock.locked():
         await tell(event,'Рассылка уже выполняется.');return
     async with lock:
+        fingerprints = await asyncio.to_thread(fingerprint_media, sales.EXAMPLE)
         content=await messages(event.bot)
+        if fingerprints != await asyncio.to_thread(fingerprint_media, sales.EXAMPLE):
+            raise ValueError('Campaign media changed during upload.')
         success=failed=0;stopped=False
+        from max_subject_requests import permits
+
         for user in await database.get_active_user_ids():
+            if not await permits(user):
+                continue
             day=datetime.fromtimestamp(database._now_ts(),ZoneInfo('Europe/Moscow')).date()
             if day>datetime(2026,11,18).date() or not sales.enabled():stopped=True;break
             row=await read('SELECT * FROM ded_moroz_broadcast WHERE campaign=? AND user_id=?',(CAMPAIGN,user))
@@ -64,15 +73,20 @@ async def send(event,lock):
             try:
                 for index,(text,attachments) in enumerate(content):
                     if row and index<row['next_message']:continue
-                    result=await event.bot.send_message(user_id=user,text=text,attachments=attachments)
-                    if result is None:raise RuntimeError('MAX не подтвердил рассылку.')
+                    result = await send_marketing(event.bot, user_id=user, campaign=CAMPAIGN, part=index,
+                                                  text=text, attachments=attachments,
+                                                  media_sources=fingerprints if index == 0 else ())
+                    if result.deferred:
+                        break
+                    if not result.confirmed:raise RuntimeError('MAX не подтвердил рассылку.')
                     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                         await db.execute('''INSERT INTO ded_moroz_broadcast(campaign,user_id,next_message,completed) VALUES (?,?,?,?)
                             ON CONFLICT(campaign,user_id) DO UPDATE SET next_message=MAX(next_message,excluded.next_message),completed=MAX(completed,excluded.completed)''',
                             (CAMPAIGN,user,index+1,int(index==len(content)-1)))
                         await db.commit()
                     await asyncio.sleep(.5)
-                success+=1
+                else:
+                    success+=1
             except Exception as exc:
                 logger.error('Рассылка Деда Мороза: пользователь %s, ошибка %s',user,type(exc).__name__)
                 failed+=1

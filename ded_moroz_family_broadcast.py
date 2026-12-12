@@ -1,4 +1,5 @@
 """Admin-reviewed launch campaign, durable recipients, no automatic broadcast."""
+from safe_logging import get_logger
 import asyncio
 import logging
 from datetime import datetime
@@ -12,7 +13,7 @@ import database
 import ded_moroz_sales as sales
 
 CAMPAIGN='ded_moroz_family_launch_20261119'
-logger=logging.getLogger(__name__)
+logger=get_logger(__name__)
 def campaign_open():
     today=datetime.fromtimestamp(database._now_ts(),ZoneInfo('Europe/Moscow')).date()
     return sales.enabled() and datetime(2026,11,19).date()<=today<=datetime(2026,11,22).date()
@@ -47,6 +48,7 @@ async def preview(event,*,confirm=False):
 
 
 async def send(event,lock):
+    from privacy.marketing_gate import fingerprint_media, send_marketing
     from ded_moroz import read,tell
     from handlers import max_error_status
     if not campaign_open():
@@ -54,9 +56,17 @@ async def send(event,lock):
     if lock.locked():
         await tell(event,'Рассылка уже выполняется.');return
     async with lock:
+        from ded_moroz_family import EXAMPLE
+        fingerprints = await asyncio.to_thread(fingerprint_media, EXAMPLE)
         content=await messages(event.bot)
+        if fingerprints != await asyncio.to_thread(fingerprint_media, EXAMPLE):
+            raise ValueError('Campaign media changed during upload.')
         success=failed=0;stopped=False
+        from max_subject_requests import permits
+
         for user in await database.get_active_user_ids():
+            if not await permits(user):
+                continue
             if not campaign_open():stopped=True;break
             row=await read('SELECT * FROM ded_moroz_broadcast WHERE campaign=? AND user_id=?',(CAMPAIGN,user))
             if row and row['completed']:continue
@@ -66,16 +76,21 @@ async def send(event,lock):
                 for index,(text,attachments) in enumerate(content):
                     if row and index<row['next_message']:continue
                     if not campaign_open():stopped=True;break
-                    result=await event.bot.send_message(user_id=user,text=text,attachments=attachments)
-                    if result is None:raise RuntimeError('MAX не подтвердил рассылку.')
+                    result = await send_marketing(event.bot, user_id=user, campaign=CAMPAIGN, part=index,
+                                                  text=text, attachments=attachments,
+                                                  media_sources=fingerprints if index == 0 else ())
+                    if result.deferred:
+                        break
+                    if not result.confirmed:raise RuntimeError('MAX не подтвердил рассылку.')
                     async with aiosqlite.connect(database.DATABASE_PATH,timeout=30) as db:
                         await db.execute('''INSERT INTO ded_moroz_broadcast(campaign,user_id,next_message,completed) VALUES (?,?,?,?)
                             ON CONFLICT(campaign,user_id) DO UPDATE SET next_message=MAX(next_message,excluded.next_message),completed=MAX(completed,excluded.completed)''',
                             (CAMPAIGN,user,index+1,int(index==len(content)-1)))
                         await db.commit()
                     await asyncio.sleep(.5)
+                else:
+                    success+=1
                 if stopped:break
-                success+=1
             except Exception as exc:
                 logger.error('Рассылка Деда Мороза: пользователь %s, ошибка %s',user,type(exc).__name__)
                 failed+=1

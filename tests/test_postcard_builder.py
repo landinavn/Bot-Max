@@ -64,7 +64,7 @@ async def begin(flow,event='birthday',template='mode_bday_young',photo=False):
     return (await context.get_data())['token']
 
 
-@pytest.mark.parametrize('event',list(builder.EVENTS)[:-1])
+@pytest.mark.parametrize('event',[event for event in builder.EVENTS if event not in {"custom", "christmas"}])
 async def test_all_events_require_confirmation_before_generation(flow,event):
     key=await begin(flow,event,template='mode_ny' if event=='newyear' else 'mode_bday_young')
     flow[2].assert_not_awaited()
@@ -342,3 +342,67 @@ async def test_existing_card_reupload_does_not_consume_a_card_credit_or_generate
     assert (await context.get_data())['music_builder_request'] == key
     assert (await database.get_user(456))['balance'] == balance
     generator.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("event_type", "template"), [
+    ("christmas", "vintagechristmascard"),
+    ("newyear", "ussrcalendar2027"),
+    ("newyear", "sfamilysnowglobe"),
+])
+async def test_max_seasonal_template_uses_existing_confirm_and_single_charge(flow, event_type, template):
+    await database.grant_free_trial(456)
+    router, context, provider = flow
+    payload = make_event(payload="cat_cards")
+    await function(router, "category_menu")(payload, context)
+    await tap(flow, "event", event_type)
+    await tap(flow, "template", template)
+    await tap(flow, "photo", "random")
+    assert await context.get_state() == builder.PostcardBuilderStates.photo_choice
+    await tap(flow, "photo", "upload")
+    uploaded = make_event(photos=("https://photo.example/family.png",))
+    await function(router, "postcard_builder_photo")(uploaded, context)
+    assert await context.get_state() == builder.PostcardBuilderStates.group_count
+    await tap(flow, "count", "2")
+    await tap(flow, "age", "adult_or_mixed")
+    await write(flow, "С праздником!")
+    key = (await context.get_data())["token"]
+    provider.assert_not_awaited()
+    assert (await database.get_postcard_request(key, 456))["status"] == "draft"
+    await tap(flow, "action", "confirm")
+    await tap(flow, "action", "confirm")
+    provider.assert_awaited_once()
+    assert provider.await_args.args[0] == "https://photo.example/family.png"
+    assert provider.await_args.kwargs == {"seasonal_template": template, "people_count": 2, "age_group": "adult_or_mixed"}
+    assert (await database.get_postcard_request(key, 456))["status"] == "delivered"
+    assert (await database.get_user(456))["balance"] == 0
+
+
+@pytest.mark.parametrize(("template", "keyword"), [
+    ("vintagechristmascard", "candlelight"),
+    ("ussrcalendar2027", "bottom 41%"),
+    ("sfamilysnowglobe", "inside one large clear glass"),
+])
+async def test_max_seasonal_generator_applies_layout_before_legacy_storage(monkeypatch, template, keyword):
+    store = AsyncMock(return_value=["https://result.example/card.png"])
+    monkeypatch.setattr(service, "_generate_and_store", store)
+    delivered = await service.generate_builder_postcard(
+        "https://photo.example/family.png", "Scene", "С праздником!", seasonal_template=template, people_count=2,
+    )
+    assert delivered == store.return_value
+    assert keyword in store.await_args.kwargs["prompt_override"]
+    assert "exactly 2 distinct participants" in store.await_args.kwargs["prompt_override"]
+    assert "С праздником!" not in store.await_args.kwargs["prompt_override"]
+    assert store.await_args.kwargs["seasonal_template"] == template
+    assert store.await_args.kwargs["postcard_mode"] == "postcard_builder"
+
+    from io import BytesIO
+    from PIL import Image
+
+    picture = BytesIO()
+    Image.new("RGB", (1024, 1536), "#C8AF8E").save(picture, "PNG")
+    with Image.open(BytesIO(service._render_seasonal_postcard(picture.getvalue(), "С праздником!", template))) as result:
+        assert result.format == "PNG"
+        assert result.getpixel((512, 650)) == (200, 175, 142)
+        assert result.size == (1024, 1536)
+        if template == "ussrcalendar2027":
+            assert result.getpixel((20, 1530)) != (200, 175, 142)

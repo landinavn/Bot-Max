@@ -12,6 +12,8 @@ from config import POSTCARD_TEMPLATES
 from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt as newyear_prompt, load_style_reference
 from postcard_design import EVENTS, STYLES, SUBJECTS, TEMPLATE_GROUPS, build_prompt
 from web_api.security import APIError
+from postcard_caption import render_artwork
+from postcard_seasonal import SEASONAL_SCENES, caption_prompt, seasonal_catalog, seasonal_portrait
 from .provider import ProviderFailure
 from .provider_scope import generation_scope
 from .render import VISION
@@ -24,11 +26,12 @@ DIRECT_TEMPLATES = {'morning': ('mode_goodmorning',), 'mother': ('mode_mother', 
 TEMPLATE_OPTIONS = {**TEMPLATE_GROUPS, **{
     event: tuple((POSTCARD_TEMPLATES[key]['name'], key) for key in keys) for event, keys in DIRECT_TEMPLATES.items()
 }}
+WEB_EVENTS, TEMPLATE_OPTIONS = seasonal_catalog(EVENTS, TEMPLATE_OPTIONS)
 ROLE_TEMPLATES = frozenset({'mode_teacher', 'mode_coach'})
 
 
 def builder_catalog():
-    return dict(events=EVENTS, styles=STYLES, subjects=SUBJECTS, templates=TEMPLATE_OPTIONS,
+    return dict(events=WEB_EVENTS, styles=STYLES, subjects=SUBJECTS, templates=TEMPLATE_OPTIONS,
                 max_people=MAX_REFERENCES, max_photos=MAX_REFERENCES)
 
 
@@ -45,11 +48,13 @@ def _bounded(value, limit):
 
 def card_design(event, *, has_photo, template=None, occasion=None, subject=None, style=None, details=None,
                 subject_custom=None, theme_info=None):
-    if not isinstance(event, str) or event not in EVENTS:
+    if not isinstance(event, str) or event not in WEB_EVENTS:
         raise APIError(422, 'invalid_card_design')
     if template is not None:
         if not isinstance(template, str) or not _template(event, template):
             raise APIError(422, 'invalid_card_design')
+        if template in SEASONAL_SCENES:
+            return SEASONAL_SCENES[template]
         if template.startswith('ny_'):
             return None
         if template in DIRECT_TEMPLATES.get(event, ()):
@@ -58,7 +63,7 @@ def card_design(event, *, has_photo, template=None, occasion=None, subject=None,
         return build_prompt({'template': template, 'photo': has_photo})
     if not isinstance(subject, str) or subject not in SUBJECTS or not isinstance(style, str) or style not in STYLES:
         raise APIError(422, 'invalid_card_design')
-    return build_prompt(dict(event_name=_bounded(occasion, 100) if event == 'custom' else EVENTS[event],
+    return build_prompt(dict(event_name=_bounded(occasion, 100) if event == 'custom' else WEB_EVENTS[event],
                              subject=subject, style=style, details=_bounded(details, 2000), photo=has_photo,
                              **({'subject_custom': _bounded(subject_custom, 120)}
                                 if subject == 'custom' and subject_custom is not None else {})))
@@ -67,7 +72,7 @@ def card_design(event, *, has_photo, template=None, occasion=None, subject=None,
 def design_title(design):
     template = design.get('template')
     return next((title for title, key in TEMPLATE_OPTIONS.get(design['event'], ()) if key == template),
-                EVENTS[design['event']])
+                WEB_EVENTS[design['event']])
 
 
 def _verified_bytes(asset):
@@ -87,16 +92,15 @@ def _finish(png, text, mode, *, size=(1024, 1536)):
         if source.size != size or getattr(source, 'n_frames', 1) != 1:
             raise ValueError('Unexpected provider image size')
         source.verify()
-    if mode == 'newyear_card':
+    if mode and mode.startswith('ny_'):
         png = image_service._crop_newyear_card(png)
-    if text:
-        png = image_service.add_text_to_image(png, text, mode=mode)
-    for quality in (88, 78, 68):
-        result = BytesIO()
-        with Image.open(BytesIO(png), formats=['PNG']) as image:
+    with Image.open(BytesIO(png), formats=['PNG']) as source:
+        image = render_artwork(source, text, mode)
+        for quality in (88, 78, 68):
+            result = BytesIO()
             image.save(result, format='WEBP', quality=quality, method=4)
-        if result.tell() <= OUTPUT_LIMIT:
-            return result.getvalue()
+            if result.tell() <= OUTPUT_LIMIT:
+                return result.getvalue()
     raise ValueError('Provider image cannot fit the result limit')
 
 
@@ -117,8 +121,10 @@ class MaxImageProvider:
     async def generate_editor(self, theme, photo, text, *, owner, order, operation, authorize):
         if theme != 'winter':
             raise ProviderFailure('provider_configuration', definitive=True)
+        prompt = caption_prompt(image_service.postcard_prompt('mode_ny'), text)
         return await self._editor_image(owner, order, operation, 'postcards', photo,
-                                        image_service.postcard_prompt('mode_ny'), text, 'mode_ny', authorize)
+                                        image_service.finish_builder_prompt(prompt, has_photo=True),
+                                        text, 'mode_ny', authorize)
 
     async def generate_vision(self, category, photo, text, *, owner, order, operation, authorize):
         if category not in VISION:
@@ -159,7 +165,7 @@ class MaxImageProvider:
             image_service.validate_card_text(greeting)
         prompt = card_design(event, has_photo=bool(sources), template=template, occasion=occasion,
                              subject=subject, style=style, details=details, subject_custom=subject_custom, theme_info=theme_info)
-        mode = template if template in DIRECT_TEMPLATES.get(event, ()) else 'postcard_builder'
+        mode = template
         reference = None
         if prompt is None:
             if not sources:
@@ -169,10 +175,11 @@ class MaxImageProvider:
             if reference is not None:
                 await thread_call(image_service._validate_newyear_style_reference, reference)
             prompt = newyear_prompt(name, group, len(sources), has_style_reference=reference is not None)
-            mode = 'newyear_card'
+        elif template in SEASONAL_SCENES:
+            prompt = seasonal_portrait(template, group)
         elif sources and people > 1:
             prompt += f' Show exactly {people} distinct participants from the supplied references. {group.composition}'
-        prompt = image_service.finish_builder_prompt(prompt, has_photo=bool(sources))
+        prompt = image_service.finish_builder_prompt(caption_prompt(prompt, greeting, template), has_photo=bool(sources))
         return await self._generate(owner, order, operation, 'postcards', sources, prompt, greeting, mode,
                                     authorize, reference=reference)
 

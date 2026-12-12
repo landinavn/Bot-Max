@@ -905,6 +905,7 @@ async def _generate_and_store(
     style_reference_url: str | None = None, style_reference_urls: tuple[str, ...] | None = None,
     image_size: str | None = None, identity_reference_urls: tuple[str, ...] | None = None,
     local_style_reference: bytes | None = None, crop_newyear: bool = False,
+    seasonal_template: str | None = None,
 ) -> list[str]:
     if photo_url is None:
         if postcard_mode != "postcard_builder" or not prompt_override:
@@ -945,7 +946,10 @@ async def _generate_and_store(
         for image_bytes in images:
             if postcard_mode == "newyear_card" or crop_newyear:
                 image_bytes = await asyncio.to_thread(_crop_newyear_card, image_bytes)
-            if postcard_text is not None:
+            if seasonal_template is not None:
+                image_bytes = await asyncio.to_thread(_render_seasonal_postcard, image_bytes, postcard_text,
+                                                      seasonal_template)
+            elif postcard_text is not None:
                 image_bytes = await asyncio.to_thread(add_text_to_image, image_bytes, postcard_text, mode=postcard_mode)
             if preview_watermark:
                 image_bytes = await asyncio.to_thread(add_preview_watermark, image_bytes)
@@ -1824,12 +1828,30 @@ def apply_text_to_image(image_path, text):
     return path
 
 
+def _render_seasonal_postcard(image_bytes, text, template):
+    from postcard_caption import render_artwork
+
+    output = BytesIO()
+    with Image.open(BytesIO(image_bytes)) as source:
+        render_artwork(source, text, template).save(output, format="PNG")
+    return output.getvalue()
+
+
 @generation_scope("postcards")
-async def generate_builder_postcard(photo_url, prompt, card_text, *, newyear_template=None, people_count=1, age_group="adult_or_mixed"):
+async def generate_builder_postcard(photo_url, prompt, card_text, *, newyear_template=None, people_count=1,
+                                    age_group="adult_or_mixed", seasonal_template=None):
     validate_card_text(card_text)
     if not isinstance(prompt, str) or not 1 <= len(prompt) <= 12000:
         raise ValueError("Некорректное описание открытки")
     kwargs = {}
+    if seasonal_template is not None:
+        from postcard_seasonal import SEASONAL_SCENES, caption_prompt, seasonal_portrait
+
+        if not photo_url or newyear_template is not None or seasonal_template not in SEASONAL_SCENES:
+            raise ValueError("Для этого шаблона требуется фотография.")
+        group = CardGroup(people_count, age_group)
+        prompt = caption_prompt(seasonal_portrait(seasonal_template, group), card_text, seasonal_template)
+        kwargs["seasonal_template"] = seasonal_template
     if newyear_template is not None:
         group = CardGroup(people_count, age_group)
         reference = await asyncio.to_thread(load_style_reference, newyear_template) if photo_url else None

@@ -226,7 +226,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
             wishLimit={data.wish_limit} reloadRights={() => load(false)} />}
         {draft.photos.length > 0 && !["ready", "cancelled", "expired"].includes(draft.state) && <>
           {draft.photos.map((item, index) => <details key={item.id} open={!item.ready || index === 0} className="account-confirm">
-            <summary>Фото {index + 1} · {photoKinds[item.subject]}{item.ready ? " · загружено" : ""}</summary>
+            <summary>Фото {index + 1} из {draft.photos.length} · {photoKinds[item.subject]}{item.ready ? " · загружено" : ""}</summary>
             <Editing api={api} draft={draft} item={item} setDraft={setDraft} available={data.available} working={working}
               wishLimit={data.wish_limit} reloadRights={() => load(false)} />
           </details>)}
@@ -242,6 +242,10 @@ const templatePreviews: Record<string, string> = {
   ny_stage_stars: "/account/assets/postcard-reference-stage-stars.webp",
   ny_luxury_tree: "/account/assets/postcard-reference-luxury-tree.webp",
   ny_grand_staircase: "/account/assets/postcard-reference-grand-staircase.webp",
+};
+const templateDescriptions: Record<string, string> = {
+  ussrcalendar2027: "Годовой календарь на 2027 год с портретом.",
+  sfamilysnowglobe: "Семейный портрет в зимней миниатюре.",
 };
 const ages = {
   adult_or_mixed: "Взрослые или взрослые с детьми",
@@ -300,8 +304,9 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
     age: "Какого они возраста?", count: "Сколько фото вы загрузите?", consent: "Разрешите обработку описания",
     wish: "Что написать на открытке?", review: "Проверьте открытку перед запуском",
     result: draft?.state === "ready" ? "Открытка готова" : "Ваша открытка" };
+  const photoNumber = activePhoto >= 0 ? `Фото ${activePhoto + 1} из ${photos.length}` : "";
   const title = activeKind >= 0 ? `Кто на фото ${activeKind + 1}?` : activePhoto >= 0
-    ? `Загрузите фото ${activePhoto + 1} из ${photos.length}` : headings[uiStep];
+    ? (currentPhoto?.ready ? "Фото загружено" : "Загрузите фото") : headings[uiStep];
 
   useEffect(() => { focus.current?.focus({ preventScroll: true }); focus.current?.scrollIntoView({ block: "nearest" }); }, [uiStep]);
   useEffect(() => {
@@ -376,9 +381,12 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
   function choices(entries: [string, string][], select: (key: string) => void, value?: string) {
     return <div className="postcard-wizard-choices">{entries.map(([key, name]) =>
       <button key={key} type="button" className="postcard-wizard-choice" disabled={busy}
-        aria-pressed={key === value} onClick={() => select(key)}>
+        aria-pressed={key === value} onClick={() => select(key)}
+        aria-label={templateDescriptions[key] ? name : undefined}
+        aria-describedby={templateDescriptions[key] ? "template-description-" + key : undefined}>
         {templatePreviews[key] && <img src={templatePreviews[key]} alt="" loading="lazy" />}
         <span>{name}</span>
+        {templateDescriptions[key] && <small id={"template-description-" + key}>{templateDescriptions[key]}</small>}
       </button>)}</div>;
   }
 
@@ -392,7 +400,7 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
 
   return <section className="account-card account-stack postcard-wizard">
     {uiStep !== "result" && <div className="account-stack">
-      <small>Шаг {index >= 0 ? index + 1 : setupSteps.length} из {steps.length}</small>
+      <small>Шаг {index >= 0 ? index + 1 : setupSteps.length} из {steps.length}{activePhoto >= 0 && " — загрузка фотографии"}</small>
       <progress aria-label="Прогресс создания открытки" max={steps.length} value={index >= 0 ? index + 1 : setupSteps.length} />
     </div>}
     <h2 tabIndex={-1} ref={focus}>{title}</h2>
@@ -439,9 +447,12 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
         })}>Разрешить обработку данных</button>
       </details>
     </>}
-    {currentPhoto && draft && <Editing key={currentPhoto.id} api={api} draft={draft} item={currentPhoto}
-      setDraft={setDraft} available={options.available} working wishLimit={options.wish_limit} reloadRights={reloadRights}
-      photoOnly onContinue={() => go(photos[activePhoto + 1] ? "upload-" + (activePhoto + 1) : "wish")} />}
+    {currentPhoto && draft && <>
+      <p className="postcard-photo-label">{photoNumber} · {photoKinds[currentPhoto.subject]}</p>
+      <Editing key={currentPhoto.id} api={api} draft={draft} item={currentPhoto}
+        setDraft={setDraft} available={options.available} working wishLimit={options.wish_limit} reloadRights={reloadRights}
+        photoOnly onContinue={() => go(photos[activePhoto + 1] ? "upload-" + (activePhoto + 1) : "wish")} />
+    </>}
     {uiStep === "wish" && <>
       <label className="account-field">Поздравление<textarea value={wish ?? ""} rows={4} maxLength={options.wish_limit}
         onChange={event => setWish(event.target.value)} disabled={busy} /></label>
@@ -680,9 +691,18 @@ function Editing({ api, draft, item, setDraft, available, wishLimit, reloadRight
     {error && <p role="alert" className="account-error">{error}</p>}
     {busy && <p role="status">{busy}</p>}
     {perms && <div className="account-consents" aria-label="Согласия для фотографии">
+      {!approved && canEdit && <div className="postcard-consent-intro">
+        <h3>Подтвердите согласия перед загрузкой фото</h3>
+        <p>Откройте и подтвердите каждый пункт перед загрузкой фотографии.</p>
+      </div>}
       {perms.map(item => <details key={item.permission} className="account-confirm account-consent">
-        <summary>{labels[item.permission]} · <span>{item.allowed ? "подтверждено" :
-          item.last_action === "decline" ? "отклонено" : item.last_action === "revoke" ? "отозвано" : "нужно решение"}</span></summary>
+        <summary className="postcard-consent-summary">
+          <span>{labels[item.permission]}</span>
+          <span className="postcard-consent-status" data-allowed={item.allowed}>{item.allowed ? "Подтверждено" :
+            item.last_action === "decline" ? "Отклонено" : item.last_action === "revoke" ? "Отозвано" : "Не подтверждено"}</span>
+          <span className="postcard-consent-open">Открыть <span aria-hidden="true">⌄</span></span>
+          <span className="postcard-consent-close">Свернуть <span aria-hidden="true">⌃</span></span>
+        </summary>
         <div className="account-consent-body">
           {item.document && <>
             <p className="account-consent-version">Версия {item.document.version}</p>
@@ -724,6 +744,7 @@ function Editing({ api, draft, item, setDraft, available, wishLimit, reloadRight
       </div>
     </form>}
     {approved && photoReady && <>
+      {!photoOnly && <p role="status">Фото загружено</p>}
       {previewUrl && <figure className={"account-postcard-preview " + draft.theme}>
         <figcaption>Предварительный просмотр</figcaption>
         <img src={previewUrl} alt="Нормализованная фотография для открытки" />

@@ -19,6 +19,10 @@ from image_service import generate_builder_postcard, validate_card_text
 from private_media import retain_image_url, is_private
 from legacy_image_storage import owned_delivery
 from safe_logging import get_logger
+from postcard_seasonal import SEASONAL_SCENES, seasonal_catalog
+
+
+EVENTS, TEMPLATE_GROUPS = seasonal_catalog(EVENTS, TEMPLATE_GROUPS)
 
 logger=get_logger(__name__)
 PREFIX='pcb:'
@@ -71,10 +75,15 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                      generator=generate_builder_postcard, show_examples=None, offer_music=None):
     async def photo_choice(event,context,data):
         await context.set_state(PostcardBuilderStates.photo_choice)
+        if data.get('template') in SEASONAL_SCENES:
+            await reply(event, 'Добавьте одно фото. Для семейного портрета выберите общий снимок.',
+                        attachments=[keyboard(data, 'photo', (('upload', '📸 Загрузить фото'),))])
+            return
         await reply(event,PHOTO,attachments=[keyboard(data,'photo',(('upload','📸 Загрузить своё фото'),('random','✨ Сгенерировать случайное')))])
 
     async def after_photo(event,context,data):
-        if (data.get('template') or '').startswith('ny_'):
+        template = data.get('template')
+        if template in SEASONAL_SCENES or (template or '').startswith('ny_'):
             await context.set_state(PostcardBuilderStates.group_count)
             await reply(event,'Сколько человек будет на открытке? Выберите от 1 до 6.',
                         attachments=[keyboard(data,'count',((str(n),str(n)) for n in range(1,7)))]);return
@@ -133,10 +142,17 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
             if not dispatch:
                 await reply(event,'Генерация ожидает сверки. Повторный запрос не отправлен.');return
             try:
-                kwargs=({'newyear_template': data['template'][3:], 'people_count':data['people_count'], 'age_group':data['age_group']}
-                        if (data.get('template') or '').startswith('ny_') else {})
+                template = data.get('template')
+                if template in SEASONAL_SCENES:
+                    kwargs = {'seasonal_template': template, 'people_count': data['people_count'],
+                              'age_group': data['age_group']}
+                    prompt = SEASONAL_SCENES[template]
+                else:
+                    kwargs=({'newyear_template': template[3:], 'people_count':data['people_count'],
+                             'age_group':data['age_group']} if (template or '').startswith('ny_') else {})
+                    prompt = build_prompt(data)
                 with result_scope(user, key):
-                    urls=await generator(data.get('photo'),build_prompt(data),data['text'],**kwargs)
+                    urls=await generator(data.get('photo'),prompt,data['text'],**kwargs)
                 if len(urls)!=1 or not isinstance(urls[0],str) or not (urls[0].startswith('https://') or is_private(urls[0])):
                     raise RuntimeError('Invalid generated postcard reference')
             except Exception as exc:
@@ -282,6 +298,9 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                 if value=='upload':
                     await context.set_state(PostcardBuilderStates.photo)
                     await reply(event,'📸 Пришлите одно фото изображением.');return
+                if data.get('template') in SEASONAL_SCENES:
+                    await photo_choice(event, context, data)
+                    return
                 data=await context.update_data(photo=None)
                 await after_photo(event,context,data)
             elif action=='count' and state==PostcardBuilderStates.group_count and value in tuple(map(str,range(1,7))):

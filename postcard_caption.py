@@ -1,8 +1,9 @@
 """Postcard lettering and a calendar grid applied locally to generated artwork."""
 
 from calendar import Calendar
+from math import ceil
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageColor, ImageDraw, ImageOps
 
 from image_service import (
     _EMOJI_RE, _color_emoji_layout, _color_emoji_slots, _postcard_font,
@@ -39,29 +40,36 @@ PALETTES = {
 }
 
 
-def render_caption(image, text, template):
+def _caption_style(template):
+    reference = bool(template and template.startswith("ny_"))
+    center = .51 if template == CALENDAR_TEMPLATE else .86
+    limit = .13 if template == CALENDAR_TEMPLATE else .21
+    return reference, center, limit
+
+
+def _fit_caption(draw, width, height, text, template):
     validate_card_text(text)
     text, emoji = _color_emoji_slots(text)
-    if not emoji:
-        # Keep supported lettering if color emoji fonts are unavailable.
-        text = _EMOJI_RE.sub("", text)
+    reference, center, limit = _caption_style(template)
+    special_font = reference or template == "vintagechristmascard"
+    font_max = max(1, height // 22)
+    if _EMOJI_RE.search(text):
+        probe = _postcard_font(font_max, newyear=special_font)
+        missing = probe.getmask("\U0010FFFF")
+        def supported(match):
+            glyph = probe.getmask(match[0])
+            return "" if glyph.size == missing.size and bytes(glyph) == bytes(missing) else match[0]
+        text = _EMOJI_RE.sub(supported, text)
     if not text.strip():
-        return image
+        return None
 
-    width, height = image.size
     pad_x, pad_y = max(1, round(width * .038)), max(1, round(height * .012))
     max_width = round(width * .84) - 2 * pad_x
-    calendar = template == CALENDAR_TEMPLATE
-    max_height = round(height * (.13 if calendar else .21)) - 2 * pad_y
-    font_max = max(1, height // 22)
-    ink, paper = PALETTES.get(template, PLUM)
-    composed = image.convert("RGB")
-    draw = ImageDraw.Draw(composed, "RGBA")
+    max_height = round(height * limit) - 2 * pad_y
     spaces = {ord(key): "\u2003" for key in emoji}
 
     for size in range(font_max, 0, -1):
-        font = _postcard_font(size, newyear=bool(template and
-                              (template.startswith("ny_") or template == "vintagechristmascard")))
+        font = _postcard_font(size, newyear=special_font)
         spacing = max(1, size // 5)
         wrapped = _wrap_card_text(text, draw, font, max_width, spaces=spaces, break_long_words=True)
         if emoji:
@@ -75,13 +83,63 @@ def render_caption(image, text, template):
     else:
         raise ValueError("Text cannot fit the postcard")
 
-    center_y = height * (.51 if calendar else .86)
     x = round((width - right - left) / 2)
-    y = round(center_y - (top + bottom) / 2)
-    draw.rounded_rectangle(
-        (x + left - pad_x, y + top - pad_y, x + right + pad_x, y + bottom + pad_y),
-        radius=pad_y, fill=(*bytes.fromhex(paper[1:]), 242),
-    )
+    y = round(height * center - (top + bottom) / 2)
+    bounds = (x + left - pad_x, y + top - pad_y, x + right + pad_x, y + bottom + pad_y)
+    return bounds, pad_y, x, y, wrapped, font, spacing, lines, icons
+
+
+def caption_zone(text, template):
+    if not text:
+        return None
+    reference, center, _ = _caption_style(template)
+    width, height = (1023, 1364) if reference else (1024, 1536)
+    draw = ImageDraw.Draw(Image.new("L", (1, 1)))
+    fit = _fit_caption(draw, width, height, text, template)
+    if fit is None:
+        return None
+    (left, top, right, bottom) = fit[0]
+    # Give the image model a small guard around the measured artwork, in percentages.
+    return round(center * 100), ceil((bottom - top) / height * 100) + 2, ceil((right - left) / width * 100) + 2
+
+
+def _linear(value):
+    value /= 255
+    return value / 12.92 if value <= .04045 else ((value + .055) / 1.055) ** 2.4
+
+
+def _luminance(rgb):
+    return sum(weight * _linear(channel) for weight, channel in zip((.2126, .7152, .0722), rgb))
+
+
+def _contrast(low, high):
+    return (high + .05) / (low + .05)
+
+
+def _caption_colors(image, bounds, template):
+    dark, light = PALETTES.get(template, PLUM)
+    dark_lum, light_lum = (_luminance(ImageColor.getrgb(color)) for color in (dark, light))
+    sample = image.crop(bounds).resize((20, 12), Image.Resampling.BOX)
+    pixels = sample.get_flattened_data() if hasattr(sample, "get_flattened_data") else sample.getdata()
+    values = sorted(map(_luminance, pixels))
+    darkest, brightest = values[2], values[-3]
+    if dark_lum <= darkest and _contrast(dark_lum, darkest) >= 4.5:
+        return dark, None
+    if brightest <= light_lum and _contrast(brightest, light_lum) >= 4.5:
+        return light, None
+    return dark, (*ImageColor.getrgb(light), 242)
+
+
+def render_caption(image, text, template):
+    composed = image.convert("RGB")
+    draw = ImageDraw.Draw(composed, "RGBA")
+    fit = _fit_caption(draw, *composed.size, text, template)
+    if fit is None:
+        return image
+    bounds, radius, x, y, wrapped, font, spacing, lines, icons = fit
+    ink, backing = _caption_colors(composed, bounds, template)
+    if backing:
+        draw.rounded_rectangle(bounds, radius=radius, fill=backing)
     if lines:
         for line_x, baseline, line in lines:
             draw.text((round(x + line_x), round(y + baseline)), line, font=font, anchor="ls", fill=ink)

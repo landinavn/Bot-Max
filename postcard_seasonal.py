@@ -48,9 +48,29 @@ def seasonal_portrait(template, group):
             + group.composition)
 
 
-def caption_prompt(prompt, text, template=None):
-    # Keep the existing composition and identity instructions while replacing the broad
-    # empty area requested by legacy postcard prompts. The actual greeting stays local.
+def caption_prompt(prompt, text, template=None, *, reference_zone=None):
+    from postcard_caption import caption_zone
+
+    zone = caption_zone(text, template)
+    if zone is None:
+        reserved = "Continue the scene through the lower foreground without reserving any space for a greeting."
+    else:
+        center, height, width = zone
+        reserved = (f"Keep a quiet centered area, {height}% of the final image height and {width}% of its width, "
+                    f"centered at {center}% of the final image height measured from the top. "
+                    "Continue the scene at the edges of this area. Keep faces and important objects outside it.")
+
+    if reference_zone is not None:
+        opening = "Extend the natural floor below the subjects "
+        ending = "Render no text, even in the reserved area. " + reference_zone
+        before, separator, after = prompt.partition(opening)
+        if not separator or ending not in after:
+            raise ValueError("Unsupported MAX reference layout")
+        _, _, remainder = after.partition(ending)
+        floor = ("Keep the existing floor, landing or carpet from the reference as part of the scene. "
+                 if zone is None else reference_zone + " ")
+        return before + floor + reserved + " Do not paint a panel, frame, text or watermark." + remainder
+
     prompt = prompt.removesuffix(POSTCARD_REFERENCE_RULES).rstrip()
     for clause in (
         "Leave a large empty space at the bottom.",
@@ -61,15 +81,13 @@ def caption_prompt(prompt, text, template=None):
     ):
         prompt = prompt.replace(clause, "")
     if template == CALENDAR_TEMPLATE:
-        area = ("Compose the portrait above the halfway point. The year and calendar grid will be added "
-                "by software across the bottom 41% of the canvas.")
-        if text:
-            area += " Keep a modest naturally quiet strip near the midpoint for a short greeting."
-    elif text:
-        area = ("Keep a modest, naturally uncluttered area in the lower part of the composition, "
-                "centered around 86% of the image height or final crop. Keep faces and important "
-                "elements above it, and continue the scenery to the edges.")
+        layout = ("Compose the portrait above the halfway point. The year and calendar grid will be added "
+                  "by software across the bottom 41% of the canvas.")
+        if zone is not None:
+            layout += " " + reserved
+        else:
+            layout += " Reserve only the calendar area, with no separate space for a greeting."
     else:
-        area = "Continue the scenery naturally across the composition without a reserved text area."
+        layout = reserved
     return (prompt + "\nFor the final layout, this direction supersedes earlier text-area directions. "
-            + area + " Do not paint a blank panel, writing, lettering or watermarks.")
+            + layout + " Do not paint a blank panel, writing, lettering or watermarks.")

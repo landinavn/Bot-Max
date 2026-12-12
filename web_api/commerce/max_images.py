@@ -9,17 +9,23 @@ from PIL import Image
 
 import image_service
 from config import POSTCARD_TEMPLATES
-from newyear_cards import CardGroup, MAX_REFERENCES, build_prompt as newyear_prompt, load_style_reference
+from newyear_cards import CardGroup, MAX_REFERENCES, TEMPLATES, build_prompt as newyear_prompt, load_style_reference
+from postcard_caption import render_artwork
+from postcard_seasonal import CALENDAR_TEMPLATE, SEASONAL_SCENES, caption_prompt, seasonal_catalog, seasonal_portrait
 from postcard_design import EVENTS, STYLES, SUBJECTS, TEMPLATE_GROUPS, build_prompt
 from web_api.security import APIError
-from postcard_caption import render_artwork
-from postcard_seasonal import SEASONAL_SCENES, caption_prompt, seasonal_catalog, seasonal_portrait
 from .provider import ProviderFailure
 from .provider_scope import generation_scope
 from .render import VISION
 from .upload_storage import NORMAL_LIMIT, read_checked, thread_call
 
 OUTPUT_LIMIT = 2 * 1024**2
+# The original art files approved by install_newyear_references.py.
+REFERENCE_SHA256 = {
+    'stage_stars': '1bad4cb9a1cb27380bcfeaf387ef9fb930124eb5e6e139a1842d4bd87d0e079d',
+    'luxury_tree': '4db9b9a4193c4ece2a58575204030b5b2eeeb851a287fd296f1d5dc1236638ce',
+    'grand_staircase': 'c6fae7470c49d6e090f95d3cb9780941b191e8ab92b1afbb6e47b82dd22c0d5d',
+}
 DIRECT_TEMPLATES = {'morning': ('mode_goodmorning',), 'mother': ('mode_mother', 'mode_mother_bday'),
                     'halloween': ('mode_halloween',), 'march': ('mode_8march',),
                     'teacher': ('mode_teacher',), 'coach': ('mode_coach',)}
@@ -85,21 +91,28 @@ def _verified_bytes(asset):
     return data
 
 
-def _finish(png, text, mode, *, size=(1024, 1536)):
+def _finish(png, text, mode, *, template=None, size=(1024, 1536)):
     if len(png) > 8 * 1024**2:
         raise ValueError('Provider image is too large')
     with Image.open(BytesIO(png), formats=['PNG']) as source:
         if source.size != size or getattr(source, 'n_frames', 1) != 1:
             raise ValueError('Unexpected provider image size')
         source.verify()
-    if mode and mode.startswith('ny_'):
+    if mode == 'newyear_card':
         png = image_service._crop_newyear_card(png)
+    qualities = (100, 95, 92, 88, 78, 68) if mode == 'newyear_card' else (88, 78, 68)
     with Image.open(BytesIO(png), formats=['PNG']) as source:
-        image = render_artwork(source, text, mode)
-        for quality in (88, 78, 68):
+        palette = template or mode
+        image = render_artwork(source, text, palette) if text or palette == CALENDAR_TEMPLATE else source
+        if mode == 'newyear_card':
+            result = BytesIO()
+            image.save(result, format='WEBP', lossless=True, method=4)
+            if 0 < result.tell() <= OUTPUT_LIMIT:
+                return result.getvalue()
+        for quality in qualities:
             result = BytesIO()
             image.save(result, format='WEBP', quality=quality, method=4)
-            if result.tell() <= OUTPUT_LIMIT:
+            if 0 < result.tell() <= OUTPUT_LIMIT:
                 return result.getvalue()
     raise ValueError('Provider image cannot fit the result limit')
 
@@ -121,9 +134,8 @@ class MaxImageProvider:
     async def generate_editor(self, theme, photo, text, *, owner, order, operation, authorize):
         if theme != 'winter':
             raise ProviderFailure('provider_configuration', definitive=True)
-        prompt = caption_prompt(image_service.postcard_prompt('mode_ny'), text)
         return await self._editor_image(owner, order, operation, 'postcards', photo,
-                                        image_service.finish_builder_prompt(prompt, has_photo=True),
+                                        caption_prompt(image_service.postcard_prompt('mode_ny'), text, 'mode_ny'),
                                         text, 'mode_ny', authorize)
 
     async def generate_vision(self, category, photo, text, *, owner, order, operation, authorize):
@@ -165,23 +177,31 @@ class MaxImageProvider:
             image_service.validate_card_text(greeting)
         prompt = card_design(event, has_photo=bool(sources), template=template, occasion=occasion,
                              subject=subject, style=style, details=details, subject_custom=subject_custom, theme_info=theme_info)
-        mode = template
+        mode = template if template in DIRECT_TEMPLATES.get(event, ()) else 'postcard_builder'
         reference = None
         if prompt is None:
             if not sources:
                 raise APIError(422, 'photo_required')
             name = template[3:]
-            reference = await thread_call(load_style_reference, name)
-            if reference is not None:
-                await thread_call(image_service._validate_newyear_style_reference, reference)
-            prompt = newyear_prompt(name, group, len(sources), has_style_reference=reference is not None)
+            try:
+                reference = await thread_call(load_style_reference, name)
+            except FileNotFoundError:
+                raise APIError(503, 'newyear_reference_unavailable') from None
+            if reference is None or hashlib.sha256(reference).hexdigest() != REFERENCE_SHA256[name]:
+                raise APIError(503, 'newyear_reference_unavailable')
+            await thread_call(image_service._validate_newyear_style_reference, reference)
+            prompt = caption_prompt(newyear_prompt(name, group, len(sources), has_style_reference=True),
+                                    greeting, template, reference_zone=TEMPLATES[name].text_zone)
+            mode = 'newyear_card'
         elif template in SEASONAL_SCENES:
             prompt = seasonal_portrait(template, group)
         elif sources and people > 1:
             prompt += f' Show exactly {people} distinct participants from the supplied references. {group.composition}'
-        prompt = image_service.finish_builder_prompt(caption_prompt(prompt, greeting, template), has_photo=bool(sources))
+        if mode != 'newyear_card':
+            prompt = image_service.finish_builder_prompt(caption_prompt(prompt, greeting, template),
+                                                         has_photo=bool(sources))
         return await self._generate(owner, order, operation, 'postcards', sources, prompt, greeting, mode,
-                                    authorize, reference=reference)
+                                    authorize, reference=reference, template=template)
 
     async def vision(self, owner, order, operation, *, source, wish, authorize):
         wish = _bounded(wish, 2000)
@@ -189,7 +209,7 @@ class MaxImageProvider:
                                     image_service.vision_board_prompt(wish), None, None, authorize)
 
     async def _generate(self, owner, order, operation, product, sources, prompt, text, mode, authorize,
-                        reference=None):
+                        reference=None, template=None):
         async with self.cpu:
             if not await authorize():
                 raise APIError(409, 'generation_not_authorized')
@@ -199,4 +219,4 @@ class MaxImageProvider:
                     None, 'Открытка', self.config, prompt_override=prompt, identity_images=source_bytes or None,
                     local_style_reference=reference, authorize=authorize,
                 )
-            return await thread_call(_finish, images[0], text, mode)
+            return await thread_call(_finish, images[0], text, mode, template=template)

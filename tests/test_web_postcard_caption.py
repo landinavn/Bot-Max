@@ -25,7 +25,7 @@ def test_adaptive_centered_caption(background):
         assert abs((box[1] + box[3]) / 2 - image.height * .86) <= 2
         assert abs((box[0] + box[2]) / 2 - image.width / 2) <= 2
     for template, result in (("vintagechristmascard", short), ("mode_ny", snow)):
-        ink = ImageColor.getrgb(PALETTES[template][0])
+        ink = ImageColor.getrgb(PALETTES[template][1 if background == "#191A28" else 0])
         crop = result.crop(short_box)
         assert any(color == ink for _, color in crop.getcolors(crop.width * crop.height))
 
@@ -67,13 +67,14 @@ async def test_real_web_adapter_uses_christmas_prompt_and_keeps_greeting_local(t
                                            "candlelight", "evergreen and ivory cream"))
     if greeting:
         assert greeting not in seen[0]
-        assert "around 86%" in seen[0]
+        assert "centered at 86%" in seen[0]
     else:
-        assert "without a reserved text area" in seen[0]
+        assert "without reserving any space" in seen[0]
     with Image.open(BytesIO(result)) as output:
         assert output.size == (1024, 1536)
-        upper, lower = output.getpixel((512, 650)), output.getpixel((512, 1320))
-        assert (lower != upper) == bool(greeting)
+        from PIL import ImageStat
+        lower = output.crop((100, 1170, 924, 1480)).convert("L")
+        assert (ImageStat.Stat(lower).stddev[0] > 4) == bool(greeting)
 
 
 def test_web_layout_replaces_large_legacy_blank_space():
@@ -81,7 +82,7 @@ def test_web_layout_replaces_large_legacy_blank_space():
     updated = max_images.caption_prompt(prompt, "Короткий текст")
     assert "large empty space" not in updated
     assert "bottom third" not in updated
-    assert "around 86%" in updated
+    assert "centered at 86%" in updated
     assert "Короткий текст" not in updated
 
 

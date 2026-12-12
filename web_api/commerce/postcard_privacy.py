@@ -89,6 +89,22 @@ class PostcardPrivacy:
                                 actor.subject.identifier, scope.order_id, scope.material_id,
                                 row['theme'], *material, lane)
 
+    async def completed_image(self, row):
+        from privacy.dispatch import State, _latest
+        from privacy.errors import PrivacyError
+
+        operation = self.operation(row, 'image')
+
+        def verified():
+            with self.service._repository._transaction() as db:
+                record = _latest(db, operation)
+                return bool(record and record[0] is State.COMPLETED and record[3] == row['result_hash'])
+
+        try:
+            return await self.backend.run(verified)
+        except PrivacyError:
+            return False
+
     def _active_terms(self):
         if self.terms_sha256 is None:
             return True

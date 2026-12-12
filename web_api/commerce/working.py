@@ -163,6 +163,7 @@ class WorkingCommerce:
         self.postcards = Postcards(self.store, finance, self.consent, media, None)
         self.postcards.editor_provider = MaxImageProvider(profile.media_config)
         self.postcards.unlimited_owner = self.unlimited_owner
+        self.data.owner_image_receipt = self.postcards.owner_image_receipt
         private = WorkingPostcardMedia(secure_directory(directory / 'private-render'), lifecycle, profile.media_config)
         self.postcards.private_media = self.data.private_postcards = private
         self.worker = PostcardWorker(Editor(self, directory, private_media=private), directory)

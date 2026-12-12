@@ -31,6 +31,7 @@ class AccountData:
         self.payment = None
         self.service_orders = None
         self.image_wallet = None
+        self.owner_image_receipt = None
         self.fulfillment = None
         self.media_clock = time.time
         self.image_window_seconds = RESULT_WINDOW
@@ -124,22 +125,27 @@ class AccountData:
                 owned = bool(binding and (binding['work_id'], binding['asset_id']) ==
                              (item['public_id'], item['asset_id']))
                 if owned and binding.get('private_provider'):
-                    generation = f"web-postcard:{order['public_id']}:generation"
-                    if self.image_wallet is not None:
-                        observed = await self.image_wallet.call(owner, 'find', generation=generation)
-                        payment = {'state': observed['state']} if observed and observed['id'] == binding['reservation_id'] else None
+                    owner_receipt = (await self.owner_image_receipt(db, binding)
+                                     if self.owner_image_receipt is not None else None)
+                    if owner_receipt is not None:
+                        owned = owner_receipt
                     else:
-                        payment = await one(db, """SELECT state FROM entitlement_reservations
-                            WHERE id=? AND account_id=? AND generation_ref=?""",
-                            (binding['reservation_id'], owner, generation))
-                    if payment is None and self.image_wallet is None:
-                        from shared_image_wallet import configured
+                        generation = f"web-postcard:{order['public_id']}:generation"
+                        if self.image_wallet is not None:
+                            observed = await self.image_wallet.call(owner, 'find', generation=generation)
+                            payment = {'state': observed['state']} if observed and observed['id'] == binding['reservation_id'] else None
+                        else:
+                            payment = await one(db, """SELECT state FROM entitlement_reservations
+                                WHERE id=? AND account_id=? AND generation_ref=?""",
+                                (binding['reservation_id'], owner, generation))
+                        if payment is None and self.image_wallet is None:
+                            from shared_image_wallet import configured
 
-                        if configured(self.snapshot.path):
-                            payment = await one(db, '''SELECT state FROM shared_max_image_reservations
-                                WHERE id=? AND owner=? AND generation_ref=?''',
-                                                (binding['reservation_id'], owner, f"web-postcard:{order['public_id']}:generation"))
-                    owned = payment == {'state': 'committed'}
+                            if configured(self.snapshot.path):
+                                payment = await one(db, '''SELECT state FROM shared_max_image_reservations
+                                    WHERE id=? AND owner=? AND generation_ref=?''',
+                                                    (binding['reservation_id'], owner, f"web-postcard:{order['public_id']}:generation"))
+                        owned = payment == {'state': 'committed'}
                 if owned:
                     item = {**item, 'operation_id': f"web-postcard:{order['public_id']}:image",
                             'result_hash': binding['result_hash'], 'result_size': binding['result_size'],

@@ -1,6 +1,8 @@
 """A single local worker over durable SQLite commands and the existing ledger."""
 
 import asyncio
+import logging
+import sqlite3
 from contextlib import asynccontextmanager, AsyncExitStack
 import fcntl
 import os
@@ -109,18 +111,23 @@ class PostcardWorker:
             await self._attempt(job)
         except APIError as error:
             if error.code != 'generation_busy':
-                await self._retry_local(job)
+                await self._retry_local(job, error)
             else:
                 async with editor.store.write() as db:
                     await db.execute('UPDATE web_postcard_jobs SET retry_after=? WHERE draft_id=?',
                                      (now + 1, job['draft_id']))
-        except Exception:
-            await self._retry_local(job)
+        except Exception as error:
+            await self._retry_local(job, error)
         return True
 
-    async def _retry_local(self, job):
+    async def _retry_local(self, job, error):
         editor = self.editor
         failures = job['failures'] + 1
+        stage = ('web_postcard_unique_constraint' if
+                 isinstance(error, sqlite3.IntegrityError) and
+                 getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+                 else 'web_postcard_worker_retry')
+        get_logger(__name__).event('queue_failed', level=logging.WARNING, stage=stage, error=error)
         async with editor.store.write() as db:
             if failures < RECOVERY_ATTEMPTS:
                 await db.execute("""UPDATE web_postcard_jobs SET failures=?,retry_after=? WHERE draft_id=? AND state='running'""",
@@ -155,7 +162,8 @@ class PostcardWorker:
                     if not await editor.check_source(source, asset, stored):
                         return False
                 return True
-            except (APIError, PrivacyError):
+            except (APIError, PrivacyError) as error:
+                get_logger(__name__).event('request_failed', stage='web_postcard_permission_check', error=error)
                 return False
 
         error = None
@@ -166,7 +174,8 @@ class PostcardWorker:
                     sources = await resources.enter_async_context(editor.private_media.open_sources(owner, entries))
                 else:
                     sources = [await resources.enter_async_context(editor.open_source(row, worker=True))]
-            except (APIError, PrivacyError):
+            except (APIError, PrivacyError) as error:
+                get_logger(__name__).event('request_failed', stage='web_postcard_material_check', error=error)
                 # A missing input does not remove a started operation's dispatch fence.
                 pass
             try:

@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 from uuid import uuid4
 
 from accounts.storage import connect
@@ -12,6 +13,7 @@ from private_media import MediaError
 from privacy.dispatch import State
 from privacy.errors import PrivacyAccessDenied
 from privacy.requirements import Stage
+from safe_logging import get_logger
 from web_api.security import APIError
 from . import card_materials
 from .render import PHOTOS, THEMES, VISION, WISHES
@@ -21,6 +23,16 @@ from .upload_storage import save_private, thread_call
 
 _IRREVERSIBLE = frozenset({State.STARTED, State.SUBMITTED, State.UNCERTAIN, State.COMPLETED})
 OWNER_GENERATION = 'web-owner-generation'
+logger = get_logger(__name__)
+
+
+def owner_marker(row):
+    return OWNER_GENERATION + ':' + row['id']
+
+
+def uses_owner_generation(row):
+    # The first deployed owner order may still carry the original marker.
+    return row['reservation_id'] in (OWNER_GENERATION, owner_marker(row))
 MAX_DRAFTS = 42
 MAX_RESULT = 2 * 1024 * 1024
 
@@ -69,10 +81,13 @@ class Postcards:
         return f"web-postcard:{row['id']}:{stage}"
 
     async def _reserve(self, row):
-        if row['reservation_id'] in (None, OWNER_GENERATION) and self.unlimited_owner is not None:
+        if (row['reservation_id'] is None or uses_owner_generation(row)) and self.unlimited_owner is not None:
             if await self.unlimited_owner(row['owner']):
-                return await self._set(row, 'running', reservation=OWNER_GENERATION)
-            if row['reservation_id'] == OWNER_GENERATION:
+                marker = row['reservation_id'] or owner_marker(row)
+                saved = await self._set(row, 'running', reservation=marker)
+                logger.event('diagnostic', stage='web_owner_marker_saved')
+                return saved
+            if uses_owner_generation(row):
                 return await self._set(row, 'blocked')
         try:
             reservation = await self.ledger.reserve(row['owner'], 'image_credit', row['product'], 1,
@@ -84,8 +99,17 @@ class Postcards:
                                    reservation=reservation.id)
         return await self._set(row, 'running', reservation=reservation.id)
 
+    async def owner_image_receipt(self, db, row):
+        if not uses_owner_generation(row):
+            return None
+        if not (self.store.working and row['editor'] and row['private_provider'] and row['state'] == 'ready'
+                and not row['cancelled'] and row['result_hash'] and row['result_size']):
+            return False
+        bound = await card_materials.load(db, row)
+        return await self.privacy.completed_image(bound)
+
     async def _change_credit(self, row, operation, stage, outcome=None):
-        if row['reservation_id'] == OWNER_GENERATION:
+        if uses_owner_generation(row):
             return
         arguments = {'idempotency_key': self._key(row, stage)}
         if outcome is not None:
@@ -95,8 +119,9 @@ class Postcards:
     async def _allowed(self, row, stage, recheck):
         if not await recheck():
             return False
-        if row['reservation_id'] == OWNER_GENERATION and (
+        if uses_owner_generation(row) and (
                 self.unlimited_owner is None or not await self.unlimited_owner(row['owner'])):
+            logger.event('request_failed', level=logging.WARNING, stage='web_owner_permission_changed')
             return False
         actor, _ = self.privacy.binding(row)
         try:
@@ -116,7 +141,7 @@ class Postcards:
         return await self.privacy.backend.run(read)
 
     async def _hold(self, row):
-        if row['reservation_id'] and row['reservation_id'] != OWNER_GENERATION:
+        if row['reservation_id'] and not uses_owner_generation(row):
             current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
             if current.state == 'released':
                 return await self._set(row, 'blocked')
@@ -198,7 +223,7 @@ class Postcards:
             if (row['result_hash'], row['result_size']) != (asset.sha256, asset.size):
                 raise APIError(409, 'result_conflict')
 
-        if row['reservation_id'] != OWNER_GENERATION:
+        if not uses_owner_generation(row):
             reservation = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
             if reservation.state == 'released':
                 return await self._set(row, 'blocked')
@@ -237,22 +262,28 @@ class Postcards:
                                        (row['owner'], row['id'])).fetchone())
 
         published = await self.store.after_privacy(self.privacy.backend, publish)
+        if published and uses_owner_generation(row):
+            logger.event('completed', stage='web_owner_result_published')
         return published if published else await self._hold(row)
 
     async def _authorize_dispatch(self, row, operation, stage, recheck, reservation_state):
         lane = 'text' if stage is Stage.BEFORE_TEXT_PROVIDER else 'image'
         if not row['private_provider'] or operation != self.privacy.operation(row, lane):
             return False
-        if row['reservation_id'] != OWNER_GENERATION:
+        if not uses_owner_generation(row):
             current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
             if current.state != reservation_state:
                 return False
         if not await self.privacy.backend.run(lambda: self.privacy.journal.state(operation) is State.STARTED):
             return False
-        return await self._allowed(row, stage, recheck)
+        allowed = await self._allowed(row, stage, recheck)
+        if uses_owner_generation(row):
+            logger.event('diagnostic' if allowed else 'request_failed',
+                         stage='web_owner_text_dispatch_gate' if lane == 'text' else 'web_owner_image_dispatch_gate')
+        return allowed
 
     async def _release_rejected(self, row):
-        if row['reservation_id'] == OWNER_GENERATION:
+        if uses_owner_generation(row):
             return await self._set(row, 'blocked')
         current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
         if current.state != 'released':
@@ -266,6 +297,10 @@ class Postcards:
             lambda: self.privacy.journal.record_rejection(claim, evidence=error.code))
         if not settled:
             await self.privacy.backend.run(lambda: self.privacy.journal.finish(claim, State.UNCERTAIN))
+        if uses_owner_generation(row):
+            logger.event('request_failed', level=logging.WARNING,
+                         stage='web_owner_provider_rejected' if settled else 'web_owner_result_needs_review',
+                         error=error)
         if isinstance(error, ProviderFailure):
             async with self.store.write() as db:
                 await db.execute('UPDATE web_postcard_jobs SET error=? WHERE draft_id=? AND owner=?',
@@ -311,7 +346,7 @@ class Postcards:
         if row['reservation_id']:
             if row['state'] == 'blocked':
                 return row
-            if self.store.working and row['reservation_id'] != OWNER_GENERATION:
+            if self.store.working and not uses_owner_generation(row):
                 reservation = await self.ledger.get_reservation(owner, row['reservation_id'])
                 if reservation.state == 'released':
                     return await self._set(row, 'blocked')
@@ -391,6 +426,8 @@ class Postcards:
             if row['private_provider'] and not await self._allowed(row, Stage.BEFORE_PROVIDER, recheck):
                 return await self._provider_failure(row, claim, ProviderFailure('provider_blocked'))
             await thread_call(self._save_file, row, result)
+            if uses_owner_generation(row):
+                logger.event('result_saved', stage='web_owner_private_result_saved')
         except MediaError as error:
             # A PUT can have committed without returning its response. Recover
             # against the same operation and verify the bytes before settlement.

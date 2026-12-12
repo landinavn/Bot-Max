@@ -1,3 +1,4 @@
+import { ImagePackages } from "./image-packages.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorMessage } from "./api.ts";
 import type { AccountApi, Action, DocumentDetail, Permission } from "./api.ts";
@@ -47,7 +48,9 @@ const photoErrors: Record<string, string> = {
   provider_rejected: "Сервис отклонил запрос.",
   provider_moderation: "Сервис отклонил содержание запроса.",
   provider_configuration: "Сервис генерации временно недоступен.",
-  provider_rate_limit: "Сервис ограничил приём запросов.",
+  provider_rate_limit: "Не удалось создать открытку. Попробуйте позже.",
+  provider_billing: "Не удалось создать открытку. Попробуйте позже.",
+  provider_quota: "Не удалось создать открытку. Попробуйте позже.",
   provider_timeout: "Сервис не вернул ответ вовремя.",
   provider_unknown: "Не удалось подтвердить результат запроса.",
   provider_invalid_response: "Сервис вернул неполный или повреждённый результат.",
@@ -67,10 +70,10 @@ type Draft = { id: string; product: Product; theme: string; state: keyof typeof 
   work_id: string | null; error: string | null; title: string };
 type Builder = { events: Record<string, string>; styles: Record<string, string>; subjects: Record<string, string>;
   templates: Record<string, [string, string][]>; max_people: number; max_photos: number };
-type Options = { themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number; builder: Builder | null };
+type Options = { unlimited?: boolean; themes: Record<string, string>; latest: Draft | null; available: number; wish_limit: number; builder: Builder | null };
 type Offer = { code: string; credits: number; amount_kopecks: number };
 type Checkout = PaymentLink & { id: string; package: Offer; simulator: string | null };
-type Review = { draft: Draft; available: number; after_generation: number | null; trial_available: boolean;
+type Review = { unlimited?: boolean; draft: Draft; available: number; after_generation: number | null; trial_available: boolean;
   sales_open: boolean; terms_accepted: boolean; offers: Offer[]; checkout: Checkout | null };
 const rubles = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
 const photoKinds: Record<string, string> = {
@@ -170,7 +173,7 @@ export function PostcardEditor({ api, navigate, initialDraft, initialProduct, wo
         {(visionEnabled || product === "vision_board") && <option value="vision_board">Карта желаний</option>}
       </select>
     </label>
-    {data && <p>Доступные генерации: <strong>{data.available}</strong></p>}
+    {data && <p>Доступные генерации: <strong>{data.unlimited ? "Безлимит" : data.available}</strong></p>}
     {!working && <Notice>TEST · Используйте синтетическое изображение и текст без личных данных.</Notice>}
     {error && <p role="alert" className="account-error">{error}</p>}
     {busy && <p role="status">{busy}</p>}
@@ -265,7 +268,12 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
   reloadRights: () => Promise<void>; reset: () => void;
 }) {
   const [values, setValues] = useState(blankSetup);
-  const [step, setStep] = useState(draft?.state === "draft" ? "upload-0" : draft ? "result" : "event");
+  const [step, setStep] = useState(() => {
+    if (!draft) return "event";
+    if (draft.state !== "draft" && !(draft.state === "blocked" && draft.error === "insufficient_image_credits")) return "result";
+    const nextPhoto = draft.photos.findIndex(photo => !photo.ready);
+    return nextPhoto >= 0 ? "upload-" + nextPhoto : draft.wish_ready ? "review" : "wish";
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [wish, setWish] = useState<string>();
@@ -310,7 +318,7 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
 
   useEffect(() => { focus.current?.focus({ preventScroll: true }); focus.current?.scrollIntoView({ block: "nearest" }); }, [uiStep]);
   useEffect(() => {
-    if (uiStep !== "wish" || wish !== undefined || !draft?.wish_ready || !draft.slot) return;
+    if ((uiStep !== "wish" && uiStep !== "review") || wish !== undefined || !draft?.wish_ready || !draft.slot) return;
     let live = true;
     api.commerceGet<{ wish: string }>(route + "/photo/" + draft.slot + "/wish")
       .then(saved => { if (live) setWish(saved.wish); }, failure => { if (live) setError(message(failure)); });
@@ -404,7 +412,7 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
       <progress aria-label="Прогресс создания открытки" max={steps.length} value={index >= 0 ? index + 1 : setupSteps.length} />
     </div>}
     <h2 tabIndex={-1} ref={focus}>{title}</h2>
-    <p>Доступные генерации: <strong>{options.available}</strong></p>
+    <p>Доступные генерации: <strong>{options.unlimited ? "Безлимит" : options.available}</strong></p>
     {error && <p role="alert" className="account-error">{error}</p>}
     {busy && <p role="status">Сохраняем изменения…</p>}
     {draft && values.event && setupSteps.includes(uiStep) && <p>Если изменить параметры, новая открытка получит свои разрешения и фотографии. Уже сохранённый заказ останется в кабинете.</p>}
@@ -495,18 +503,16 @@ function PostcardWizard({ api, options, builder, draft, setDraft, reloadRights, 
   </section>;
 }
 
+function PrivatePhoto({ src, label }: { src: string; label: string }) {
+  const [failed, setFailed] = useState(false);
+  return failed ? <span role="status">Фото пока не удалось показать.
+    {" "}<button className="text-link" type="button" onClick={() => setFailed(false)}>Повторить</button>
+  </span> : <img src={src} alt={label} referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
+}
+
 function ReviewPhoto({ api, draft, item, index }: { api: AccountApi; draft: string; item: DraftPhoto; index: number }) {
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    if (!item.ready) return;
-    const controller = new AbortController();
-    let preview: string | undefined;
-    void api.editorPreview(draft, item.id, controller.signal).then(blob => {
-      if (!controller.signal.aborted) { preview = URL.createObjectURL(blob); setUrl(preview); }
-    }).catch(() => undefined);
-    return () => { controller.abort(); if (preview) URL.revokeObjectURL(preview); };
-  }, [api, draft, item.id, item.ready]);
-  return <figure>{url && <img src={url} alt={`Загруженное фото ${index + 1}`} />}
+  const src = api.editorPreviewUrl(draft, item.id);
+  return <figure>{item.ready && <PrivatePhoto key={src} src={src} label={`Загруженное фото ${index + 1}`} />}
     <figcaption>Фото {index + 1} · {photoKinds[item.subject]}</figcaption></figure>;
 }
 
@@ -588,7 +594,6 @@ function Editing({ api, draft, item, setDraft, available, wishLimit, reloadRight
   const [perms, setPerms] = useState<Confirmation[]>();
   const [wish, setWish] = useState("");
   const [saved, setSaved] = useState("");
-  const [previewUrl, setPreviewUrl] = useState<string>();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [progress, setProgress] = useState(0);
@@ -613,23 +618,6 @@ function Editing({ api, draft, item, setDraft, available, wishLimit, reloadRight
     window.addEventListener("focus", refresh);
     return () => { live = false; window.removeEventListener("focus", refresh); };
   }, [api, photo]);
-
-  useEffect(() => {
-    if (!approved || !photoReady) return;
-    const controller = new AbortController();
-    let url: string | undefined;
-    api.editorPreview(draft.id, slot, controller.signal).then(blob => {
-      if (!controller.signal.aborted) {
-        url = URL.createObjectURL(blob);
-        setPreviewUrl(url);
-      }
-    }, error => { if (!controller.signal.aborted) setError(message(error)); });
-    return () => {
-      controller.abort();
-      if (url) URL.revokeObjectURL(url);
-      setPreviewUrl(undefined);
-    };
-  }, [api, approved, draft.id, slot, photoReady]);
 
   useEffect(() => {
     if (photoOnly || !main || !approved || !draft.wish_ready) return;
@@ -745,11 +733,11 @@ function Editing({ api, draft, item, setDraft, available, wishLimit, reloadRight
     </form>}
     {approved && photoReady && <>
       {!photoOnly && <p role="status">Фото загружено</p>}
-      {previewUrl && <figure className={"account-postcard-preview " + draft.theme}>
+      <figure className={"account-postcard-preview " + draft.theme}>
         <figcaption>Предварительный просмотр</figcaption>
-        <img src={previewUrl} alt="Нормализованная фотография для открытки" />
+        <PrivatePhoto key={slot} src={api.editorPreviewUrl(draft.id, slot)} label="Фотография для открытки" />
         {saved && <p>{saved}</p>}
-      </figure>}
+      </figure>
       {canEdit && <>
         <button className="text-link" disabled={!!busy} onClick={() => run("Готовим замену…", async () => {
           setDraft(await api.commercePost<Draft>(route + "/photo-scope", { subject: "own_adult", previous_slot: slot }));
@@ -831,27 +819,22 @@ function CheckoutReview({ api, route, setDraft, reloadRights, available, product
     {error && <p role="alert" className="account-error">{error}</p>}
     {!review && !error && <p role="status">Проверяем доступные генерации…</p>}
     {review && <>
-      {review.available > 0 && <>
-        <p>Стоимость — 1 генерация. После списания останется {review.after_generation}.</p>
+      {(review.unlimited || review.available > 0) && <>
+        <p>{review.unlimited ? "Безлимит · генерация доступна" : `Стоимость — 1 генерация. После списания останется ${review.after_generation}.`}</p>
         <button className="button" disabled={busy} onClick={() => void start(false)}>{product === "vision_board" ? "Подтвердить и создать карту" : "Подтвердить и создать открытку"}</button>
       </>}
       {review.trial_available && !review.available && <button className="button" disabled={busy}
         onClick={() => void start(true)}>Создать бесплатно</button>}
-      {wizard && !review.available && !review.trial_available && !checkout && <>
+      {wizard && !review.unlimited && !review.available && !review.trial_available && !checkout && <>
         <p>Доступных генераций нет. Для этого аккаунта бесплатный запуск сейчас недоступен.</p>
         <DataQuery load={api.identities}>{profile => profile.identities.some(item => item.provider === "max" && item.verified)
           ? <p>MAX привязан. Доступный остаток учитывается в обоих каналах.</p>
           : <p>MAX не привязан. Сейчас показаны права кабинета Web.</p>}</DataQuery>
         <a className="text-link" href="/account/balance">Баланс и права</a>
       </>}
-      {!review.available && !checkout && (!wizard || !review.trial_available) && <>
-        <label className="account-field">Пакет генераций
-          <select value={selectedOffer} disabled={busy || !review.sales_open || !review.terms_accepted} onChange={event => {
-            setOffer(event.target.value); command.current = crypto.randomUUID();
-          }}>{review.offers.map(item => <option key={item.code} value={item.code}>
-            {item.credits} ген. · {rubles.format(item.amount_kopecks / 100)}
-          </option>)}</select>
-        </label>
+      {!review.unlimited && !review.available && !checkout && <>
+        <ImagePackages offers={review.offers} selected={selectedOffer} disabled={busy || !review.sales_open}
+          select={code => { setOffer(code); command.current = crypto.randomUUID(); }} />
         {review.sales_open && !review.terms_accepted && (!terms
           ? <button className="button secondary" disabled={busy} onClick={() => void run(async () => {
             const doc = (await api.documents()).documents.find(item => item.permission === "terms_acceptance");

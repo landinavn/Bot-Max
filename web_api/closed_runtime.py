@@ -63,6 +63,30 @@ def closed_app():
         commerce.cabinet = OwnerCabinet(cabinet_settings, Path(os.environ['BOTMAX_OWNER_DATA_ROOT']),
             approved, _addresses('BOTMAX_CLOSED_ADMIN_EMAILS'),
             account_reader_gid=int(os.environ['BOTMAX_OWNER_ACCOUNT_READER_GID']))
+        if mail is not None:
+            from auth.email_sender import LoginEmail
+            from safe_logging import get_logger
+            from time import monotonic
+            from .commerce.working import WEB_GENERATION_OWNER
+
+            until = 0.0
+
+            async def alert_provider(code):
+                nonlocal until
+                now = monotonic()
+                if (WEB_GENERATION_OWNER not in commerce.cabinet.administrators
+                        or now < until or code not in {'provider_billing', 'provider_quota'}):
+                    return
+                until = now + 900
+                try:
+                    await sender.send(LoginEmail(
+                        WEB_GENERATION_OWNER, 'Нейрофото · проверьте лимиты генерации Web',
+                        'Запрос генерации отклонён из-за баланса или квоты. Проверьте проект OpenAI для Web.',
+                        'web-provider-alert'))
+                except Exception as error:
+                    get_logger(__name__).event('request_failed', stage='web_provider_alert', error=error)
+
+            commerce.postcards.provider_alert = alert_provider
         if commerce.cabinet.shared_accounts_gid is None:
             raise ValueError('Web images require the prepared shared read-only accounts layout')
         if profile.public_registration:

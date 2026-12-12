@@ -20,6 +20,7 @@ from .store import index_order, owned, timestamp
 from .upload_storage import save_private, thread_call
 
 _IRREVERSIBLE = frozenset({State.STARTED, State.SUBMITTED, State.UNCERTAIN, State.COMPLETED})
+OWNER_GENERATION = 'web-owner-generation'
 MAX_DRAFTS = 42
 MAX_RESULT = 2 * 1024 * 1024
 
@@ -30,6 +31,8 @@ class Postcards:
         self._runner = asyncio.Lock()
         self.editor_provider: EditorProvider | None = None
         self.private_media = None
+        self.unlimited_owner = None
+        self.provider_alert = None
 
     async def create(self, owner, command, theme, photo, wish):
         async with self.store.write() as db:
@@ -66,6 +69,11 @@ class Postcards:
         return f"web-postcard:{row['id']}:{stage}"
 
     async def _reserve(self, row):
+        if row['reservation_id'] in (None, OWNER_GENERATION) and self.unlimited_owner is not None:
+            if await self.unlimited_owner(row['owner']):
+                return await self._set(row, 'running', reservation=OWNER_GENERATION)
+            if row['reservation_id'] == OWNER_GENERATION:
+                return await self._set(row, 'blocked')
         try:
             reservation = await self.ledger.reserve(row['owner'], 'image_credit', row['product'], 1,
                 generation_ref=self._key(row, 'generation'), idempotency_key=self._key(row, 'reserve'))
@@ -77,6 +85,8 @@ class Postcards:
         return await self._set(row, 'running', reservation=reservation.id)
 
     async def _change_credit(self, row, operation, stage, outcome=None):
+        if row['reservation_id'] == OWNER_GENERATION:
+            return
         arguments = {'idempotency_key': self._key(row, stage)}
         if outcome is not None:
             arguments['verification'] = outcome
@@ -84,6 +94,9 @@ class Postcards:
 
     async def _allowed(self, row, stage, recheck):
         if not await recheck():
+            return False
+        if row['reservation_id'] == OWNER_GENERATION and (
+                self.unlimited_owner is None or not await self.unlimited_owner(row['owner'])):
             return False
         actor, _ = self.privacy.binding(row)
         try:
@@ -103,7 +116,7 @@ class Postcards:
         return await self.privacy.backend.run(read)
 
     async def _hold(self, row):
-        if row['reservation_id']:
+        if row['reservation_id'] and row['reservation_id'] != OWNER_GENERATION:
             current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
             if current.state == 'released':
                 return await self._set(row, 'blocked')
@@ -185,9 +198,10 @@ class Postcards:
             if (row['result_hash'], row['result_size']) != (asset.sha256, asset.size):
                 raise APIError(409, 'result_conflict')
 
-        reservation = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
-        if reservation.state == 'released':
-            return await self._set(row, 'blocked')
+        if row['reservation_id'] != OWNER_GENERATION:
+            reservation = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
+            if reservation.state == 'released':
+                return await self._set(row, 'blocked')
         if not await self._allowed(row, Stage.BEFORE_PAID_OPERATION, recheck):
             return await self._hold(row)
         await self._change_credit(row, 'commit', 'commit', VerifiedOutcome('success', asset.sha256))
@@ -229,14 +243,17 @@ class Postcards:
         lane = 'text' if stage is Stage.BEFORE_TEXT_PROVIDER else 'image'
         if not row['private_provider'] or operation != self.privacy.operation(row, lane):
             return False
-        current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
-        if current.state != reservation_state:
-            return False
+        if row['reservation_id'] != OWNER_GENERATION:
+            current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
+            if current.state != reservation_state:
+                return False
         if not await self.privacy.backend.run(lambda: self.privacy.journal.state(operation) is State.STARTED):
             return False
         return await self._allowed(row, stage, recheck)
 
     async def _release_rejected(self, row):
+        if row['reservation_id'] == OWNER_GENERATION:
+            return await self._set(row, 'blocked')
         current = await self.ledger.get_reservation(row['owner'], row['reservation_id'])
         if current.state != 'released':
             await self._change_credit(row, 'release', 'confirmed-rejection',
@@ -253,9 +270,10 @@ class Postcards:
             async with self.store.write() as db:
                 await db.execute('UPDATE web_postcard_jobs SET error=? WHERE draft_id=? AND owner=?',
                                  (error.code, row['id'], row['owner']))
-        if settled:
-            return await self._release_rejected(row)
-        return await self._hold(row)
+        result = await self._release_rejected(row) if settled else await self._hold(row)
+        if self.provider_alert is not None and isinstance(error, ProviderFailure):
+            await self.provider_alert(error.code)
+        return result
 
     async def run(self, owner, identifier, recheck, *, allow_new, input_asset=None):
         # Local execution is limited to a single renderer. Durable barriers and idempotent
@@ -275,7 +293,8 @@ class Postcards:
             raise APIError(409, 'material_unavailable')
         if row['state'] == 'ready':
             return row
-        if row['reservation_id'] is None:
+        if row['reservation_id'] is None and not (
+                self.unlimited_owner is not None and await self.unlimited_owner(owner)):
             from entitlements.image_ipc import ImageClient
             from shared_image_wallet import SharedImageWallet
 
@@ -292,7 +311,7 @@ class Postcards:
         if row['reservation_id']:
             if row['state'] == 'blocked':
                 return row
-            if self.store.working:
+            if self.store.working and row['reservation_id'] != OWNER_GENERATION:
                 reservation = await self.ledger.get_reservation(owner, row['reservation_id'])
                 if reservation.state == 'released':
                     return await self._set(row, 'blocked')

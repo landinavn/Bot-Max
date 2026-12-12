@@ -24,7 +24,7 @@ function Cabinet() {
   const [booting, setBooting] = useState(true);
   const [articleCatalog, setArticleCatalog] = useState<ArticleCatalog>();
   const [linked, setLinked] = useState<boolean>();
-  const [imageBalance, setImageBalance] = useState<number | null>();
+  const [imageBalance, setImageBalance] = useState<number | "Безлимит" | null>();
   const [working, setWorking] = useState(false);
   const [operator, setOperator] = useState(false);
   const [ownerMode, setOwnerMode] = useState<{ admin: boolean; max_linking?: boolean; image_commerce?: boolean } | null>();
@@ -89,8 +89,8 @@ function Cabinet() {
   useEffect(() => {
     if (!session || ownerMode !== null) return;
     let present = true;
-    api.imageBalance().then(({ available }) => {
-      if (present) setImageBalance(available);
+    api.imageBalance().then(({ available, unlimited }) => {
+      if (present) setImageBalance(unlimited ? "Безлимит" : available);
     }).catch(failure => {
       if (present) setImageBalance(failure instanceof ApiError && failure.status === 404 ? undefined : null);
     });

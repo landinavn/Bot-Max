@@ -13,12 +13,16 @@ router = APIRouter(prefix='/api/v1/account', tags=['account'])
 
 
 class ImageBalance(StrictSchema):
+    unlimited: bool = False
     available: int = Field(ge=0)
 
 
 @router.get('/image-balance', response_model=ImageBalance)
 async def image_balance(request: Request):
     owner = await current_account(request)
+    commerce = getattr(request.app.state, 'commerce', None)
+    if request.app.state.settings.working_commerce and commerce and await commerce.unlimited_owner(owner.id):
+        return ImageBalance(available=0, unlimited=True)
     try:
         available = await request.app.state.image_wallet.get_available(owner.id, 'image_credit', 'postcard')
     except (PaymentAuthorizationError, RegistryUnavailable):

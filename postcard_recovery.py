@@ -33,7 +33,9 @@ CATEGORIES = frozenset({
     'moderation', 'configuration', 'unsupported_input', 'provider_limit', 'transport_timeout',
     'transport_failure', 'provider_http', 'response_invalid', 'result_storage', 'saved_result', 'unknown',
 })
-REFUSALS = frozenset({'moderation', 'configuration', 'unsupported_input'})
+LIMIT_REFUSALS = frozenset({'provider_billing', 'provider_quota', 'provider_rate_confirmed'})
+REFUSALS = frozenset({'moderation', 'configuration', 'unsupported_input'}) | LIMIT_REFUSALS
+CATEGORIES |= LIMIT_REFUSALS
 _RESULT = ContextVar('builder_result', default=None)
 
 
@@ -91,9 +93,11 @@ def classify(error):
         ImageModerationError, UnsupportedPhotoFormatError,
     )
 
+    if isinstance(error, GenerationLimitError):
+        return error.generation_category if error.generation_category in LIMIT_REFUSALS else 'provider_limit'
     for kind, category in (
         (ImageModerationError, 'moderation'), (GenerationNotConfigured, 'configuration'),
-        (UnsupportedPhotoFormatError, 'unsupported_input'), (GenerationLimitError, 'provider_limit'),
+        (UnsupportedPhotoFormatError, 'unsupported_input'),
         (GenerationTimeoutError, 'transport_timeout'), (TimeoutError, 'transport_timeout'),
     ):
         if isinstance(error, kind):

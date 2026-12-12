@@ -47,3 +47,14 @@
   .account-postcard-preview { padding: .8rem; }
   .account-postcard-preview img { max-height: min(230px, 42svh); }
 }
+
+.image-package {
+  background: #fbf5ee;
+  color: #542039;
+  padding: clamp(.85rem, 2vw, 1.15rem);
+  min-width: 0;
+}
+.image-package[data-selected="true"] {
+  border-color: #792746;
+  background: #f0dfe5;
+}

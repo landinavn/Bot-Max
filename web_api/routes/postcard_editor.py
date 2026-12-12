@@ -87,11 +87,12 @@ class Draft(StrictSchema):
     locked: bool
     work_id: UUIDText | None
     error: Literal['insufficient_image_credits', 'reconciliation_required', 'provider_blocked',
-                   'provider_rejected', 'provider_configuration', 'provider_rate_limit',
+                   'provider_rejected', 'provider_configuration', 'provider_rate_limit', 'provider_billing', 'provider_quota',
                    'provider_timeout', 'provider_unknown', 'provider_invalid_response', 'provider_moderation'] | None
 
 
 class Review(StrictSchema):
+    unlimited: bool = False
     draft: Draft
     available: int
     after_generation: int | None
@@ -108,6 +109,7 @@ class WithdrawalSlots(StrictSchema):
 
 
 class Options(StrictSchema):
+    unlimited: bool = False
     themes: dict[EditorTheme, str]
     available: int
     latest: Draft | None
@@ -152,8 +154,11 @@ async def options(request: Request, product: ImageProduct = 'postcard'):
         builder['templates'] = {event: list(templates) for event, templates in catalog['templates'].items()}
         themes = {'builder': 'Конструктор открыток', **themes}
     themes = {key: value for key, value in themes.items() if editor.allows_route(product, key)}
+    check = editor.postcards.unlimited_owner
+    unlimited = check is not None and await check(authenticated)
     return {'themes': themes, 'latest': await editor.status(row) if row else None, 'wish_limit': 200 if editor.private_media else 300,
-            'available': await editor.finance.get_available(authenticated, 'image_credit', product), 'builder': builder}
+            'unlimited': unlimited, 'available': 0 if unlimited else
+            await editor.finance.get_available(authenticated, 'image_credit', product), 'builder': builder}
 
 
 @router.post('', response_model=Draft)
@@ -308,7 +313,9 @@ async def review(request: Request, identifier: UUIDText):
     editor = worker(request).editor
     row = await editor.read(authenticated, identifier)
     backend = request.app.state.commerce
-    available = await editor.finance.get_available(authenticated, 'image_credit', row['product'])
+    check = editor.postcards.unlimited_owner
+    unlimited = check is not None and await check(authenticated)
+    available = 0 if unlimited else await editor.finance.get_available(authenticated, 'image_credit', row['product'])
     async with connect(editor.store.path, 3, readonly=True) as db:
         linked = await one(db, 'SELECT order_num FROM web_checkout_drafts WHERE owner=? AND draft_id=?',
                            (authenticated, identifier))
@@ -317,7 +324,8 @@ async def review(request: Request, identifier: UUIDText):
     accepted = await backend.consent.terms(authenticated)
     enabled = editor.allows_route(row['product'], row['theme'])
     return {'draft': await editor.status(row), 'available': available, 'after_generation': available-1 if available else None,
-            'trial_available': enabled and not available and await eligible_for_trial(
+            'unlimited': unlimited,
+            'trial_available': enabled and not unlimited and not available and await eligible_for_trial(
                 editor.store, authenticated, shared=editor.finance is not backend.data.ledger,
                 authority=backend.data.image_wallet),
             'sales_open': enabled and payment.web.issue_enabled, 'terms_accepted': accepted, 'offers': [asdict(item) for item in image_offers(int(payment.web.clock())).values()], 'checkout': checkout}

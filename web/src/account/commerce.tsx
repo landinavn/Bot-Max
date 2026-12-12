@@ -1,3 +1,4 @@
+import { ImagePackages } from "./image-packages.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorMessage } from "./api.ts";
 import type { AccountApi, Action, DocumentDetail, Permission } from "./api.ts";
@@ -198,14 +199,8 @@ export function Commerce({ api, navigate }: { api: AccountApi; navigate: Navigat
     {error && <p role="alert" className="account-error">{error}</p>}
     {step === "shop" && catalogue && <section className="account-card account-stack">
       <h2>Выберите пакет открыток</h2>
-      <div className="account-commerce-packages" role="group" aria-label="Пакеты генераций">
-        {catalogue.items.map(offer => <label key={offer.code} className="account-card account-stack">
-          <span><input type="radio" name="package" checked={offer.code === packageCode} disabled={!!busy}
-            onChange={() => { setPackageCode(offer.code); key.current = crypto.randomUUID(); }} />
-            {" "}{offer.credits} {offer.credits === 1 ? "генерация" : offer.credits === 3 ? "генерации" : "генераций"}</span>
-          <strong>{price(offer.amount_kopecks)}</strong>
-        </label>)}
-      </div>
+      <ImagePackages offers={catalogue.items} selected={packageCode} disabled={!!busy || !catalogue.sales_open}
+        select={code => { setPackageCode(code); key.current = crypto.randomUUID(); }} />
       <p>Пакет содержит генерации для открыток и карт желаний.</p>
       {!catalogue.terms_accepted && <>
         {!terms ? <button className="button secondary" disabled={!!busy} onClick={() => run("Загружаем условия…", async () => {

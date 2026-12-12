@@ -407,14 +407,23 @@ def _raise_api_error(response: httpx.Response) -> None:
         pass
     if code == 'moderation_blocked' or (response.status_code == 400 and 'safety_violations' in body.lower()):
         raise ImageModerationError('Сервис генерации отклонил содержание кадра.')
-    quota_exhausted = code in {
-        "insufficient_quota", "quota_exceeded", "billing_hard_limit_reached",
-        "billing_limit_reached", "usage_limit_reached",
-    }
-    if response.status_code == 429 or quota_exhausted:
+    billing_codes = {"billing_hard_limit_reached", "billing_limit_reached", "insufficient_funds",
+                     "insufficient_balance", "credits_exhausted"}
+    quota_codes = {"insufficient_quota", "quota_exceeded", "usage_limit_reached"}
+    if response.status_code == 429:
+        if code in billing_codes:
+            category = "provider_billing"
+        elif code in quota_codes:
+            category = "provider_quota"
+        elif code in {"rate_limit_exceeded", "rate_limit_reached", "too_many_requests"}:
+            category = "provider_rate_confirmed"
+        else:
+            category = "provider_limit"
         retry_after = response.headers.get("Retry-After", "")
         seconds = int(retry_after) if retry_after.isdigit() and len(retry_after) <= 6 else None
-        raise GenerationLimitError(quota_exhausted=quota_exhausted, retry_after=seconds)
+        failure = GenerationLimitError(quota_exhausted=code in billing_codes | quota_codes, retry_after=seconds)
+        failure.generation_category = category
+        raise failure
     if response.status_code in {400, 415, 422} and code in {
         "invalid_image", "invalid_image_format", "unsupported_image_format", "image_parse_error",
     }:

@@ -73,6 +73,22 @@ async def open_builder(event,context,reply):
 
 def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin_user_id,
                      generator=generate_builder_postcard, show_examples=None, offer_music=None):
+    provider_alert_until = 0.0
+
+    async def alert_provider(bot, category):
+        nonlocal provider_alert_until
+        if admin_user_id is None or category not in {'provider_billing', 'provider_quota'}:
+            return
+        now = time.monotonic()
+        if now < provider_alert_until:
+            return
+        provider_alert_until = now + 900
+        try:
+            await bot.send_message(user_id=admin_user_id, text=(
+                'MAX · генератор отклонил запрос из-за баланса или квоты. Проверьте проект OpenAI.'))
+        except Exception as error:
+            logger.event('request_failed', product='postcards', error=error)
+
     async def photo_choice(event,context,data):
         await context.set_state(PostcardBuilderStates.photo_choice)
         if data.get('template') in SEASONAL_SCENES:
@@ -167,14 +183,17 @@ def register_builder(router,*,reply,purchase,upload_image,generation_locks,admin
                         logger.event('request_failed',product='postcards',error=recovery_error)
                         recovered = 'waiting'
                     if recovered == 'closed':
+                        await alert_provider(event.bot, category)
                         await reply(event,'Сервис отклонил запрос. Резерв освобождён, генерация снова доступна.',
                                     attachments=[confirmation_keyboard(key)])
                         return
                 elif category in REFUSALS:
                     await database.fail_postcard_request(key,user)
+                    await alert_provider(event.bot, category)
                     await reply(event,'Сервис отклонил запрос. Генерация снова доступна.',
                                 attachments=[confirmation_keyboard(key)])
                     return
+                await alert_provider(event.bot, category)
                 logger.event('request_failed',product='postcards',error=exc)
                 await reply(event,'Результат не подтверждён. Зарезервированная генерация временно недоступна '
                             'до проверки. Повторный запрос не отправлен. Номер для поддержки: '+key+'.')

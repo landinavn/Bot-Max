@@ -41,6 +41,8 @@ from .upload_storage import secure_directory
 from .worker import PostcardWorker
 
 
+WEB_GENERATION_OWNER = 'landinavn@mail.ru'
+
 IMAGE_ROUTES = frozenset({'postcard', 'builder', 'vision_board'})
 
 _IMAGE_FIELDS = {
@@ -139,6 +141,7 @@ class WorkingCommerce:
         self.approved_emails = None if profile.public_registration else frozenset(approved_emails)
         self.image_routes = profile.image_routes
         self.cabinet = None
+        self.admin_accounts = frozenset(settings.admin_accounts)
         self.wallet_ready = False
         self.worker_available = False
         self.provider_approved = profile.provider_approved
@@ -159,6 +162,7 @@ class WorkingCommerce:
                                        terms_sha256=profile.terms_sha256)
         self.postcards = Postcards(self.store, finance, self.consent, media, None)
         self.postcards.editor_provider = MaxImageProvider(profile.media_config)
+        self.postcards.unlimited_owner = self.unlimited_owner
         private = WorkingPostcardMedia(secure_directory(directory / 'private-render'), lifecycle, profile.media_config)
         self.postcards.private_media = self.data.private_postcards = private
         self.worker = PostcardWorker(Editor(self, directory, private_media=private), directory)
@@ -182,6 +186,12 @@ class WorkingCommerce:
             ded = MaxDedMorozProvider(profile.media_config, settings,
                                       source_hosts=source_hosts, audio_hosts=audio_hosts, video_hosts=video_hosts)
         self.fulfillment = self.data.fulfillment = Fulfillment(self, self.worker.editor, provider, ded_provider=ded)
+
+    async def unlimited_owner(self, owner):
+        return (self.cabinet is not None and owner in self.admin_accounts
+                and WEB_GENERATION_OWNER in self.cabinet.administrators
+                and await self.cabinet.email(owner) == WEB_GENERATION_OWNER
+                and await self.allows_account(owner))
 
     async def allows_account(self, owner):
         async with connect(self.store.path, 5, readonly=True) as db:

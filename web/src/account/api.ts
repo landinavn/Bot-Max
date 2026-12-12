@@ -248,8 +248,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
     clear, me,
     editorUpload: <T,>(id: string, slot: string, file: File, signal: AbortSignal, progress: (percent: number) => void) =>
       privateMedia<T>(photoPath(id, slot), signal, { file, progress }) as Promise<T>,
-    editorPreview: (id: string, slot: string, signal: AbortSignal) =>
-      privateMedia<never>(photoPath(id, slot), signal) as Promise<Blob>,
+    editorPreviewUrl: (id: string, slot: string) => photoPath(id, slot) + "/preview",
     fulfillmentUpload: <T,>(id: string, slot: number, file: File, signal: AbortSignal, progress: (percent: number) => void) =>
       privateMedia<T>(prefix + "/commerce/fulfillment/" + encodeURIComponent(id) + "/photo/" + slot,
         signal, { file, progress }) as Promise<T>,
@@ -317,7 +316,7 @@ export function createAccountApi(onExpired: () => void, onAccountChanged: () => 
       ? request<{ code: string }>("/__account-test/inbox", { challenge_id }, false)
       : Promise.reject(new ApiError("not_found")),
     overview: () => get<Overview>("/account/overview"),
-    imageBalance: () => get<{ available: number }>("/account/image-balance"),
+    imageBalance: () => get<{ available: number; unlimited?: boolean }>("/account/image-balance"),
     entitlements: () => get<Entitlements>("/account/entitlements"),
     orders: (cursor?: string) => get<Page<Order>>("/account/orders" + (cursor ? "?" + new URLSearchParams({ cursor }) : "")),
     order: (id: string) => get<Order>("/account/orders/" + encodeURIComponent(id)),

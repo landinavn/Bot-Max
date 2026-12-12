@@ -206,7 +206,7 @@ function LinkedBalance({ api, expanded = false }: { api: AccountApi; expanded?: 
     const linked = profile.identities.some(identity => identity.provider === "max" && identity.verified);
     return <DataQuery load={api.imageBalance}>{balance => <div className="studio-balance-summary">
         <span className="studio-empty-mark"><Icon name="balance" /></span>
-        <div><strong>{balance.available.toLocaleString("ru-RU")}</strong>
+        <div><strong>{balance.unlimited ? "Безлимит" : balance.available.toLocaleString("ru-RU")}</strong>
           <p>{linked ? "Общий остаток для открыток и карт желаний" : "Доступно в Web для открыток и карт желаний"}</p></div>
         {!linked ? <>
           <p>После подтверждения привязки здесь будет общий баланс с MAX.</p>

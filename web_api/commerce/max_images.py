@@ -117,6 +117,13 @@ def _finish(png, text, mode, *, template=None, size=(1024, 1536)):
     raise ValueError('Provider image cannot fit the result limit')
 
 
+def _limit_failure(error):
+    category = error.generation_category
+    confirmed = category in {'provider_billing', 'provider_quota', 'provider_rate_confirmed'}
+    code = category if category in {'provider_billing', 'provider_quota'} else 'provider_rate_limit'
+    return ProviderFailure(code, definitive=confirmed)
+
+
 class MaxImageProvider:
     def __init__(self, config):
         if not config.private_media_storage_verified or config.private_media_read_only:
@@ -128,6 +135,8 @@ class MaxImageProvider:
         try:
             with generation_scope(self.config, owner, order, operation.key, 'postcards'):
                 return await image_service.fix_text_with_ai(text, config=self.config, authorize=authorize)
+        except image_service.GenerationLimitError as error:
+            raise _limit_failure(error) from None
         except image_service.ImageModerationError:
             raise ProviderFailure('provider_moderation', definitive=True) from None
 
@@ -164,6 +173,8 @@ class MaxImageProvider:
             raise ProviderFailure('provider_rejected', definitive=True) from None
         except image_service.GenerationNotConfigured:
             raise ProviderFailure('provider_configuration', definitive=True) from None
+        except image_service.GenerationLimitError as error:
+            raise _limit_failure(error) from None
         except image_service.GenerationTimeoutError:
             raise ProviderFailure('provider_timeout') from None
 
